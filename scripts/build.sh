@@ -34,7 +34,7 @@ build_game() {
 	if [ ! -f "build/${game_type}/Makefile" ]; then
 		mkdir -p build/${game_type}
 		cd build/${game_type}
-		cmake ../../ -DCMAKE_BUILD_TYPE=${build_type} -DGAME_TYPE=${game_type^^}
+		cmake ../../ -DCMAKE_BUILD_TYPE=${build_type} -DGAME_TYPE=${game_type^^} ${CMAKE_EXTRA_ARGS}
 	else
 		cd build/${game_type}
 	fi
@@ -49,7 +49,7 @@ build_game() {
 	fi
 
 	# make
-	make -j$(nproc --all)
+	make -j"${BUILD_JOBS:-$(nproc --all)}"
 	cd ../..
 }
 

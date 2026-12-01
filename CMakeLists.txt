@@ -8,8 +8,10 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -flto=auto")
 
 find_package(Torch REQUIRED)
 find_package(Boost COMPONENTS system thread iostreams CONFIG REQUIRED)
-find_package(ale REQUIRED)
-find_package(OpenCV REQUIRED)
+if(GAME_TYPE STREQUAL "ATARI")
+    find_package(ale REQUIRED)
+    find_package(OpenCV REQUIRED)
+endif()
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
