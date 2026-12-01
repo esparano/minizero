@@ -88,8 +88,12 @@ fi
 
 run_stage="R"
 if [ -d ${train_dir} ]; then
-	read -n1 -p "${train_dir} has existed. (R)estart / (C)ontinue / (Q)uit? " run_stage
-	echo ""
+	if [[ "${ZERO_SERVER_CONTINUE:-0}" == "1" ]]; then
+		run_stage="c"
+	else
+		read -n1 -p "${train_dir} has existed. (R)estart / (C)ontinue / (Q)uit? " run_stage
+		echo ""
+	fi
 fi
 
 zero_start_iteration=1
@@ -155,18 +159,26 @@ elif [[ ${run_stage,} == "c" ]]; then
 	fi
 
 	# generate the in-dir config from the provided configure_file (overwriting the old one), forcing the
-	# resolved starting iteration through -conf_str (which overrides the file's value)
-	gen_conf_str="zero_start_iteration=${zero_start_iteration}"
-	[[ -n ${overwrite_conf_str} ]] && gen_conf_str="${gen_conf_str}:${overwrite_conf_str}"
+	# resolved starting iteration last so it overrides any zero_start_iteration=0 in -conf_str
+	if [[ -n ${overwrite_conf_str} ]]; then
+		gen_conf_str="${overwrite_conf_str}:zero_start_iteration=${zero_start_iteration}"
+	else
+		gen_conf_str="zero_start_iteration=${zero_start_iteration}"
+	fi
 	echo y | ${sp_executable_file} -gen ${train_dir}/${new_configure_file} -conf_file ${configure_file} -conf_str "${gen_conf_str}" 2>/dev/null
 
 	# keep a tagged backup of the config used from this starting iteration
 	mkdir -p ${train_dir}/cfg
 	cp ${train_dir}/${new_configure_file} ${train_dir}/cfg/${new_configure_file%.cfg}_${zero_start_iteration}.cfg
 
-	read -n1 -p "Start from iteration: ${zero_start_iteration}, model file: ${model_file}, configuration: ${train_dir}/${new_configure_file}. Sure? (y/n) " yn
+	if [[ "${ZERO_SERVER_CONTINUE:-0}" == "1" ]]; then
+		echo "Continue from iteration: ${zero_start_iteration}, model file: ${model_file}, configuration: ${train_dir}/${new_configure_file}."
+		yn="y"
+	else
+		read -n1 -p "Start from iteration: ${zero_start_iteration}, model file: ${model_file}, configuration: ${train_dir}/${new_configure_file}. Sure? (y/n) " yn
+		echo ""
+	fi
 	[[ ${yn,,} == "y" ]] || exit
-	echo ""
 
 	# collect models at or after the starting iteration. files are named weight_iter_<training_step>
 	# (not by iteration), but the -V sorted models[] index equals the iteration number, so select by
@@ -220,8 +232,12 @@ elif [[ ${run_stage,} == "c" ]]; then
 		for idx in "${!logs_to_trim[@]}"; do
 			echo "  - $(basename ${logs_to_trim[$idx]}): from line ${log_cut_lines[$idx]} onward"
 		done
-		read -n1 -p "Proceed with removal? (y/n) " del_yn
-		echo ""
+		if [[ "${ZERO_SERVER_CONTINUE:-0}" == "1" ]]; then
+			del_yn="y"
+		else
+			read -n1 -p "Proceed with removal? (y/n) " del_yn
+			echo ""
+		fi
 		if [[ ${del_yn,,} == "y" ]]; then
 			if [[ ${#models_to_remove[@]} -gt 0 ]]; then
 				rm -f "${models_to_remove[@]}"

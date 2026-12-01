@@ -29,8 +29,12 @@ export PATH="${PY_BIN_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sb
 
 SP_BATCH="${SP_BATCH:-32}"
 SP_THREADS="${SP_THREADS:-4}"
+RESUME="${RESUME:-0}"
 
 CONF_STR="zero_server_port=${PORT}"
+if [[ "${RESUME}" == "1" && ":${EXTRA_CONF}:" != *":zero_start_iteration="* ]]; then
+    CONF_STR="${CONF_STR}:zero_start_iteration=0"
+fi
 if [[ -n "${EXTRA_CONF}" ]]; then
     CONF_STR="${CONF_STR}:${EXTRA_CONF}"
 fi
@@ -41,8 +45,13 @@ if [[ ! -x "build/galcon/minizero_galcon" ]]; then
     exit 1
 fi
 
+if [[ -d "${RUN_NAME}" && "${RESUME}" != "1" ]]; then
+    echo "Error: run directory '${RUN_NAME}' already exists. Set RESUME=1 to continue from the latest checkpoint, or remove it first." >&2
+    exit 1
+fi
+
 SERVER_ARGS=(galcon "${CFG_FILE}" "${END_ITER}" -n "${RUN_NAME}" -g "${GPU_ID}" -conf_str "${CONF_STR}")
-./scripts/zero-server.sh "${SERVER_ARGS[@]}" &
+ZERO_SERVER_CONTINUE="${RESUME}" ./scripts/zero-server.sh "${SERVER_ARGS[@]}" &
 SERVER_PID=$!
 
 for _ in $(seq 1 120); do

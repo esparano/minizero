@@ -39,7 +39,16 @@ High-signal notes for building, running, testing, and modifying Galcon in this r
 
   # 100% CPU-only mode (gpu=cpu, zero CUDA usage)
   SP_BATCH=32 SP_THREADS=4 nice -n 19 ./scripts/train-galcon.sh <run_name> 200 cfg/galcon_gaz_matched.cfg cpu 9998
+
+  # Resume an existing run non-interactively from the latest checkpoint (keeps models/SGFs/Elo state, trims any partial iter)
+  RESUME=1 ENABLE_ELO=1 SP_BATCH=16 SP_THREADS=2 nice -n 19 ./scripts/train-galcon.sh <run_name> 500 cfg/galcon_gaz_matched.cfg cpu 9998
   ```
+- **Resuming runs & `zero_start_iteration=0` gotcha:**
+  - `scripts/zero-server.sh` supports continuing an existing run directory (loading the latest `weight_iter_<step>.pkl` + `.pt` and trimming any partial/stale tail from `Training.log` and `op.log`), **but** only `zero_start_iteration=0` (or unset) means *"continue from the latest model"*. Because `cfg/galcon_gaz_matched.cfg` has `zero_start_iteration=1`, calling `zero-server.sh` directly without `-conf_str "...:zero_start_iteration=0"` will rewind to iteration 1 instead of resuming from the latest checkpoint.
+  - `RESUME=1 ./scripts/train-galcon.sh ...` handles this automatically: it sets `ZERO_SERVER_CONTINUE=1` (non-interactive) and injects `zero_start_iteration=0` unless explicitly overridden. Without `RESUME=1`, `train-galcon.sh` refuses to launch onto an existing run directory so it won't hang on interactive prompts or accidentally wipe a run.
+- **LightZero-compatible TensorBoard mirror & behavioral metrics (`tools/elo_ladder_galcon.py` + `tools/galcon_behavior_metrics.py`):**
+  - `ENABLE_ELO=1` runs `tools/elo_ladder_galcon.py` alongside training, writing LightZero-compatible scalars under `<run_dir>/log/{learner,evaluator,elo_evaluator}` (`learner_iter/policy_entropy_avg`, `learner_iter/action0_taken_rate_avg`, `learner_iter/policy_action0_prob_avg`, `learner_iter/total_grad_norm_before_clip_avg`, `async_learner/actor_learner_balance`, all 23+ `async_learner/behavior_*`, `evaluator_iter/behavior_*`, and `elo_iter/behavior_*`) so MiniZero and LightZero overlay directly on the same TensorBoard charts.
+  - To backfill `log/learner` on an existing run without running Elo matches, clear `<run_dir>/log/learner/events.*`, set `"last_mirrored_op_step": -1` in `<run_dir>/elo_ladder/state.json`, and run `tools/elo_ladder_galcon.py --run-dir <run_dir> --mirror-only` (or restart the Elo daemon).
 - **Configs:**
   - `cfg/galcon_gaz_matched.cfg`: `73.2k` params (`6` blocks × `16`ch, `nn_norm_type=LN` = `GroupNorm(1, C)`), `50` sims, Gumbel `m=8`, `batch=256`, `AdamW 3e-4`, ~160k transition window (`20 × 100` games), `rr ≈ 0.0375`. Matched to LightZero `main_5_landing7_GN`.
   - `cfg/galcon_gaz.cfg`: `297.0k` params (`3` blocks × `64`ch, `nn_norm_type=GN` = `GroupNorm(8, C)`).
