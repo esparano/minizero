@@ -4,6 +4,8 @@
 #include "create_network.h"
 #include "random.h"
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -139,7 +141,10 @@ void ActorGroup::run()
     while (true) {
         handleCommand();
 
-        if (!running_) { continue; }
+        if (!running_) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
         getSharedData()->actor_index_ = 0;
         for (auto& t : slave_threads_) { t->start(); }
         for (auto& t : slave_threads_) { t->finish(); }
@@ -199,9 +204,10 @@ void ActorGroup::handleIO()
 
 void ActorGroup::handleCommand()
 {
-    if (commands_.empty() || !getSharedData()->do_cpu_job_) { return; }
+    if (!getSharedData()->do_cpu_job_) { return; }
 
     std::lock_guard lock(getSharedData()->mutex_);
+    if (commands_.empty()) { return; }
     while (!commands_.empty()) {
         const std::string command = commands_.front();
         commands_.pop_front();
