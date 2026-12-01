@@ -651,6 +651,122 @@ def test_cpu_only_console_sp_and_train():
         )
         assert "Optimization_Done 2" in res_train.stdout, res_train.stderr
         assert (td_path / "model" / "weight_iter_2.pt").is_file()
+        for expected_key in (
+            "loss_total:",
+            "policy_entropy:",
+            "target_policy_entropy:",
+            "policy_action0_prob:",
+            "target_action0_prob:",
+            "total_grad_norm_before_clip:",
+        ):
+            assert expected_key in res_train.stderr, f"Missing {expected_key} in op.log stderr:\n{res_train.stderr}"
+
+        from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+
+        ea_tb = EventAccumulator(str(td_path / "tensorboard"))
+        ea_tb.Reload()
+        tb_tags = set(ea_tb.Tags().get("scalars", []))
+        required_train_tags = {
+            "train/loss_total",
+            "train/policy_entropy",
+            "train/target_policy_entropy",
+            "train/policy_action0_prob",
+            "train/target_action0_prob",
+            "train/total_grad_norm_before_clip",
+            "train/action0_taken_rate",
+            "selfplay/action0_taken_rate",
+        }
+        assert not (required_train_tags - tb_tags), f"Missing native TB tags: {required_train_tags - tb_tags}"
+
+
+def test_galcon_behavior_metrics_and_phase_balance():
+    """Verify GalconBehaviorTracker, SGF analyzer, and Training.log actor_learner_balance math."""
+    from galcon_bot_arena.bots import make_bot
+    from tools.elo_ladder_galcon import parse_training_log
+    from tools.eval_galcon_bots import _bot_pick_action
+    from tools.galcon_behavior_metrics import (
+        GalconBehaviorTracker,
+        GalconMetricsConfig,
+        analyze_sgf_file,
+    )
+
+    assert mz_py.load_config_file(str(MINIZERO_ROOT / "cfg" / "galcon_gaz_matched.cfg"))
+    env = mz_py.Environment()
+    cfg = GalconMetricsConfig.from_cfg_file(MINIZERO_ROOT / "cfg" / "galcon_gaz_matched.cfg")
+    tracker = GalconBehaviorTracker(cfg)
+
+    # Play one realistic expand-vs-expand game on seed 7 and build a MiniZero SGF record
+    env.reset_seed(7)
+    tracker.reset(env)
+    b1 = make_bot("expand")
+    b2 = make_bot("expand")
+    rng = np.random.RandomState(7)
+    sgf_moves = []
+    pass_count = 0
+    while not env.is_terminal():
+        cur = int(env.turn())
+        bot = b1 if cur == 1 else b2
+        act_id = _bot_pick_action(bot, "expand", env, cur, rng)
+        if act_id == 0:
+            pass_count += 1
+        sgf_moves.append(f";{'B' if cur == 1 else 'W'}[{act_id}]")
+        tracker.before_action(env, cur, act_id)
+        assert env.act(act_id)
+        tracker.after_step(env)
+
+    by_player, summary = tracker.finalize(env)
+    expected_pass_rate = pass_count / len(sgf_moves)
+    assert "early_neutral_prod_taken" in summary and summary["early_neutral_prod_taken"] > 0.0
+    assert "pass_rate_opening" in summary and 0.0 <= summary["pass_rate_opening"] <= 1.0
+    assert "target_neutral_share" in summary and summary["target_neutral_share"] > 0.0
+    assert "ships_in_flight_share" in summary and summary["ships_in_flight_share"] > 0.0
+    assert "prod_share_at_10s" in summary and "prod_share_at_half" in summary
+    assert "timeout_rate" in summary and "p1_win_rate" in summary
+    assert set(by_player.keys()) == {1, 2}
+
+    with tempfile.TemporaryDirectory(prefix="mz_galcon_bm_test_") as td:
+        td_path = Path(td)
+        sgf_path = td_path / "1.sgf"
+        sgf_path.write_text(f"(;GM[galcon_6p_8x8]SD[7]{''.join(sgf_moves)})\n")
+
+        act0_rate, sgf_summary = analyze_sgf_file(sgf_path, env, cfg=cfg, max_replay_games=4)
+        assert act0_rate is not None and math.isclose(act0_rate, expected_pass_rate, rel_tol=1e-6)
+        assert math.isclose(sgf_summary["early_neutral_prod_taken"], summary["early_neutral_prod_taken"], rel_tol=1e-6)
+        assert math.isclose(sgf_summary["ships_in_flight_share"], summary["ships_in_flight_share"], rel_tol=1e-6)
+
+        # Verify signed actor_learner_balance across actor-bottleneck, balanced, and learner-bottleneck iters
+        tlog = td_path / "Training.log"
+        tlog.write_text(
+            "[2026/11/30_21:00:00.000] [Iteration] =====1=====\n"
+            "[2026/11/30_21:00:00.000] [SelfPlay] Start 0\n"
+            "[2026/11/30_21:00:09.000] [SelfPlay] Finished.\n"
+            "[2026/11/30_21:00:09.000] [SelfPlay # Finished Games] 10\n"
+            "[2026/11/30_21:00:09.000] [SelfPlay Avg. Game Lengths] 50.0\n"
+            "[2026/11/30_21:00:09.000] [SelfPlay Avg. Game Returns] 0.0\n"
+            "[2026/11/30_21:00:09.000] [Optimization] Start.\n"
+            "[2026/11/30_21:00:10.000] [Optimization] Finished.\n"
+            "[2026/11/30_21:00:10.000] [Iteration] =====2=====\n"
+            "[2026/11/30_21:00:10.000] [SelfPlay] Start 10\n"
+            "[2026/11/30_21:00:15.000] [SelfPlay] Finished.\n"
+            "[2026/11/30_21:00:15.000] [SelfPlay # Finished Games] 10\n"
+            "[2026/11/30_21:00:15.000] [SelfPlay Avg. Game Lengths] 50.0\n"
+            "[2026/11/30_21:00:15.000] [SelfPlay Avg. Game Returns] 0.0\n"
+            "[2026/11/30_21:00:15.000] [Optimization] Start.\n"
+            "[2026/11/30_21:00:20.000] [Optimization] Finished.\n"
+            "[2026/11/30_21:00:20.000] [Iteration] =====3=====\n"
+            "[2026/11/30_21:00:20.000] [SelfPlay] Start 20\n"
+            "[2026/11/30_21:00:21.000] [SelfPlay] Finished.\n"
+            "[2026/11/30_21:00:21.000] [SelfPlay # Finished Games] 10\n"
+            "[2026/11/30_21:00:21.000] [SelfPlay Avg. Game Lengths] 50.0\n"
+            "[2026/11/30_21:00:21.000] [SelfPlay Avg. Game Returns] 0.0\n"
+            "[2026/11/30_21:00:21.000] [Optimization] Start.\n"
+            "[2026/11/30_21:00:30.000] [Optimization] Finished.\n"
+        )
+        iters = parse_training_log(tlog)
+        assert len(iters) == 3
+        assert math.isclose(iters[0]["actor_learner_balance"], -0.8, abs_tol=1e-6)  # SP bottleneck
+        assert math.isclose(iters[1]["actor_learner_balance"], 0.0, abs_tol=1e-6)   # Balanced
+        assert math.isclose(iters[2]["actor_learner_balance"], +0.8, abs_tol=1e-6)  # Learner bottleneck
 
 
 def test_elo_ladder_and_tb_mirror():
@@ -687,20 +803,48 @@ def test_elo_ladder_and_tb_mirror():
         torch.jit.script(net).save(str(pt0))
         torch.jit.script(net).save(str(pt10))
 
-        # Write realistic Training.log + op.log
+        # Write realistic Training.log + op.log + SGF (with SD[] so behavior replay runs)
         (td_path / "Training.log").write_text(
             "[2026/11/30_21:00:00.000] [Iteration] =====1=====\n"
-            "[2026/11/30_21:00:05.000] [SelfPlay # Finished Games] 10\n"
-            "[2026/11/30_21:00:05.000] [SelfPlay Avg. Game Lengths] 50.000000\n"
-            "[2026/11/30_21:00:05.000] [SelfPlay Avg. Game Returns] 0.200000\n"
+            "[2026/11/30_21:00:00.000] [SelfPlay] Start 0\n"
+            "[2026/11/30_21:00:08.000] [SelfPlay] Finished.\n"
+            "[2026/11/30_21:00:08.000] [SelfPlay # Finished Games] 10\n"
+            "[2026/11/30_21:00:08.000] [SelfPlay Avg. Game Lengths] 50.000000\n"
+            "[2026/11/30_21:00:08.000] [SelfPlay Avg. Game Returns] 0.200000\n"
+            "[2026/11/30_21:00:08.000] [Optimization] Start.\n"
+            "[2026/11/30_21:00:10.000] [Optimization] Finished.\n"
         )
         (td_path / "op.log").write_text(
-            "[2026-11-30 21:00:06] [Iteration] =====1=====\n"
-            "[2026-11-30 21:00:07] nn step 10, lr: 0.0003.\n"
+            "[2026-11-30 21:00:08] [Iteration] =====1=====\n"
+            "[2026-11-30 21:00:10] nn step 10, lr: 0.0003.\n"
+            "\tloss_total: 4.00000\n"
             "\tloss_policy: 3.50000\n"
             "\taccuracy_policy: 0.25000\n"
             "\tloss_value: 0.50000\n"
+            "\tpolicy_entropy: 4.10000\n"
+            "\ttarget_policy_entropy: 1.85000\n"
+            "\tpolicy_action0_prob: 0.12000\n"
+            "\ttarget_action0_prob: 0.15000\n"
+            "\tpredicted_values: 0.05000\n"
+            "\ttarget_value: 0.10000\n"
+            "\ttotal_grad_norm_before_clip: 0.72000\n"
         )
+        # Generate a real 20-step SGF record using expand bot so neutral captures & action0 rate are realistic
+        from galcon_bot_arena.bots import make_bot
+        from tools.eval_galcon_bots import _bot_pick_action
+
+        assert mz_py.load_config_file(str(cfg_file))
+        tmp_env = mz_py.Environment()
+        tmp_env.reset_seed(42)
+        b_exp = make_bot("expand")
+        rng_sgf = np.random.RandomState(42)
+        sgf_moves = []
+        while not tmp_env.is_terminal():
+            cur = int(tmp_env.turn())
+            aid = _bot_pick_action(b_exp, "expand", tmp_env, cur, rng_sgf)
+            sgf_moves.append(f";{'B' if cur == 1 else 'W'}[{aid}]")
+            assert tmp_env.act(aid)
+        (td_path / "sgf" / "1.sgf").write_text(f"(;GM[galcon_6p_8x8]SD[42]{''.join(sgf_moves)})\n")
 
         daemon = MiniZeroEloDaemon(
             run_dir=td_path,
@@ -746,9 +890,57 @@ def test_elo_ladder_and_tb_mirror():
 
         # Verify LightZero-compatible TensorBoard tags
         for sub, required in [
-            ("learner", {"learner_iter/policy_loss_avg", "learner_iter/value_loss_avg", "async_learner/ingested_envsteps", "async_learner/replay_ratio"}),
-            ("evaluator", {"evaluator_iter/eval_episode_return_mean", "evaluator_iter/eval/episode_length"}),
-            ("elo_evaluator", {"elo_iter/rating", "elo_iter/best_rating", "elo_step/rating"}),
+            (
+                "learner",
+                {
+                    "learner_iter/policy_loss_avg",
+                    "learner_iter/value_loss_avg",
+                    "learner_iter/total_loss_avg",
+                    "learner_iter/policy_entropy_avg",
+                    "learner_iter/target_policy_entropy_avg",
+                    "learner_iter/policy_action0_prob_avg",
+                    "learner_iter/action0_taken_rate_avg",
+                    "learner_iter/total_grad_norm_before_clip_avg",
+                    "learner_iter/predicted_values_avg",
+                    "learner_iter/target_value_avg",
+                    "async_learner/ingested_envsteps",
+                    "async_learner/ingested_episodes",
+                    "async_learner/replay_ratio",
+                    "async_learner/actor_learner_balance",
+                    "async_learner/sp_time_sec",
+                    "async_learner/op_time_sec",
+                    "async_learner/behavior_p1_win_rate",
+                    "async_learner/behavior_action0_taken_rate",
+                    "async_learner/behavior_early_neutral_prod_taken",
+                    "async_learner/behavior_pass_rate_opening",
+                    "async_learner/behavior_ships_in_flight_share",
+                    "async_learner/behavior_timeout_rate",
+                },
+            ),
+            (
+                "evaluator",
+                {
+                    "evaluator_iter/eval_episode_return_mean",
+                    "evaluator_iter/eval/episode_length",
+                    "evaluator_iter/behavior_early_neutral_prod_taken",
+                    "evaluator_iter/behavior_pass_rate_opening",
+                    "evaluator_iter/behavior_timeout_rate",
+                    "evaluator_step/behavior_early_neutral_prod_taken",
+                },
+            ),
+            (
+                "elo_evaluator",
+                {
+                    "elo_iter/rating",
+                    "elo_iter/best_rating",
+                    "elo_step/rating",
+                    "elo_iter/behavior_early_neutral_prod_taken",
+                    "elo_iter/behavior_pass_rate_opening",
+                    "elo_iter/behavior_timeout_rate",
+                    "elo_iter/behavior_p1_minus_p2_win_rate",
+                    "elo_step/behavior_early_neutral_prod_taken",
+                },
+            ),
         ]:
             ea = EventAccumulator(str(td_path / "log" / sub))
             ea.Reload()

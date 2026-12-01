@@ -15,6 +15,7 @@ Persists ladder state & promoted checkpoints under <run_dir>/elo_ladder/ (full r
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import json
 import math
 import os
@@ -38,34 +39,93 @@ from build.galcon import minizero_py as mz_py
 from galcon_bot_arena.bots import make_bot
 from galcon_bot_arena.elo.elo_rating import EloLadder, MatchRecord, PlayerEntry
 from tools.eval_galcon_bots import MiniZeroConsolePlayer, MiniZeroPolicyPlayer, _bot_pick_action
+from tools.galcon_behavior_metrics import (
+    GalconBehaviorTracker,
+    GalconMetricsConfig,
+    analyze_sgf_file,
+)
 
 _CKPT_RE = re.compile(r"^weight_iter_(\d+)\.pt$")
 _OP_STEP_RE = re.compile(r"nn step (\d+),\s*lr:\s*([0-9eE.+-]+)\.")
-_OP_KV_RE = re.compile(r"^\s*(loss_policy|accuracy_policy|loss_value):\s*([0-9eE.+-]+)\s*$")
+_OP_KV_RE = re.compile(r"^\s*([a-zA-Z0-9_]+):\s*([0-9eE.+-]+)\s*$")
+_TS_RE = re.compile(r"^\[(\d{4}/\d{2}/\d{2}_\d{2}:\d{2}:\d{2}(?:\.\d+)?)\]")
 _SP_ITER_RE = re.compile(r"\[Iteration\]\s*=+(\d+)=+")
+_SP_START_RE = re.compile(r"\[SelfPlay\]\s+Start\b")
+_SP_END_RE = re.compile(r"\[SelfPlay\]\s+Finished\.")
+_OP_START_RE = re.compile(r"\[Optimization\]\s+Start\.")
+_OP_END_RE = re.compile(r"\[Optimization\]\s+Finished\.")
 _SP_GAMES_RE = re.compile(r"\[SelfPlay # Finished Games\]\s*(\d+)")
 _SP_LEN_RE = re.compile(r"\[SelfPlay Avg\. Game Lengths\]\s*([0-9eE.+-]+)")
 _SP_RET_RE = re.compile(r"\[SelfPlay Avg\. Game Returns\]\s*([0-9eE.+-]+)")
 
 
+def _parse_log_timestamp(raw: str) -> Optional[float]:
+    m = _TS_RE.match(raw)
+    if not m:
+        return None
+    ts = m.group(1)
+    fmt = "%Y/%m/%d_%H:%M:%S.%f" if "." in ts else "%Y/%m/%d_%H:%M:%S"
+    try:
+        return datetime.strptime(ts, fmt).timestamp()
+    except ValueError:
+        return None
+
+
+def _finalize_training_iter(cur: Dict[str, float]) -> None:
+    sp_t0 = cur.get("_sp_t0")
+    sp_t1 = cur.get("_sp_t1")
+    if sp_t0 is not None and sp_t1 is not None and sp_t1 >= sp_t0:
+        cur["sp_time_sec"] = float(sp_t1 - sp_t0)
+    op_t0 = cur.get("_op_t0")
+    op_t1 = cur.get("_op_t1")
+    if op_t0 is not None and op_t1 is not None and op_t1 >= op_t0:
+        cur["op_time_sec"] = float(op_t1 - op_t0)
+    sp_dur = cur.get("sp_time_sec")
+    op_dur = cur.get("op_time_sec")
+    if sp_dur is not None and op_dur is not None and (sp_dur + op_dur) > 1e-9:
+        tot = sp_dur + op_dur
+        cur["sp_time_fraction"] = float(sp_dur / tot)
+        # Same sign convention as LightZero compute_actor_learner_balance:
+        #   -1.0 => actors (self-play) bottleneck; 0.0 => balanced; +1.0 => learner (op) bottleneck
+        cur["actor_learner_balance"] = float((op_dur - sp_dur) / tot)
+
+
 def parse_training_log(path: Path) -> List[Dict[str, float]]:
-    """Parse per-iteration self-play summaries from MiniZero Training.log."""
+    """Parse per-iteration self-play summaries & phase timings from MiniZero Training.log."""
     if not path.is_file():
         return []
     iters: List[Dict[str, float]] = []
     cur: Optional[Dict[str, float]] = None
     cum_envsteps = 0.0
+    cum_episodes = 0.0
     for raw in path.read_text(errors="ignore").splitlines():
+        ts = _parse_log_timestamp(raw)
         m = _SP_ITER_RE.search(raw)
         if m:
             if cur is not None and "games" in cur and "avg_len" in cur:
                 cum_envsteps += round(cur["games"] * cur["avg_len"])
+                cum_episodes += cur["games"]
                 cur["cum_envsteps"] = cum_envsteps
+                cur["cum_episodes"] = cum_episodes
+                _finalize_training_iter(cur)
                 iters.append(cur)
             cur = {"iteration": float(int(m.group(1)))}
             continue
         if cur is None:
             continue
+        if ts is not None:
+            if _SP_START_RE.search(raw) and "_sp_t0" not in cur:
+                cur["_sp_t0"] = ts
+                continue
+            if _SP_END_RE.search(raw):
+                cur["_sp_t1"] = ts
+                continue
+            if _OP_START_RE.search(raw) and "_op_t0" not in cur:
+                cur["_op_t0"] = ts
+                continue
+            if _OP_END_RE.search(raw):
+                cur["_op_t1"] = ts
+                continue
         mg = _SP_GAMES_RE.search(raw)
         if mg:
             cur["games"] = float(int(mg.group(1)))
@@ -80,7 +140,10 @@ def parse_training_log(path: Path) -> List[Dict[str, float]]:
             continue
     if cur is not None and "games" in cur and "avg_len" in cur:
         cum_envsteps += round(cur["games"] * cur["avg_len"])
+        cum_episodes += cur["games"]
         cur["cum_envsteps"] = cum_envsteps
+        cur["cum_episodes"] = cum_episodes
+        _finalize_training_iter(cur)
         iters.append(cur)
     return iters
 
@@ -155,9 +218,12 @@ def _play_single_game(
     p2_obj,
     p2_name: str,
     rng_seed: int,
-) -> Tuple[float, int]:
-    """Play one Galcon game; returns (score_p1 in {-1, 0, +1}, num_steps)."""
+    tracker: Optional[GalconBehaviorTracker] = None,
+) -> Tuple[float, int, Optional[Dict[int, Dict[str, float]]]]:
+    """Play one Galcon game; returns (score_p1 in {-1, 0, +1}, num_steps, by_player_behavior)."""
     env.reset_seed(map_seed)
+    if tracker is not None:
+        tracker.reset(env)
     for kind, obj in ((p1_kind, p1_obj), (p2_kind, p2_obj)):
         if kind == "console" and obj is not None:
             obj.reset_seed(map_seed)
@@ -184,9 +250,16 @@ def _play_single_game(
         if other_kind == "console" and other_obj is not None:
             other_obj.play(cur, act_id)
 
+        if tracker is not None:
+            tracker.before_action(env, cur, act_id)
         assert env.act(act_id), f"Illegal action {act_id} by player {cur} ({act_name})"
+        if tracker is not None:
+            tracker.after_step(env)
 
-    return float(env.eval_score(False)), int(env.step_count())
+    by_player = None
+    if tracker is not None:
+        by_player, _ = tracker.finalize(env)
+    return float(env.eval_score(False)), int(env.step_count()), by_player
 
 
 def play_paired_match(
@@ -198,38 +271,63 @@ def play_paired_match(
     b_kind: str,
     b_obj,
     b_name: str,
-) -> Dict[str, float]:
+    tracker: Optional[GalconBehaviorTracker] = None,
+) -> Dict[str, object]:
     """Play 2*len(seeds) side-swapped games on identical map seeds."""
     wins_a = draws = losses_a = 0
+    wins_a_p1 = draws_a_p1 = games_a_p1 = 0
+    wins_a_p2 = draws_a_p2 = games_a_p2 = 0
     p1_wins = p1_draws = p1_games = 0
     total_steps = 0
+    behavior_a: Dict[str, List[float]] = {}
+
+    def _accum_behavior(bm: Optional[Dict[str, float]]) -> None:
+        if not bm:
+            return
+        for bk, bv in bm.items():
+            if math.isfinite(bv):
+                behavior_a.setdefault(bk, []).append(float(bv))
 
     for map_seed in seeds:
         # Game 1: A as P1, B as P2
-        s1, st1 = _play_single_game(env, map_seed, a_kind, a_obj, a_name, b_kind, b_obj, b_name, map_seed * 31 + 1)
+        s1, st1, bp1 = _play_single_game(
+            env, map_seed, a_kind, a_obj, a_name, b_kind, b_obj, b_name, map_seed * 31 + 1, tracker=tracker
+        )
         total_steps += st1
         p1_games += 1
+        games_a_p1 += 1
         if s1 > 0:
             wins_a += 1
+            wins_a_p1 += 1
             p1_wins += 1
         elif s1 < 0:
             losses_a += 1
         else:
             draws += 1
+            draws_a_p1 += 1
             p1_draws += 1
+        if bp1 is not None:
+            _accum_behavior(bp1.get(1))
 
         # Game 2: B as P1, A as P2
-        s2, st2 = _play_single_game(env, map_seed, b_kind, b_obj, b_name, a_kind, a_obj, a_name, map_seed * 31 + 2)
+        s2, st2, bp2 = _play_single_game(
+            env, map_seed, b_kind, b_obj, b_name, a_kind, a_obj, a_name, map_seed * 31 + 2, tracker=tracker
+        )
         total_steps += st2
         p1_games += 1
+        games_a_p2 += 1
         if s2 > 0:
             losses_a += 1
             p1_wins += 1
         elif s2 < 0:
             wins_a += 1
+            wins_a_p2 += 1
         else:
             draws += 1
+            draws_a_p2 += 1
             p1_draws += 1
+        if bp2 is not None:
+            _accum_behavior(bp2.get(2))
 
     n_games = wins_a + draws + losses_a
     return {
@@ -240,6 +338,13 @@ def play_paired_match(
         "total_steps": total_steps,
         "p1_score": p1_wins + 0.5 * p1_draws,
         "p1_games": p1_games,
+        "wins_a_p1": wins_a_p1,
+        "draws_a_p1": draws_a_p1,
+        "games_a_p1": games_a_p1,
+        "wins_a_p2": wins_a_p2,
+        "draws_a_p2": draws_a_p2,
+        "games_a_p2": games_a_p2,
+        "behavior_a": behavior_a,
     }
 
 
@@ -315,6 +420,9 @@ class MiniZeroEloDaemon:
 
         assert mz_py.load_config_file(str(self.cfg_path)), f"Failed to load cfg {self.cfg_path}"
         self.env = mz_py.Environment()
+        self.metrics_cfg = GalconMetricsConfig.from_cfg_file(self.cfg_path)
+        self._behavior_tracker = GalconBehaviorTracker(self.metrics_cfg)
+        self._sgf_metrics_cache: Dict[int, Tuple[Optional[float], Dict[str, float]]] = {}
 
         if self.state_path.is_file():
             data = json.loads(self.state_path.read_text())
@@ -355,11 +463,30 @@ class MiniZeroEloDaemon:
         os.replace(tmp, self.state_path)
         self.leaderboard_path.write_text(self.ladder.format_leaderboard() + "\n")
 
+    def _get_sgf_metrics(self, iteration: int) -> Tuple[Optional[float], Dict[str, float]]:
+        if iteration <= 0:
+            return None, {}
+        if iteration not in self._sgf_metrics_cache:
+            sgf_path = self.run_dir / "sgf" / f"{iteration}.sgf"
+            if sgf_path.is_file():
+                self._sgf_metrics_cache[iteration] = analyze_sgf_file(
+                    sgf_path, self.env, cfg=self.metrics_cfg, max_replay_games=32
+                )
+            else:
+                return None, {}
+        return self._sgf_metrics_cache[iteration]
+
     def mirror_learner_logs(self) -> Tuple[List[Dict[str, float]], List[Dict[str, float]]]:
         sp_iters = parse_training_log(self.run_dir / "Training.log")
         op_rows = parse_op_log(self.run_dir / "op.log")
 
         iter_sp_map = {int(r["iteration"]): r for r in sp_iters}
+        # Track most recent completed timing snapshot as fallback if current iter's Optimization isn't finished yet
+        latest_timed_sp: Optional[Dict[str, float]] = None
+        for r in sp_iters:
+            if "actor_learner_balance" in r:
+                latest_timed_sp = r
+
         wrote = False
         for row in op_rows:
             step = int(row["step"])
@@ -369,22 +496,68 @@ class MiniZeroEloDaemon:
                 self.learner_tb.add_scalar("learner_iter/policy_loss_avg", row["loss_policy"], step)
             if "loss_value" in row:
                 self.learner_tb.add_scalar("learner_iter/value_loss_avg", row["loss_value"], step)
+            if "loss_total" in row:
+                self.learner_tb.add_scalar("learner_iter/total_loss_avg", row["loss_total"], step)
+            elif "loss_policy" in row and "loss_value" in row:
+                self.learner_tb.add_scalar(
+                    "learner_iter/total_loss_avg", row["loss_policy"] + row["loss_value"], step
+                )
             if "accuracy_policy" in row:
                 self.learner_tb.add_scalar("learner_iter/policy_accuracy_avg", row["accuracy_policy"], step)
+            if "policy_entropy" in row:
+                self.learner_tb.add_scalar("learner_iter/policy_entropy_avg", row["policy_entropy"], step)
+            if "target_policy_entropy" in row:
+                self.learner_tb.add_scalar("learner_iter/target_policy_entropy_avg", row["target_policy_entropy"], step)
+            if "policy_action0_prob" in row:
+                self.learner_tb.add_scalar("learner_iter/policy_action0_prob_avg", row["policy_action0_prob"], step)
+            if "target_action0_prob" in row:
+                self.learner_tb.add_scalar("learner_iter/target_action0_prob_avg", row["target_action0_prob"], step)
+            if "total_grad_norm_before_clip" in row:
+                self.learner_tb.add_scalar(
+                    "learner_iter/total_grad_norm_before_clip_avg", row["total_grad_norm_before_clip"], step
+                )
+            if "predicted_values" in row:
+                self.learner_tb.add_scalar("learner_iter/predicted_values_avg", row["predicted_values"], step)
+            if "target_value" in row:
+                self.learner_tb.add_scalar("learner_iter/target_value_avg", row["target_value"], step)
             if "lr" in row:
                 self.learner_tb.add_scalar("learner_iter/cur_lr_avg", row["lr"], step)
 
             it = int(row["iteration"])
+            sgf_action0_rate, sgf_behavior = self._get_sgf_metrics(it)
+            if sgf_action0_rate is not None:
+                self.learner_tb.add_scalar("learner_iter/action0_taken_rate_avg", sgf_action0_rate, step)
+                self.learner_tb.add_scalar("async_learner/behavior_action0_taken_rate", sgf_action0_rate, step)
+            elif "target_action0_prob" in row:
+                self.learner_tb.add_scalar("learner_iter/action0_taken_rate_avg", row["target_action0_prob"], step)
+
             sp = iter_sp_map.get(it) or (sp_iters[-1] if sp_iters else None)
             if sp is not None:
                 cum_env = float(sp["cum_envsteps"])
                 self.learner_tb.add_scalar("async_learner/ingested_envsteps", cum_env, step)
+                if "cum_episodes" in sp:
+                    self.learner_tb.add_scalar("async_learner/ingested_episodes", float(sp["cum_episodes"]), step)
                 if cum_env > 0:
                     self.learner_tb.add_scalar("async_learner/replay_ratio", step / cum_env, step)
                 if "avg_len" in sp:
                     self.learner_tb.add_scalar("async_learner/avg_game_length", sp["avg_len"], step)
                 if "avg_ret" in sp:
                     self.learner_tb.add_scalar("async_learner/behavior_p1_win_rate", 0.5 * (sp["avg_ret"] + 1.0), step)
+
+                timing_src = sp if "actor_learner_balance" in sp else latest_timed_sp
+                if timing_src is not None and "actor_learner_balance" in timing_src:
+                    self.learner_tb.add_scalar(
+                        "async_learner/actor_learner_balance", timing_src["actor_learner_balance"], step
+                    )
+                    self.learner_tb.add_scalar("async_learner/sp_time_sec", timing_src["sp_time_sec"], step)
+                    self.learner_tb.add_scalar("async_learner/op_time_sec", timing_src["op_time_sec"], step)
+                    self.learner_tb.add_scalar("async_learner/sp_time_fraction", timing_src["sp_time_fraction"], step)
+
+            for bk, bv in sgf_behavior.items():
+                if bk == "p1_win_rate" and sp is not None and "avg_ret" in sp:
+                    continue  # exact full-iteration p1_win_rate already logged from Training.log
+                if math.isfinite(bv):
+                    self.learner_tb.add_scalar(f"async_learner/behavior_{bk}", bv, step)
 
             self.last_mirrored_op_step = step
             wrote = True
@@ -433,6 +606,10 @@ class MiniZeroEloDaemon:
             tot_wins = tot_draws = tot_losses = tot_steps = 0
             tot_p1_score = 0.0
             tot_p1_games = 0
+            tot_wins_as_p1 = tot_draws_as_p1 = tot_games_as_p1 = 0
+            tot_wins_as_p2 = tot_draws_as_p2 = tot_games_as_p2 = 0
+            elo_behavior_pools: Dict[str, List[float]] = {}
+            random_behavior_pools: Dict[str, List[float]] = {}
             random_res_accum = {"wins_a": 0, "draws": 0, "losses_a": 0, "games": 0, "total_steps": 0}
 
             for opp_idx, opp in enumerate(opponents):
@@ -440,11 +617,17 @@ class MiniZeroEloDaemon:
                 if opp.kind == "bot":
                     bot_name = opp.bot_type or opp.player_id.replace("bot:", "")
                     opp_obj = make_bot(bot_name) if bot_name not in ("random", "pass") else None
-                    res = play_paired_match(self.env, seeds, cand_kind, cand_obj, candidate_id, "bot", opp_obj, bot_name)
+                    res = play_paired_match(
+                        self.env, seeds, cand_kind, cand_obj, candidate_id, "bot", opp_obj, bot_name,
+                        tracker=self._behavior_tracker,
+                    )
                 else:
                     assert opp.ckpt_path is not None and Path(opp.ckpt_path).is_file(), f"Missing rung {opp.ckpt_path}"
                     opp_kind, opp_obj = self._get_player("opp", Path(opp.ckpt_path))
-                    res = play_paired_match(self.env, seeds, cand_kind, cand_obj, candidate_id, opp_kind, opp_obj, opp.player_id)
+                    res = play_paired_match(
+                        self.env, seeds, cand_kind, cand_obj, candidate_id, opp_kind, opp_obj, opp.player_id,
+                        tracker=self._behavior_tracker,
+                    )
 
                 rec = MatchRecord(
                     player_a=candidate_id,
@@ -462,6 +645,14 @@ class MiniZeroEloDaemon:
                 tot_steps += int(res["total_steps"])
                 tot_p1_score += float(res["p1_score"])
                 tot_p1_games += int(res["p1_games"])
+                tot_wins_as_p1 += int(res["wins_a_p1"])
+                tot_draws_as_p1 += int(res["draws_a_p1"])
+                tot_games_as_p1 += int(res["games_a_p1"])
+                tot_wins_as_p2 += int(res["wins_a_p2"])
+                tot_draws_as_p2 += int(res["draws_a_p2"])
+                tot_games_as_p2 += int(res["games_a_p2"])
+                for bk, bvals in res["behavior_a"].items():
+                    elo_behavior_pools.setdefault(bk, []).extend(bvals)
 
                 wr = rec.win_rate_a
                 if opp.kind == "bot":
@@ -470,6 +661,8 @@ class MiniZeroEloDaemon:
                     if bot_name == "random":
                         for k in random_res_accum:
                             random_res_accum[k] += int(res[k])
+                        for bk, bvals in res["behavior_a"].items():
+                            random_behavior_pools.setdefault(bk, []).extend(bvals)
                 if champ_before_id is not None and opp.player_id == champ_before_id:
                     score_vs_champ = wr
                 if opp.player_id == self.ladder.anchor_id:
@@ -485,9 +678,14 @@ class MiniZeroEloDaemon:
             if extra_rand_games > 0:
                 extra_pairs = max(1, (extra_rand_games + 1) // 2)
                 rand_seeds = list(range(seed_base + 500, seed_base + 500 + extra_pairs))
-                rres = play_paired_match(self.env, rand_seeds, cand_kind, cand_obj, candidate_id, "bot", None, "random")
+                rres = play_paired_match(
+                    self.env, rand_seeds, cand_kind, cand_obj, candidate_id, "bot", None, "random",
+                    tracker=self._behavior_tracker,
+                )
                 for k in random_res_accum:
                     random_res_accum[k] += int(rres[k])
+                for bk, bvals in rres["behavior_a"].items():
+                    random_behavior_pools.setdefault(bk, []).extend(bvals)
 
             # Joint Bradley-Terry fit with transient candidate
             est_map = self.ladder.fit_with_candidate(candidate_id, new_matches, ignore_existing_matches=True)
@@ -576,6 +774,12 @@ class MiniZeroEloDaemon:
             self.eval_tb.add_scalar("evaluator_iter/eval/episode_length", rand_len, step)
             self.eval_tb.add_scalar("evaluator_step/eval_episode_return_mean", rand_ret, envsteps)
             self.eval_tb.add_scalar("evaluator_step/eval/episode_length", rand_len, envsteps)
+            for bk, bvals in sorted(random_behavior_pools.items()):
+                if bvals:
+                    mean_val = float(sum(bvals) / len(bvals))
+                    if math.isfinite(mean_val):
+                        self.eval_tb.add_scalar(f"evaluator_iter/behavior_{bk}", mean_val, step)
+                        self.eval_tb.add_scalar(f"evaluator_step/behavior_{bk}", mean_val, envsteps)
             self.eval_tb.flush()
 
             # Log LightZero-compatible elo_iter/* & elo_step/*
@@ -599,6 +803,15 @@ class MiniZeroEloDaemon:
                 scalars["win_rate_vs_anchor"] = score_vs_anchor
             for bname, bwr in bot_win_rates.items():
                 scalars[f"win_rate_vs_bot_{bname}"] = bwr
+            for bk, bvals in sorted(elo_behavior_pools.items()):
+                if bvals:
+                    mean_val = float(sum(bvals) / len(bvals))
+                    if math.isfinite(mean_val):
+                        scalars[f"behavior_{bk}"] = mean_val
+            if tot_games_as_p1 > 0 and tot_games_as_p2 > 0:
+                wr_p1 = (tot_wins_as_p1 + 0.5 * tot_draws_as_p1) / tot_games_as_p1
+                wr_p2 = (tot_wins_as_p2 + 0.5 * tot_draws_as_p2) / tot_games_as_p2
+                scalars["behavior_p1_minus_p2_win_rate"] = float(wr_p1 - wr_p2)
 
             for k, v in scalars.items():
                 self.elo_tb.add_scalar(f"elo_iter/{k}", float(v), step)
@@ -686,6 +899,11 @@ def main() -> None:
     parser.add_argument("--eval-random-games", type=int, default=16)
     parser.add_argument("--poll-interval", type=float, default=15.0)
     parser.add_argument("--once", action="store_true", help="Evaluate once and exit")
+    parser.add_argument(
+        "--mirror-only",
+        action="store_true",
+        help="Only mirror Training.log/op.log/sgf metrics to log/learner and exit (no Elo games)",
+    )
     args = parser.parse_args()
 
     run_dir = args.run_dir.resolve()
@@ -718,7 +936,12 @@ def main() -> None:
         eval_random_games=args.eval_random_games,
         poll_interval=args.poll_interval,
     )
-    if args.once:
+    if args.mirror_only:
+        try:
+            daemon.mirror_learner_logs()
+        finally:
+            daemon.close()
+    elif args.once:
         try:
             daemon.step_once()
         finally:

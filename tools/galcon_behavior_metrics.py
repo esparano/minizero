@@ -1,0 +1,664 @@
+#!/usr/bin/env python3
+"""Galcon behavioral metrics tracker & SGF replay analyzer for MiniZero.
+
+Zero LightZero dependency — mirrors LightZero's exact Galcon behavioral metric
+definitions (zoo/board_games/galcon/envs/galcon_env.py) using only
+minizero_py.Environment so MiniZero and LightZero runs overlay directly on the
+same TensorBoard charts:
+  - async_learner/behavior_*
+  - evaluator_iter/behavior_* & evaluator_step/behavior_*
+  - elo_iter/behavior_* & elo_step/behavior_*
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+PRODUCTION_DIVISOR = 50.0  # production=100 => 2.0 ships/sec
+PLAYER_NEUTRAL = 0
+PLAYER_1 = 1
+PLAYER_2 = 2
+
+_SD_RE = re.compile(r"SD\[(\d+)\]")
+_MOVE_RE = re.compile(r";([BW])\[(\d+)\]")
+
+
+@dataclass(frozen=True)
+class GalconMetricsConfig:
+    max_episode_steps: int = 100
+    tick_seconds: float = 0.25
+    grid_square_size: float = 25.0
+    grid_max_x: float = 100.0
+    grid_max_y: float = 100.0
+    send_ratio: float = 0.5
+    min_send_ships: float = 1.0
+    enable_fleet_redirection: bool = False
+
+    @property
+    def grid_width(self) -> int:
+        return int(math.ceil((2.0 * self.grid_max_x) / self.grid_square_size))
+
+    @property
+    def grid_height(self) -> int:
+        return int(math.ceil((2.0 * self.grid_max_y) / self.grid_square_size))
+
+    @property
+    def grid_cells(self) -> int:
+        return self.grid_width * self.grid_height
+
+    @property
+    def pair_action_count(self) -> int:
+        return self.grid_cells * self.grid_cells
+
+    @property
+    def total_num_actions(self) -> int:
+        if self.enable_fleet_redirection:
+            return 2 * self.pair_action_count + 1
+        return self.pair_action_count + 1
+
+    @classmethod
+    def from_cfg_file(cls, cfg_path: Optional[Path]) -> "GalconMetricsConfig":
+        if cfg_path is None or not Path(cfg_path).is_file():
+            return cls()
+        kv: Dict[str, str] = {}
+        for raw in Path(cfg_path).read_text(errors="ignore").splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if not line or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            kv[k.strip()] = v.strip()
+
+        def _int(key: str, default: int) -> int:
+            return int(kv[key]) if key in kv and kv[key] != "" else default
+
+        def _float(key: str, default: float) -> float:
+            return float(kv[key]) if key in kv and kv[key] != "" else default
+
+        def _bool(key: str, default: bool) -> bool:
+            if key not in kv or kv[key] == "":
+                return default
+            return kv[key].lower() in ("1", "true", "yes", "on")
+
+        return cls(
+            max_episode_steps=_int("env_galcon_max_episode_steps", 100),
+            tick_seconds=_float("env_galcon_tick_seconds", 0.25),
+            grid_square_size=_float("env_galcon_grid_square_size", 25.0),
+            grid_max_x=_float("env_galcon_grid_max_x", 100.0),
+            grid_max_y=_float("env_galcon_grid_max_y", 100.0),
+            send_ratio=_float("env_galcon_send_ratio", 0.5),
+            min_send_ships=_float("env_galcon_min_send_ships", 1.0),
+            enable_fleet_redirection=_bool("env_galcon_enable_fleet_redirection", False),
+        )
+
+
+def _world_to_cell(x: float, y: float, cfg: GalconMetricsConfig) -> int:
+    gx = int(math.floor((x + cfg.grid_max_x) / cfg.grid_square_size))
+    gy = int(math.floor((y + cfg.grid_max_y) / cfg.grid_square_size))
+    gx = max(0, min(cfg.grid_width - 1, gx))
+    gy = max(0, min(cfg.grid_height - 1, gy))
+    return gy * cfg.grid_width + gx
+
+
+class GalconBehaviorTracker:
+    """Tracks per-episode Galcon behavioral diagnostics identically to LightZero."""
+
+    def __init__(self, cfg: Optional[GalconMetricsConfig] = None) -> None:
+        self.cfg = cfg or GalconMetricsConfig()
+        self._reset_fields()
+
+    def _reset_fields(self) -> None:
+        tick_s = max(float(self.cfg.tick_seconds), 1e-6)
+        max_sec = max(1, int(self.cfg.max_episode_steps)) * tick_s
+        early_t_sec = min(10.0, 0.25 * max_sec)
+        early_payback_t_sec = min(15.0, 0.35 * max_sec)
+        self._early_steps: int = max(1, int(round(early_t_sec / tick_s)))
+        self._early_payback_steps: int = max(self._early_steps, int(round(early_payback_t_sec / tick_s)))
+        self._early_snapshot_taken: bool = False
+
+        self._home_id: Dict[int, Optional[int]] = {PLAYER_1: None, PLAYER_2: None}
+        self._home_pos: Dict[int, Optional[Tuple[float, float]]] = {PLAYER_1: None, PLAYER_2: None}
+        self._neutral_meta: Dict[int, Tuple[float, float, int]] = {}
+        self._first_capturer: Dict[int, int] = {}
+        self._first_capture_step: Dict[int, int] = {}
+
+        self._early_cheap_left: Dict[int, float] = {PLAYER_1: 0.0, PLAYER_2: 0.0}
+        self._early_home_rush_ships: Dict[int, float] = {PLAYER_1: 0.0, PLAYER_2: 0.0}
+        self._pass_history: Dict[int, List[int]] = {PLAYER_1: [], PLAYER_2: []}
+        self._ahead_turns: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
+        self._ahead_pass_turns: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
+
+        self._non_pass: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
+        self._target_neutral: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
+        self._target_enemy: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
+        self._target_reinforce: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
+        self._target_defend: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
+        self._target_forward_relay: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
+        self._redirects: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
+        self._planet_sends: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
+        self._send_frac_sum: Dict[int, float] = {PLAYER_1: 0.0, PLAYER_2: 0.0}
+
+        self._rear_share_sum: Dict[int, float] = {PLAYER_1: 0.0, PLAYER_2: 0.0}
+        self._rear_share_ticks: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
+        self._flight_share_sum: Dict[int, float] = {PLAYER_1: 0.0, PLAYER_2: 0.0}
+        self._flight_share_ticks: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
+        self._p1_prod_share_hist: List[float] = []
+
+        self._prev_prod: Dict[int, float] = {PLAYER_1: 0.0, PLAYER_2: 0.0}
+        self._prev_ships: Dict[int, float] = {PLAYER_1: 0.0, PLAYER_2: 0.0}
+        self._p1_alive_last: bool = True
+        self._p2_alive_last: bool = True
+
+    def reset(self, env) -> None:
+        """Initialize counters from a freshly-reset minizero_py.Environment."""
+        self._reset_fields()
+        planets = env.get_planets()
+        p1_home = None
+        p2_home = None
+        p1_prod = 0.0
+        p2_prod = 0.0
+        p1_ships = 0.0
+        p2_ships = 0.0
+
+        for p in planets:
+            own = int(p["owner"])
+            if own == PLAYER_1:
+                if p1_home is None:
+                    p1_home = p
+                p1_prod += float(p["production"])
+                p1_ships += float(p["ships"])
+            elif own == PLAYER_2:
+                if p2_home is None:
+                    p2_home = p
+                p2_prod += float(p["production"])
+                p2_ships += float(p["ships"])
+
+        self._home_id = {
+            PLAYER_1: int(p1_home["id"]) if p1_home is not None else None,
+            PLAYER_2: int(p2_home["id"]) if p2_home is not None else None,
+        }
+        self._home_pos = {
+            PLAYER_1: (float(p1_home["x"]), float(p1_home["y"])) if p1_home is not None else None,
+            PLAYER_2: (float(p2_home["x"]), float(p2_home["y"])) if p2_home is not None else None,
+        }
+
+        h1_pos = self._home_pos[PLAYER_1]
+        h2_pos = self._home_pos[PLAYER_2]
+        for p in planets:
+            if int(p["owner"]) == PLAYER_NEUTRAL:
+                pid = int(p["id"])
+                prod = float(p["production"])
+                rate = prod / PRODUCTION_DIVISOR
+                payback = (float(p["ships"]) / rate) if rate > 0.0 else float("inf")
+                half_owner = 0
+                if h1_pos is not None and h2_pos is not None:
+                    px, py = float(p["x"]), float(p["y"])
+                    d1 = (px - h1_pos[0]) ** 2 + (py - h1_pos[1]) ** 2
+                    d2 = (px - h2_pos[0]) ** 2 + (py - h2_pos[1]) ** 2
+                    if d1 < d2 - 1e-6:
+                        half_owner = PLAYER_1
+                    elif d2 < d1 - 1e-6:
+                        half_owner = PLAYER_2
+                self._neutral_meta[pid] = (prod, payback, half_owner)
+                self._first_capturer[pid] = 0
+                self._first_capture_step[pid] = -1
+
+        self._prev_prod = {PLAYER_1: p1_prod, PLAYER_2: p2_prod}
+        self._prev_ships = {PLAYER_1: p1_ships, PLAYER_2: p2_ships}
+
+    def before_action(self, env, player: int, action_id: int) -> None:
+        """Record turn & applied-action metrics right before env.act(action_id)."""
+        if player not in (PLAYER_1, PLAYER_2):
+            return
+        act = int(action_id)
+        is_pass = 1 if act == 0 else 0
+        self._pass_history[player].append(is_pass)
+
+        opp = PLAYER_2 if player == PLAYER_1 else PLAYER_1
+        my_prod = self._prev_prod[player]
+        tot_prod = my_prod + self._prev_prod[opp]
+        my_ships = self._prev_ships[player]
+        tot_ships = my_ships + self._prev_ships[opp]
+        is_ahead = (
+            (tot_prod > 0.0 and (my_prod / tot_prod) >= 0.60)
+            or (tot_ships > 0.0 and (my_ships / tot_ships) >= 0.60)
+        )
+        if is_ahead:
+            self._ahead_turns[player] += 1
+            if is_pass:
+                self._ahead_pass_turns[player] += 1
+
+        if act <= 0 or act >= self.cfg.total_num_actions:
+            return
+
+        offset = act - 1
+        pair_count = self.cfg.pair_action_count
+        is_redirect = offset >= pair_count
+        if is_redirect:
+            if not self.cfg.enable_fleet_redirection:
+                return
+            offset -= pair_count
+
+        cells = self.cfg.grid_cells
+        src_cell = offset // cells
+        dst_cell = offset % cells
+
+        planets = env.get_planets()
+        target = None
+        for p in planets:
+            if _world_to_cell(float(p["x"]), float(p["y"]), self.cfg) == dst_cell:
+                target = p
+                break
+        if target is None:
+            return
+
+        fleets = env.get_fleets()
+        if is_redirect:
+            redirected_count = 0
+            redirected_ships = 0.0
+            for fl in fleets:
+                if int(fl["owner"]) != player:
+                    continue
+                if _world_to_cell(float(fl["x"]), float(fl["y"]), self.cfg) == src_cell:
+                    redirected_count += 1
+                    redirected_ships += float(fl["ships"])
+            if redirected_count > 0:
+                self._record_applied_action(
+                    player=player,
+                    target=target,
+                    source=None,
+                    ships_sent=redirected_ships,
+                    is_redirect=True,
+                    fleets=fleets,
+                    step_count=int(env.step_count()),
+                )
+            return
+
+        # Planet send action
+        source = None
+        for p in planets:
+            if int(p["owner"]) == player and _world_to_cell(float(p["x"]), float(p["y"]), self.cfg) == src_cell:
+                source = p
+                break
+        if source is None or int(source["id"]) == int(target["id"]):
+            return
+        src_ships = float(source["ships"])
+        if src_ships <= 0.0:
+            return
+        scaled = src_ships * self.cfg.send_ratio
+        ships_to_send = float(math.floor(src_ships if src_ships < scaled else scaled))
+        if ships_to_send < self.cfg.min_send_ships or ships_to_send <= 0.0:
+            return
+
+        self._record_applied_action(
+            player=player,
+            target=target,
+            source=source,
+            ships_sent=ships_to_send,
+            is_redirect=False,
+            fleets=fleets,
+            step_count=int(env.step_count()),
+        )
+
+    def _record_applied_action(
+        self,
+        player: int,
+        target: dict,
+        source: Optional[dict],
+        ships_sent: float,
+        is_redirect: bool,
+        fleets: Sequence[dict],
+        step_count: int,
+    ) -> None:
+        opp = PLAYER_2 if player == PLAYER_1 else PLAYER_1
+        self._non_pass[player] += 1
+        if is_redirect:
+            self._redirects[player] += 1
+
+        tgt_owner = int(target["owner"])
+        tgt_id = int(target["id"])
+        if tgt_owner == PLAYER_NEUTRAL:
+            self._target_neutral[player] += 1
+        elif tgt_owner == opp:
+            self._target_enemy[player] += 1
+        elif tgt_owner == player:
+            self._target_reinforce[player] += 1
+            is_under_attack = any(
+                int(fl["owner"]) == opp and int(fl["target_id"]) == tgt_id
+                for fl in fleets
+            )
+            if is_under_attack:
+                self._target_defend[player] += 1
+            elif source is not None:
+                opp_home_pos = self._home_pos.get(opp)
+                if opp_home_pos is not None:
+                    d_src = (float(source["x"]) - opp_home_pos[0]) ** 2 + (float(source["y"]) - opp_home_pos[1]) ** 2
+                    d_tgt = (float(target["x"]) - opp_home_pos[0]) ** 2 + (float(target["y"]) - opp_home_pos[1]) ** 2
+                    if d_tgt < d_src - 1e-6:
+                        self._target_forward_relay[player] += 1
+
+        if not is_redirect and source is not None:
+            self._planet_sends[player] += 1
+            src_ships = float(source["ships"])
+            if src_ships > 1e-6:
+                self._send_frac_sum[player] += min(1.0, max(0.0, ships_sent / src_ships))
+            if (
+                step_count < self._early_steps
+                and self._home_id.get(opp) is not None
+                and tgt_id == self._home_id[opp]
+            ):
+                self._early_home_rush_ships[player] += ships_sent
+
+    def after_step(self, env) -> None:
+        """Update per-tick counters right after env.act(action_id)."""
+        step_count = int(env.step_count())
+        done = bool(env.is_terminal())
+        planets = env.get_planets()
+        fleets = env.get_fleets()
+
+        p1_alive = False
+        p2_alive = False
+        p1_prod = 0.0
+        p2_prod = 0.0
+        p1_p_ships = 0.0
+        p2_p_ships = 0.0
+        p1_planets: List[dict] = []
+        p2_planets: List[dict] = []
+
+        first_cap = self._first_capturer
+        first_step = self._first_capture_step
+        for p in planets:
+            own = int(p["owner"])
+            pid = int(p["id"])
+            if own == PLAYER_1:
+                p1_alive = True
+                p1_prod += float(p["production"])
+                p1_p_ships += float(p["ships"])
+                p1_planets.append(p)
+                if pid in first_cap and first_cap[pid] == 0:
+                    first_cap[pid] = PLAYER_1
+                    first_step[pid] = step_count
+            elif own == PLAYER_2:
+                p2_alive = True
+                p2_prod += float(p["production"])
+                p2_p_ships += float(p["ships"])
+                p2_planets.append(p)
+                if pid in first_cap and first_cap[pid] == 0:
+                    first_cap[pid] = PLAYER_2
+                    first_step[pid] = step_count
+
+        p1_f_ships = 0.0
+        p2_f_ships = 0.0
+        for fl in fleets:
+            own = int(fl["owner"])
+            if own == PLAYER_1:
+                p1_alive = True
+                p1_f_ships += float(fl["ships"])
+            elif own == PLAYER_2:
+                p2_alive = True
+                p2_f_ships += float(fl["ships"])
+
+        self._p1_alive_last = p1_alive
+        self._p2_alive_last = p2_alive
+
+        # Snapshot own-half cheap neutrals (payback <= 20s) still uncaptured at early checkpoint
+        if (not self._early_snapshot_taken) and (step_count >= self._early_steps or done):
+            self._early_snapshot_taken = True
+            left_p1 = 0.0
+            left_p2 = 0.0
+            for pid, (prod, payback, half_owner) in self._neutral_meta.items():
+                if first_cap[pid] == 0 and payback <= 20.0:
+                    if half_owner == PLAYER_1:
+                        left_p1 += prod
+                    elif half_owner == PLAYER_2:
+                        left_p2 += prod
+            self._early_cheap_left[PLAYER_1] = left_p1
+            self._early_cheap_left[PLAYER_2] = left_p2
+
+        # Ships-in-flight share
+        p1_tot = p1_p_ships + p1_f_ships
+        if p1_tot > 1e-6:
+            self._flight_share_sum[PLAYER_1] += p1_f_ships / p1_tot
+            self._flight_share_ticks[PLAYER_1] += 1
+        p2_tot = p2_p_ships + p2_f_ships
+        if p2_tot > 1e-6:
+            self._flight_share_sum[PLAYER_2] += p2_f_ships / p2_tot
+            self._flight_share_ticks[PLAYER_2] += 1
+
+        # Rear-planet ship share
+        if p1_planets and p2_planets:
+            if len(p1_planets) >= 2 and p1_p_ships > 1e-6:
+                dists = [
+                    min((float(u["x"]) - float(v["x"])) ** 2 + (float(u["y"]) - float(v["y"])) ** 2 for v in p2_planets)
+                    for u in p1_planets
+                ]
+                s_dists = sorted(dists)
+                n = len(s_dists)
+                med = 0.5 * (s_dists[n // 2 - 1] + s_dists[n // 2]) if n % 2 == 0 else s_dists[n // 2]
+                rear_ships = sum(float(u["ships"]) for u, d in zip(p1_planets, dists) if d > med + 1e-6)
+                self._rear_share_sum[PLAYER_1] += rear_ships / p1_p_ships
+                self._rear_share_ticks[PLAYER_1] += 1
+            if len(p2_planets) >= 2 and p2_p_ships > 1e-6:
+                dists = [
+                    min((float(u["x"]) - float(v["x"])) ** 2 + (float(u["y"]) - float(v["y"])) ** 2 for v in p1_planets)
+                    for u in p2_planets
+                ]
+                s_dists = sorted(dists)
+                n = len(s_dists)
+                med = 0.5 * (s_dists[n // 2 - 1] + s_dists[n // 2]) if n % 2 == 0 else s_dists[n // 2]
+                rear_ships = sum(float(u["ships"]) for u, d in zip(p2_planets, dists) if d > med + 1e-6)
+                self._rear_share_sum[PLAYER_2] += rear_ships / p2_p_ships
+                self._rear_share_ticks[PLAYER_2] += 1
+
+        tot_prod = p1_prod + p2_prod
+        self._p1_prod_share_hist.append((p1_prod / tot_prod) if tot_prod > 1e-6 else 0.5)
+        self._prev_prod[PLAYER_1] = p1_prod
+        self._prev_prod[PLAYER_2] = p2_prod
+        self._prev_ships[PLAYER_1] = p1_tot
+        self._prev_ships[PLAYER_2] = p2_tot
+
+    def finalize(self, env) -> Tuple[Dict[int, Dict[str, float]], Dict[str, float]]:
+        """Finalize and return (metrics_by_player, selfplay_summary)."""
+        final_step = max(1, int(env.step_count()))
+        score_p1 = float(env.eval_score(False))
+        if score_p1 > 0.0:
+            winner = PLAYER_1
+        elif score_p1 < 0.0:
+            winner = PLAYER_2
+        else:
+            winner = -1
+        ended_by_timeout = (
+            self._p1_alive_last
+            and self._p2_alive_last
+            and int(env.step_count()) >= self.cfg.max_episode_steps
+        )
+
+        half_step = final_step // 2
+        hist = self._p1_prod_share_hist
+        idx_10s = min(len(hist) - 1, max(0, self._early_steps - 1)) if hist else 0
+        idx_half = (len(hist) // 2) if hist else 0
+        p1_share_10s = float(hist[idx_10s]) if hist else 0.5
+        p1_share_half = float(hist[idx_half]) if hist else 0.5
+
+        by_player: Dict[int, Dict[str, float]] = {}
+        for p in (PLAYER_1, PLAYER_2):
+            opp = PLAYER_2 if p == PLAYER_1 else PLAYER_1
+            m: Dict[str, float] = {}
+
+            # A. Opening & Expansion Economy
+            early_prod = 0.0
+            total_cap_prod = 0.0
+            late_cap_prod = 0.0
+            stolen_prod = 0.0
+            early_paybacks: List[float] = []
+            for pid, (prod, payback, half_owner) in self._neutral_meta.items():
+                cap_by = self._first_capturer[pid]
+                cap_step = self._first_capture_step[pid]
+                if cap_by == p:
+                    total_cap_prod += prod
+                    if cap_step <= self._early_steps:
+                        early_prod += prod
+                    if cap_step <= self._early_payback_steps and math.isfinite(payback):
+                        early_paybacks.append(payback)
+                    if cap_step > half_step:
+                        late_cap_prod += prod
+                elif cap_by == opp and half_owner == p:
+                    stolen_prod += prod
+
+            m["early_neutral_prod_taken"] = float(early_prod)
+            m["early_cheap_neutrals_left"] = float(self._early_cheap_left[p])
+            if early_paybacks:
+                m["mean_capture_payback_sec"] = float(sum(early_paybacks) / len(early_paybacks))
+            m["early_home_rush_ships"] = float(self._early_home_rush_ships[p])
+            m["stolen_own_half_prod"] = float(stolen_prod)
+            if total_cap_prod > 1e-6:
+                m["late_neutral_capture_share"] = float(late_cap_prod / total_cap_prod)
+
+            # B. Action Mix & Tempo
+            ph = self._pass_history[p]
+            n_turns = len(ph)
+            if n_turns > 0:
+                i1 = max(1, int(round(0.25 * n_turns)))
+                i2 = max(i1, int(round(0.65 * n_turns)))
+                seg_open = ph[:i1]
+                seg_mid = ph[i1:i2]
+                seg_late = ph[i2:]
+                if seg_open:
+                    m["pass_rate_opening"] = float(sum(seg_open) / len(seg_open))
+                if seg_mid:
+                    m["pass_rate_mid"] = float(sum(seg_mid) / len(seg_mid))
+                if seg_late:
+                    m["pass_rate_late"] = float(sum(seg_late) / len(seg_late))
+
+            if self._ahead_turns[p] > 0:
+                m["pass_rate_when_ahead"] = float(self._ahead_pass_turns[p] / self._ahead_turns[p])
+
+            np_cnt = self._non_pass[p]
+            if np_cnt > 0:
+                m["target_neutral_share"] = float(self._target_neutral[p] / np_cnt)
+                m["target_enemy_share"] = float(self._target_enemy[p] / np_cnt)
+                m["target_reinforce_share"] = float(self._target_reinforce[p] / np_cnt)
+                m["target_defend_share"] = float(self._target_defend[p] / np_cnt)
+                m["target_forward_relay_share"] = float(self._target_forward_relay[p] / np_cnt)
+                if self.cfg.enable_fleet_redirection:
+                    m["redirect_share"] = float(self._redirects[p] / np_cnt)
+
+            if self._planet_sends[p] > 0:
+                m["send_fraction_mean"] = float(self._send_frac_sum[p] / self._planet_sends[p])
+
+            # C. Force Allocation & Positional Efficiency
+            if self._rear_share_ticks[p] > 0:
+                m["rear_planet_ship_share"] = float(self._rear_share_sum[p] / self._rear_share_ticks[p])
+            if self._flight_share_ticks[p] > 0:
+                m["ships_in_flight_share"] = float(self._flight_share_sum[p] / self._flight_share_ticks[p])
+            m["prod_share_at_10s"] = p1_share_10s if p == PLAYER_1 else (1.0 - p1_share_10s)
+            m["prod_share_at_half"] = p1_share_half if p == PLAYER_1 else (1.0 - p1_share_half)
+
+            # D. Game Decisiveness
+            m["timeout_rate"] = 1.0 if ended_by_timeout else 0.0
+            if winner == p:
+                m["avg_win_steps"] = float(final_step)
+            elif winner != -1:
+                m["avg_loss_steps"] = float(final_step)
+
+            by_player[p] = m
+
+        # Self-play symmetric summary (exact LightZero convention)
+        summary: Dict[str, float] = {}
+        all_keys = set(by_player[PLAYER_1].keys()) | set(by_player[PLAYER_2].keys())
+        for k in sorted(all_keys):
+            vals = [by_player[p][k] for p in (PLAYER_1, PLAYER_2) if k in by_player[p]]
+            if vals:
+                summary[k] = float(sum(vals) / len(vals))
+        if winner == PLAYER_1:
+            summary["p1_win_rate"] = 1.0
+        elif winner == PLAYER_2:
+            summary["p1_win_rate"] = 0.0
+        else:
+            summary["p1_win_rate"] = 0.5
+
+        return by_player, summary
+
+
+def compute_sgf_action0_rate(sgf_path: Path) -> Optional[float]:
+    """Compute exact action-0 (PASS) taken rate across all moves in an SGF file."""
+    if not sgf_path.is_file():
+        return None
+    total_moves = 0
+    action0_moves = 0
+    with sgf_path.open("r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            for m in _MOVE_RE.finditer(line):
+                total_moves += 1
+                if m.group(2) == "0":
+                    action0_moves += 1
+    if total_moves == 0:
+        return None
+    return float(action0_moves / total_moves)
+
+
+def analyze_sgf_file(
+    sgf_path: Path,
+    env,
+    cfg: Optional[GalconMetricsConfig] = None,
+    max_replay_games: int = 32,
+) -> Tuple[Optional[float], Dict[str, float]]:
+    """Compute exact action0_taken_rate + full self-play Galcon behavioral metrics from an SGF file.
+
+    Action-0 taken rate is computed across 100% of moves in the SGF file.
+    Full behavioral metrics are computed by replaying up to ``max_replay_games``
+    evenly-strided games with ``SD[<seed>]`` through ``env`` (C++ sim_core).
+    """
+    if not sgf_path.is_file():
+        return None, {}
+
+    lines = [ln.strip() for ln in sgf_path.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+    if not lines:
+        return None, {}
+
+    total_moves = 0
+    action0_moves = 0
+    replayable: List[Tuple[int, List[Tuple[int, int]]]] = []
+    for ln in lines:
+        moves = [(PLAYER_1 if m.group(1) == "B" else PLAYER_2, int(m.group(2))) for m in _MOVE_RE.finditer(ln)]
+        total_moves += len(moves)
+        action0_moves += sum(1 for _, a in moves if a == 0)
+        sd_m = _SD_RE.search(ln)
+        if sd_m is not None and moves:
+            replayable.append((int(sd_m.group(1)), moves))
+
+    action0_rate = float(action0_moves / total_moves) if total_moves > 0 else None
+
+    if not replayable or env is None:
+        return action0_rate, {}
+
+    # Evenly-strided sample if more games than max_replay_games
+    if max_replay_games > 0 and len(replayable) > max_replay_games:
+        step = len(replayable) / float(max_replay_games)
+        selected = [replayable[int(i * step)] for i in range(max_replay_games)]
+    else:
+        selected = replayable
+
+    tracker = GalconBehaviorTracker(cfg=cfg)
+    pools: Dict[str, List[float]] = {}
+    for map_seed, moves in selected:
+        env.reset_seed(map_seed)
+        tracker.reset(env)
+        for _player_hint, act_id in moves:
+            if env.is_terminal():
+                break
+            cur = int(env.turn())
+            tracker.before_action(env, cur, act_id)
+            if not env.act(act_id):
+                break
+            tracker.after_step(env)
+        _, summary = tracker.finalize(env)
+        for k, v in summary.items():
+            if math.isfinite(v):
+                pools.setdefault(k, []).append(float(v))
+
+    behavior_means = {k: float(sum(vs) / len(vs)) for k, vs in sorted(pools.items()) if vs}
+    return action0_rate, behavior_means

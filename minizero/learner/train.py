@@ -7,8 +7,10 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 import numpy as np
+from pathlib import Path
 from minizero.network.py.create_network import create_network
 from tools.analysis import analysis
+from tools.galcon_behavior_metrics import compute_sgf_action0_rate
 from tools.tensorboard_logger import TensorBoardLogger
 
 
@@ -169,6 +171,44 @@ def calculate_accuracy(output, label, batch_size):
     return (max_output == max_label).sum() / batch_size
 
 
+def calculate_policy_and_value_diagnostics(network_output, label_policy, label_value, is_scalar_value):
+    with torch.no_grad():
+        log_probs = nn.functional.log_softmax(network_output["policy_logit"], dim=1)
+        probs = log_probs.exp()
+        policy_entropy = -(probs * log_probs).sum(dim=1).mean()
+
+        target_p = label_policy.clamp_min(0.0)
+        safe_target_log_p = torch.where(
+            target_p > 0,
+            torch.log(target_p.clamp_min(1e-12)),
+            torch.zeros_like(target_p),
+        )
+        target_policy_entropy = -(target_p * safe_target_log_p).sum(dim=1).mean()
+        policy_action0_prob = probs[:, 0].mean()
+        target_action0_prob = target_p[:, 0].mean()
+
+        stat_tensors = [
+            policy_entropy.float(),
+            target_policy_entropy.float(),
+            policy_action0_prob.float(),
+            target_action0_prob.float(),
+        ]
+        if is_scalar_value and "value" in network_output:
+            stat_tensors.append(network_output["value"].float().mean())
+            stat_tensors.append(label_value.float().mean())
+        stats = torch.stack(stat_tensors).cpu().tolist()
+    result = {
+        "policy_entropy": stats[0],
+        "target_policy_entropy": stats[1],
+        "policy_action0_prob": stats[2],
+        "target_action0_prob": stats[3],
+    }
+    if len(stats) == 6:
+        result["predicted_values"] = stats[4]
+        result["target_value"] = stats[5]
+    return result
+
+
 def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
     if start_iter == -1:
         model.save_model(training_dir)
@@ -191,9 +231,18 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
             loss = loss_policy + py.get_value_loss_scale() * loss_value
 
             # record training info
+            add_training_info(training_info, 'loss_total', loss.item())
             add_training_info(training_info, 'loss_policy', loss_policy.item())
             add_training_info(training_info, 'accuracy_policy', calculate_accuracy(network_output["policy_logit"], label_policy[:, 0], py.get_batch_size()))
             add_training_info(training_info, 'loss_value', loss_value.item())
+            diag = calculate_policy_and_value_diagnostics(
+                network_output,
+                label_policy[:, 0],
+                label_value[:, 0],
+                py.get_nn_discrete_value_size() == 1,
+            )
+            for dk, dv in diag.items():
+                add_training_info(training_info, dk, dv)
         elif py.get_nn_type_name() == "muzero":
             network_output = model.network(features)
             batch_values = network_output['value'].to('cpu').detach().numpy()
@@ -201,6 +250,14 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
             add_training_info(training_info, 'loss_policy_0', loss_step_policy.item())
             add_training_info(training_info, 'accuracy_policy_0', calculate_accuracy(network_output["policy_logit"], label_policy[:, 0], py.get_batch_size()))
             add_training_info(training_info, 'loss_value_0', loss_step_value.item())
+            diag = calculate_policy_and_value_diagnostics(
+                network_output,
+                label_policy[:, 0],
+                label_value[:, 0],
+                py.get_nn_discrete_value_size() == 1,
+            )
+            for dk, dv in diag.items():
+                add_training_info(training_info, dk, dv)
             loss_policy = loss_step_policy
             loss_value = loss_step_value
             loss_reward = loss_step_reward
@@ -229,15 +286,19 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
         loss.backward()
         grad_clip = py.get_grad_clip_value()
         if grad_clip > 0.0:
-            torch.nn.utils.clip_grad_norm_(model.network.parameters(), grad_clip)
+            total_grad_norm = float(torch.nn.utils.clip_grad_norm_(model.network.parameters(), grad_clip))
+        else:
+            grads = [p.grad.detach() for p in model.network.parameters() if p.grad is not None]
+            total_grad_norm = float(torch.linalg.vector_norm(torch.stack([torch.linalg.vector_norm(g) for g in grads]))) if grads else 0.0
+        add_training_info(training_info, 'total_grad_norm_before_clip', total_grad_norm)
         model.optimizer.step()
         model.scheduler.step()
 
         model.training_step += 1
         if model.training_step != 0 and model.training_step % py.get_training_display_step() == 0:
             eprint("[{}] nn step {}, lr: {}.".format(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()), model.training_step, round(model.optimizer.param_groups[0]["lr"], 6)))
-            for loss in training_info:
-                eprint("\t{}: {}".format(loss, round(training_info[loss] / py.get_training_display_step(), 5)))
+            for loss_key in training_info:
+                eprint("\t{}: {}".format(loss_key, round(training_info[loss_key] / py.get_training_display_step(), 5)))
 
             tb_writer.log_training_info(training_info, model.training_step, py.get_training_display_step())
             tb_writer.flush()
@@ -245,6 +306,10 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
 
     model.save_model(training_dir)
     tb_writer.log_selfplay_metrics(end_iter)
+    sgf_action0_rate = compute_sgf_action0_rate(Path(training_dir) / "sgf" / f"{end_iter}.sgf")
+    if sgf_action0_rate is not None:
+        tb_writer.writer.add_scalar("selfplay/action0_taken_rate", sgf_action0_rate, end_iter)
+        tb_writer.writer.add_scalar("train/action0_taken_rate", sgf_action0_rate, model.training_step)
     tb_writer.flush()
     print("Optimization_Done", model.training_step, flush=True)
     eprint("Optimization_Done", model.training_step)
