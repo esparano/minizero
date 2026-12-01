@@ -291,7 +291,8 @@ def evaluate(
             print(
                 f"[vs {opp_name:10s}] {wins}W/{draws}D/{losses}L  "
                 f"win_rate={win_rate * 100:5.1f}%  mean_return={mean_ret:+.3f}  "
-                f"avg_steps={total_steps / max(1, n_games):.1f}"
+                f"avg_steps={total_steps / max(1, n_games):.1f}",
+                flush=True,
             )
     finally:
         if console_player is not None:
