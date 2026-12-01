@@ -1,0 +1,74 @@
+#!/bin/bash
+set -euo pipefail
+
+# One-command local launcher for MiniZero Gumbel AlphaZero training on Galcon.
+# Starts zero-server + self-play (sp) worker + optimization (op) worker on one machine,
+# with clean trap teardown on Ctrl-C or completion.
+#
+# Usage:
+#   ./scripts/train-galcon.sh <run_name> [end_iteration=200] [cfg=cfg/galcon_gaz.cfg] [gpu=0] [port=9999] [extra_conf_str]
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+if [[ $# -lt 1 ]]; then
+    echo "Usage: $0 <run_name> [end_iteration=200] [cfg=cfg/galcon_gaz.cfg] [gpu=0] [port=9999] [extra_conf_str]"
+    exit 1
+fi
+
+RUN_NAME="$1"
+END_ITER="${2:-200}"
+CFG_FILE="${3:-cfg/galcon_gaz.cfg}"
+GPU_ID="${4:-0}"
+PORT="${5:-9999}"
+EXTRA_CONF="${6:-}"
+
+PY="${MINIZERO_PYTHON:-/home/evan/miniconda3/envs/lightzero/bin/python3}"
+PY_BIN_DIR="$(dirname "${PY}")"
+export PATH="${PY_BIN_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/wsl/lib"
+
+SP_BATCH="${SP_BATCH:-32}"
+SP_THREADS="${SP_THREADS:-4}"
+
+CONF_STR="zero_server_port=${PORT}"
+if [[ -n "${EXTRA_CONF}" ]]; then
+    CONF_STR="${CONF_STR}:${EXTRA_CONF}"
+fi
+
+cd "${REPO_ROOT}"
+if [[ ! -x "build/galcon/minizero_galcon" ]]; then
+    echo "build/galcon/minizero_galcon not found; run ./scripts/build-conda.sh galcon release first." >&2
+    exit 1
+fi
+
+SERVER_ARGS=(galcon "${CFG_FILE}" "${END_ITER}" -n "${RUN_NAME}" -g "${GPU_ID}" -conf_str "${CONF_STR}")
+./scripts/zero-server.sh "${SERVER_ARGS[@]}" &
+SERVER_PID=$!
+
+for _ in $(seq 1 120); do
+    if ss -tln | grep -q ":${PORT} "; then
+        break
+    fi
+    if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
+        echo "zero-server exited before opening port ${PORT}." >&2
+        exit 1
+    fi
+    sleep 0.5
+done
+
+./scripts/zero-worker.sh galcon 127.0.0.1 "${PORT}" sp -g "${GPU_ID}" -b "${SP_BATCH}" -c "${SP_THREADS}" > "${RUN_NAME}/sp_worker.log" 2>&1 &
+SP_PID=$!
+./scripts/zero-worker.sh galcon 127.0.0.1 "${PORT}" op -g "${GPU_ID}" > "${RUN_NAME}/op_worker.log" 2>&1 &
+OP_PID=$!
+
+cleanup() {
+    kill "${SP_PID}" "${OP_PID}" "${SERVER_PID}" 2>/dev/null || true
+    wait "${SP_PID}" "${OP_PID}" "${SERVER_PID}" 2>/dev/null || true
+}
+trap cleanup INT TERM EXIT
+
+echo "MiniZero Galcon running: dir=${RUN_NAME} port=${PORT} gpu=${GPU_ID} sp_batch=${SP_BATCH} sp_threads=${SP_THREADS}"
+echo "  Training log: ${RUN_NAME}/Training.log"
+echo "  Learner log:  ${RUN_NAME}/op.log"
+echo "  TensorBoard:  ${RUN_NAME}/tensorboard"
+wait "${SERVER_PID}"
