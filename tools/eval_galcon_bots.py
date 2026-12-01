@@ -166,6 +166,9 @@ class MiniZeroConsolePlayer:
             raise RuntimeError(f"MiniZero console error on '{line}': {joined}")
         return joined.lstrip("= ").strip()
 
+    def load_model(self, model_pt: Path) -> None:
+        self._cmd(f"load_model {model_pt}")
+
     def reset_seed(self, seed: int) -> None:
         self._cmd(f"set_seed {seed}")
 

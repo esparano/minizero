@@ -651,3 +651,107 @@ def test_cpu_only_console_sp_and_train():
         )
         assert "Optimization_Done 2" in res_train.stdout, res_train.stderr
         assert (td_path / "model" / "weight_iter_2.pt").is_file()
+
+
+def test_elo_ladder_and_tb_mirror():
+    """Verify MiniZeroEloDaemon runs bot + checkpoint-vs-checkpoint matches, persists state, and logs LightZero-compatible TB tags."""
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+    from tools.elo_ladder_galcon import MiniZeroEloDaemon
+
+    exe = MINIZERO_ROOT / "build" / "galcon" / "minizero_galcon"
+    assert exe.is_file()
+
+    with tempfile.TemporaryDirectory(prefix="mz_galcon_elo_test_") as td:
+        td_path = Path(td)
+        (td_path / "model").mkdir()
+        (td_path / "sgf").mkdir()
+        cfg_file = td_path / "galcon_elo.cfg"
+
+        conf_str = (
+            f"zero_training_directory={td_path}:"
+            "actor_num_simulation=4:actor_gumbel_sample_size=4:"
+            "nn_num_blocks=2:nn_num_hidden_channels=16:nn_num_value_hidden_channels=32:"
+            "env_galcon_max_episode_steps=20"
+        )
+        subprocess.run(
+            [str(exe), "-gen", str(cfg_file), "-conf_file", str(MINIZERO_ROOT / "cfg" / "galcon_gaz_matched.cfg"), "-conf_str", conf_str],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        # Export two tiny CPU TorchScript checkpoints (step 0 and step 10)
+        net = AlphaZeroNetwork("galcon_6p_8x8", 58, 8, 8, 16, 8, 8, 2, 4097, 32, 1, "LN", "factored_spatial", 32).eval()
+        pt0 = td_path / "model" / "weight_iter_0.pt"
+        pt10 = td_path / "model" / "weight_iter_10.pt"
+        torch.jit.script(net).save(str(pt0))
+        torch.jit.script(net).save(str(pt10))
+
+        # Write realistic Training.log + op.log
+        (td_path / "Training.log").write_text(
+            "[2026/11/30_21:00:00.000] [Iteration] =====1=====\n"
+            "[2026/11/30_21:00:05.000] [SelfPlay # Finished Games] 10\n"
+            "[2026/11/30_21:00:05.000] [SelfPlay Avg. Game Lengths] 50.000000\n"
+            "[2026/11/30_21:00:05.000] [SelfPlay Avg. Game Returns] 0.200000\n"
+        )
+        (td_path / "op.log").write_text(
+            "[2026-11-30 21:00:06] [Iteration] =====1=====\n"
+            "[2026-11-30 21:00:07] nn step 10, lr: 0.0003.\n"
+            "\tloss_policy: 3.50000\n"
+            "\taccuracy_policy: 0.25000\n"
+            "\tloss_value: 0.50000\n"
+        )
+
+        daemon = MiniZeroEloDaemon(
+            run_dir=td_path,
+            cfg_path=cfg_file,
+            simulations=4,
+            gpu_id=-1,
+            anchor_bots=("random", "expand"),
+            games_per_opponent=2,
+            opponents_per_eval=2,
+            min_step_gap=10,
+            eval_random_games=2,
+        )
+        try:
+            # First step evaluates weight_iter_0.pt and promotes it as first checkpoint seed
+            r0 = daemon.step_once()
+            assert r0 is not None and r0["promoted"] == 1.0
+            assert (td_path / "elo_ladder" / "rungs" / "rung_iter_0.pt").is_file()
+            assert (td_path / "elo_ladder" / "elo_ckpt_best.pt").is_file()
+
+            # Second step evaluates weight_iter_10.pt against bot + ckpt_iter_0 (exercises load_model)
+            r10 = daemon.step_once()
+            assert r10 is not None and math.isfinite(r10["elo"])
+        finally:
+            daemon.close()
+
+        # Verify resume restores state cleanly
+        daemon2 = MiniZeroEloDaemon(
+            run_dir=td_path,
+            cfg_path=cfg_file,
+            simulations=4,
+            gpu_id=-1,
+            anchor_bots=("random", "expand"),
+            games_per_opponent=2,
+            opponents_per_eval=2,
+            min_step_gap=10,
+            eval_random_games=2,
+        )
+        try:
+            assert daemon2.last_eval_step == 10
+            assert daemon2.step_once() is None  # no newer checkpoint yet
+        finally:
+            daemon2.close()
+
+        # Verify LightZero-compatible TensorBoard tags
+        for sub, required in [
+            ("learner", {"learner_iter/policy_loss_avg", "learner_iter/value_loss_avg", "async_learner/ingested_envsteps", "async_learner/replay_ratio"}),
+            ("evaluator", {"evaluator_iter/eval_episode_return_mean", "evaluator_iter/eval/episode_length"}),
+            ("elo_evaluator", {"elo_iter/rating", "elo_iter/best_rating", "elo_step/rating"}),
+        ]:
+            ea = EventAccumulator(str(td_path / "log" / sub))
+            ea.Reload()
+            tags = set(ea.Tags().get("scalars", []))
+            missing = required - tags
+            assert not missing, f"Missing TB tags in log/{sub}: {missing} (got {tags})"

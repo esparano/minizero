@@ -61,9 +61,21 @@ SP_PID=$!
 ./scripts/zero-worker.sh galcon 127.0.0.1 "${PORT}" op -g "${GPU_ID}" > "${RUN_NAME}/op_worker.log" 2>&1 &
 OP_PID=$!
 
+ELO_PID=""
+if [[ "${ENABLE_ELO:-0}" == "1" ]]; then
+    ELO_GPU="${ELO_GPU:--1}"
+    ELO_SIMS="${ELO_SIMS:-50}"
+    ELO_MIN_STEP_GAP="${ELO_MIN_STEP_GAP:-1500}"
+    ELO_GAMES="${ELO_GAMES:-8}"
+    ELO_OPPS="${ELO_OPPS:-4}"
+    ELO_POLL="${ELO_POLL:-15}"
+    PYTHONPATH="${REPO_ROOT}" "${PY}" "${REPO_ROOT}/tools/elo_ladder_galcon.py"         --run-dir "${RUN_NAME}"         --simulations "${ELO_SIMS}"         --gpu "${ELO_GPU}"         --min-step-gap "${ELO_MIN_STEP_GAP}"         --games-per-opponent "${ELO_GAMES}"         --opponents-per-eval "${ELO_OPPS}"         --poll-interval "${ELO_POLL}"         > "${RUN_NAME}/elo.log" 2>&1 &
+    ELO_PID=$!
+fi
+
 cleanup() {
-    kill "${SP_PID}" "${OP_PID}" "${SERVER_PID}" 2>/dev/null || true
-    wait "${SP_PID}" "${OP_PID}" "${SERVER_PID}" 2>/dev/null || true
+    kill ${ELO_PID:+"${ELO_PID}"} "${SP_PID}" "${OP_PID}" "${SERVER_PID}" 2>/dev/null || true
+    wait ${ELO_PID:+"${ELO_PID}"} "${SP_PID}" "${OP_PID}" "${SERVER_PID}" 2>/dev/null || true
 }
 trap cleanup INT TERM EXIT
 
