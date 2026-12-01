@@ -120,7 +120,10 @@ class MiniZeroConsolePlayer:
     def __init__(self, model_pt: Path, cfg_path: Path, simulations: int, gpu_id: int = 0) -> None:
         exe = MINIZERO_ROOT / "build" / "galcon" / "minizero_galcon"
         env_vars = os.environ.copy()
-        env_vars["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+        env_vars["CUDA_VISIBLE_DEVICES"] = "" if gpu_id < 0 else str(gpu_id)
+        if gpu_id < 0:
+            env_vars.setdefault("OMP_NUM_THREADS", "1")
+            env_vars.setdefault("MKL_NUM_THREADS", "1")
         conf_str = (
             f"nn_file_name={model_pt}:"
             f"actor_num_simulation={simulations}:"
@@ -201,7 +204,9 @@ class MiniZeroPolicyPlayer:
     """Fast raw TorchScript policy argmax player (0 MCTS simulations)."""
 
     def __init__(self, model_pt: Path, gpu_id: int = 0) -> None:
-        self.device = torch.device(f"cuda:{gpu_id}" if torch.cuda.is_available() else "cpu")
+        self.device = torch.device(f"cuda:{gpu_id}" if (gpu_id >= 0 and torch.cuda.is_available()) else "cpu")
+        if self.device.type == "cpu":
+            torch.set_num_threads(1)
         self.net = torch.jit.load(str(model_pt), map_location=self.device)
         self.net.eval()
 

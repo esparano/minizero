@@ -39,7 +39,7 @@ fi
 train_dir=""
 name_prefix=""
 name_suffix=""
-gpu_list=$(nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv,noheader,nounits | sort -k2n -k3n | head -1 | cut -d, -f1)
+gpu_list=$(command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv,noheader,nounits | sort -k2n -k3n | head -1 | cut -d, -f1 || echo "cpu")
 sp_executable_file=build/${game_type}/minizero_${game_type}
 op_executable_file=minizero/learner/train.py
 overwrite_conf_str=""
@@ -115,7 +115,11 @@ if [[ ${run_stage,} == "r" ]]; then
 	cp ${train_dir}/${new_configure_file} ${train_dir}/cfg/${new_configure_file%.cfg}_${zero_start_iteration}.cfg
 
 	# setup initial weight
-	cuda_devices=$(echo ${gpu_list} | awk '{ split($0, chars, ""); printf(chars[1]); for(i=2; i<=length(chars); ++i) { printf(","chars[i]); } }')
+	if [[ "${gpu_list,,}" == "cpu" || -z "${gpu_list}" ]]; then
+		cuda_devices=""
+	else
+		cuda_devices=$(echo ${gpu_list} | awk '{ split($0, chars, ""); printf(chars[1]); for(i=2; i<=length(chars); ++i) { printf(","chars[i]); } }')
+	fi
 	echo "train \"\" -1 -1" | CUDA_VISIBLE_DEVICES=${cuda_devices} PYTHONPATH=. python ${op_executable_file} ${game_type} ${train_dir} ${train_dir}/${new_configure_file} >/dev/null 2>&1
 elif [[ ${run_stage,} == "c" ]]; then
 	new_configure_file=$(basename ${train_dir}/*.cfg)

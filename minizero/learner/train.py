@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 
+import os
 import sys
 import time
 import torch
@@ -74,6 +75,8 @@ class Model:
         self.training_step = 0
         self.network = None
         self.device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        if self.device.type == "cpu" and not os.environ.get("OMP_NUM_THREADS"):
+            torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
         self.optimizer = None
         self.scheduler = None
 
@@ -120,15 +123,17 @@ class Model:
             self.scheduler.load_state_dict(snapshot['scheduler'])
 
         # for multi-gpu
-        self.network = nn.DataParallel(self.network)
+        if self.device.type == "cuda" and torch.cuda.device_count() > 1:
+            self.network = nn.DataParallel(self.network)
 
     def save_model(self, training_dir):
+        base_net = self.network.module if isinstance(self.network, nn.DataParallel) else self.network
         snapshot = {'training_step': self.training_step,
-                    'network': self.network.module.state_dict(),
+                    'network': base_net.state_dict(),
                     'optimizer': self.optimizer.state_dict(),
                     'scheduler': self.scheduler.state_dict()}
         torch.save(snapshot, f"{training_dir}/model/weight_iter_{self.training_step}.pkl")
-        torch.jit.script(self.network.module).save(f"{training_dir}/model/weight_iter_{self.training_step}.pt")
+        torch.jit.script(base_net).save(f"{training_dir}/model/weight_iter_{self.training_step}.pt")
 
 
 def calculate_loss(network_output, label_policy, label_value, label_reward, loss_scale):

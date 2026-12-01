@@ -10,6 +10,7 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <ATen/Parallel.h>
 #include <torch/cuda.h>
 #include <utility>
 
@@ -155,7 +156,7 @@ void ActorGroup::run()
 
 void ActorGroup::initialize()
 {
-    int num_threads = std::max(static_cast<int>(torch::cuda::device_count()), config::zero_num_threads);
+    int num_threads = std::max({1, static_cast<int>(torch::cuda::device_count()), config::zero_num_threads});
     createSlaveThreads(num_threads);
     createNeuralNetworks();
     createActors();
@@ -173,7 +174,20 @@ void ActorGroup::initialize()
 
 void ActorGroup::createNeuralNetworks()
 {
-    int num_networks = std::min(static_cast<int>(torch::cuda::device_count()), config::zero_num_parallel_games);
+    const int gpu_count = static_cast<int>(torch::cuda::device_count());
+    if (gpu_count == 0) {
+        // Avoid LibTorch OpenMP oversubscription on small conv batches; instead run one
+        // single-threaded CPU network per worker thread in parallel.
+        at::set_num_threads(1);
+        int num_networks = std::min(std::max(1, config::zero_num_threads), config::zero_num_parallel_games);
+        getSharedData()->networks_.resize(num_networks);
+        getSharedData()->network_outputs_.resize(num_networks);
+        for (int i = 0; i < num_networks; ++i) {
+            getSharedData()->networks_[i] = createNetwork(config::nn_file_name, -1);
+        }
+        return;
+    }
+    int num_networks = std::min(gpu_count, config::zero_num_parallel_games);
     assert(num_networks > 0);
     getSharedData()->networks_.resize(num_networks);
     getSharedData()->network_outputs_.resize(num_networks);

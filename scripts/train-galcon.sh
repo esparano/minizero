@@ -6,13 +6,13 @@ set -euo pipefail
 # with clean trap teardown on Ctrl-C or completion.
 #
 # Usage:
-#   ./scripts/train-galcon.sh <run_name> [end_iteration=200] [cfg=cfg/galcon_gaz.cfg] [gpu=0] [port=9999] [extra_conf_str]
+#   ./scripts/train-galcon.sh <run_name> [end_iteration=200] [cfg=cfg/galcon_gaz.cfg] [gpu=0|cpu] [port=9999] [extra_conf_str]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 if [[ $# -lt 1 ]]; then
-    echo "Usage: $0 <run_name> [end_iteration=200] [cfg=cfg/galcon_gaz.cfg] [gpu=0] [port=9999] [extra_conf_str]"
+    echo "Usage: $0 <run_name> [end_iteration=200] [cfg=cfg/galcon_gaz.cfg] [gpu=0|cpu] [port=9999] [extra_conf_str]"
     exit 1
 fi
 

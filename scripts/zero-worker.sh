@@ -34,8 +34,13 @@ else
 	worker_type=$1; shift
 	
 	# default arguments
-	num_gpu=$(nvidia-smi -L | wc -l)
-	gpu_list=$(echo $num_gpu | awk '{for(i=0;i<$1;i++)printf i}')
+	if command -v nvidia-smi >/dev/null 2>&1; then
+		num_gpu=$(nvidia-smi -L | wc -l)
+		gpu_list=$(echo $num_gpu | awk '{for(i=0;i<$1;i++)printf i}')
+	else
+		num_gpu=1
+		gpu_list="cpu"
+	fi
 	batch_size=64
 	max_num_cpu_thread_per_gpu=4
 	additional_conf_str=""
@@ -47,7 +52,7 @@ while :; do
 	case $1 in
 		-h|--help) shift; usage
 		;;
-		-g|--gpu) shift; gpu_list=$1; num_gpu=${#gpu_list}
+		-g|--gpu) shift; gpu_list=$1; if [[ "${gpu_list,,}" == "cpu" || -z "${gpu_list}" ]]; then num_gpu=1; else num_gpu=${#gpu_list}; fi
 		;;
 		-b|--batch_Size) shift; batch_size=$1
 		;;
@@ -68,7 +73,11 @@ while :; do
 done
 
 # arguments
-cuda_devices=$(echo ${gpu_list} | awk '{ split($0, chars, ""); printf(chars[1]); for(i=2; i<=length(chars); ++i) { printf(","chars[i]); } }')
+if [[ "${gpu_list,,}" == "cpu" || -z "${gpu_list}" ]]; then
+	cuda_devices=""
+else
+	cuda_devices=$(echo ${gpu_list} | awk '{ split($0, chars, ""); printf(chars[1]); for(i=2; i<=length(chars); ++i) { printf(","chars[i]); } }')
+fi
 max_num_cpu_thread=$((max_num_cpu_thread_per_gpu*num_gpu))
 num_cpu_thread=$(lscpu -p=CORE | grep -v "#" | wc -l)
 if [ $num_cpu_thread -gt $max_num_cpu_thread ]; then
@@ -76,7 +85,7 @@ if [ $num_cpu_thread -gt $max_num_cpu_thread ]; then
 fi
 
 # every command in checkCommands must be executable
-checkCommands=(${sp_executable_file} ${op_executable_file} rm flock kill nvidia-smi)
+if [[ "${gpu_list,,}" == "cpu" || -z "${gpu_list}" ]]; then checkCommands=(${sp_executable_file} ${op_executable_file} rm flock kill); else checkCommands=(${sp_executable_file} ${op_executable_file} rm flock kill nvidia-smi); fi
 
 for name in "${checkCommands[@]}"
 do
@@ -159,7 +168,7 @@ do
 					CONF_FILE=$(ls ${var[0]}/*.cfg)
 					CONF_STR="${var[1]}:zero_training_directory=${var[0]}:zero_num_threads=${num_cpu_thread}:zero_num_parallel_games=$((${batch_size}*${num_gpu}))${additional_conf_str}"
 					logAndSend "CUDA_VISIBLE_DEVICES=${cuda_devices} ${sp_executable_file} -mode sp -conf_file ${CONF_FILE} -conf_str \"${CONF_STR}\""
-					CUDA_VISIBLE_DEVICES=${cuda_devices} ${sp_executable_file} -conf_file ${CONF_FILE} -conf_str "${CONF_STR}" -mode sp 0<&$broker_fd 1>&$broker_fd
+					OMP_NUM_THREADS=${OMP_NUM_THREADS:-1} MKL_NUM_THREADS=${MKL_NUM_THREADS:-1} CUDA_VISIBLE_DEVICES=${cuda_devices} ${sp_executable_file} -conf_file ${CONF_FILE} -conf_str "${CONF_STR}" -mode sp 0<&$broker_fd 1>&$broker_fd
 				elif [[ $line =~ ^Job_Optimization\ (.+) ]]
 				then
 					var=(${BASH_REMATCH[1]})

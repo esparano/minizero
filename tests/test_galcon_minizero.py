@@ -533,3 +533,121 @@ def test_end_to_end_selfplay_dataloader_and_training_step():
         )
         assert "Optimization_Done 5" in res_train.stdout, res_train.stderr
         assert (td_path / "model" / "weight_iter_5.pt").is_file()
+
+
+def test_cpu_only_console_sp_and_train():
+    """Verify 100% CPU-only execution (CUDA_VISIBLE_DEVICES="") for train.py, console, and ActorGroup sp."""
+    exe = MINIZERO_ROOT / "build" / "galcon" / "minizero_galcon"
+    assert exe.is_file(), f"Missing {exe}"
+
+    with tempfile.TemporaryDirectory(prefix="mz_galcon_cpu_test_") as td:
+        td_path = Path(td)
+        (td_path / "model").mkdir()
+        (td_path / "sgf").mkdir()
+        (td_path / "op.log").touch()
+        (td_path / "Training.log").touch()
+        cfg_file = td_path / "galcon_cpu.cfg"
+
+        conf_str = (
+            f"zero_training_directory={td_path}:"
+            "zero_num_games_per_iteration=2:"
+            "zero_num_parallel_games=2:"
+            "zero_num_threads=2:"
+            "actor_num_simulation=4:"
+            "actor_gumbel_sample_size=4:"
+            "learner_batch_size=8:"
+            "learner_training_step=2:"
+            "learner_training_display_step=2:"
+            "learner_num_thread=2:"
+            "nn_num_blocks=2:"
+            "nn_num_hidden_channels=16:"
+            "nn_num_value_hidden_channels=32:"
+            "env_galcon_max_episode_steps=20"
+        )
+        subprocess.run(
+            [str(exe), "-gen", str(cfg_file), "-conf_file", str(MINIZERO_ROOT / "cfg" / "galcon_gaz_matched.cfg"), "-conf_str", conf_str],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        env_vars = os.environ.copy()
+        env_vars["PYTHONPATH"] = str(MINIZERO_ROOT)
+        env_vars["CUDA_VISIBLE_DEVICES"] = ""
+        env_vars["OMP_NUM_THREADS"] = "1"
+
+        # 1. CPU model init
+        res_init = subprocess.run(
+            [sys.executable, str(MINIZERO_ROOT / "minizero/learner/train.py"), "galcon", str(td_path), str(cfg_file)],
+            input='train "" -1 -1\nquit\n',
+            text=True,
+            capture_output=True,
+            env=env_vars,
+            check=True,
+            timeout=60,
+        )
+        pt0 = td_path / "model" / "weight_iter_0.pt"
+        assert pt0.is_file(), res_init.stderr
+
+        # 2. CPU console genmove
+        res_con = subprocess.run(
+            [str(exe), "-mode", "console", "-conf_file", str(cfg_file), "-conf_str", f"nn_file_name={pt0}"],
+            input="set_seed 42\ngenmove B\nquit\n",
+            text=True,
+            capture_output=True,
+            env=env_vars,
+            check=True,
+            timeout=30,
+        )
+        assert "= " in res_con.stdout, res_con.stderr
+
+        # 3. CPU ActorGroup self-play (-mode sp) with parallel CPU networks
+        sp_proc = subprocess.Popen(
+            [str(exe), "-mode", "sp", "-conf_file", str(cfg_file), "-conf_str", f"nn_file_name={pt0}"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env_vars,
+            bufsize=1,
+        )
+        sgf_lines = []
+        try:
+            assert sp_proc.stdin is not None and sp_proc.stdout is not None
+            sp_proc.stdin.write("start\n")
+            sp_proc.stdin.flush()
+            deadline = time.monotonic() + 30.0
+            while len(sgf_lines) < 2 and time.monotonic() < deadline:
+                line = sp_proc.stdout.readline()
+                if not line:
+                    break
+                if line.startswith("SelfPlay ") and "(;GM[galcon" in line:
+                    sgf = line[line.index("(;GM[galcon"):]
+                    if sgf.rstrip().endswith("#"):
+                        sgf = sgf.rstrip()[:-1].rstrip()
+                    sgf_lines.append(sgf)
+            sp_proc.stdin.write("stop\n")
+            sp_proc.stdin.flush()
+            sp_proc.stdin.close()
+            sp_proc.terminate()
+            sp_proc.wait(timeout=10)
+        finally:
+            if sp_proc.poll() is None:
+                sp_proc.kill()
+                sp_proc.wait()
+
+        assert len(sgf_lines) >= 2
+        (td_path / "sgf" / "1.sgf").write_text("\n".join(sgf_lines) + "\n")
+
+        # 4. CPU AdamW training step
+        res_train = subprocess.run(
+            [sys.executable, str(MINIZERO_ROOT / "minizero/learner/train.py"), "galcon", str(td_path), str(cfg_file)],
+            input='train "weight_iter_0.pkl" 1 1\nquit\n',
+            text=True,
+            capture_output=True,
+            env=env_vars,
+            check=True,
+            timeout=60,
+        )
+        assert "Optimization_Done 2" in res_train.stdout, res_train.stderr
+        assert (td_path / "model" / "weight_iter_2.pt").is_file()
