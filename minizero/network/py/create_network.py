@@ -15,7 +15,10 @@ def create_network(game_name="tietactoe",
                    action_size=9,
                    num_value_hidden_channels=256,
                    discrete_value_size=601,
-                   network_type_name="alphazero"):
+                   network_type_name="alphazero",
+                   norm_type="BN",
+                   policy_head_type="flat",
+                   policy_head_embed_dim=32):
 
     network = None
     if network_type_name == "alphazero":
@@ -29,7 +32,10 @@ def create_network(game_name="tietactoe",
                                    num_blocks,
                                    action_size,
                                    num_value_hidden_channels,
-                                   discrete_value_size)
+                                   discrete_value_size,
+                                   norm_type=norm_type,
+                                   policy_head_type=policy_head_type,
+                                   policy_head_embed_dim=policy_head_embed_dim)
     elif network_type_name == "muzero":
         if "atari" in game_name:
             network = MuZeroAtariNetwork(game_name,

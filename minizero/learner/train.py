@@ -91,7 +91,10 @@ class Model:
                                       py.get_nn_action_size(),
                                       py.get_nn_num_value_hidden_channels(),
                                       py.get_nn_discrete_value_size(),
-                                      py.get_nn_type_name())
+                                      py.get_nn_type_name(),
+                                      norm_type=py.get_nn_norm_type(),
+                                      policy_head_type=py.get_nn_policy_head_type(),
+                                      policy_head_embed_dim=py.get_nn_policy_head_embed_dim())
         self.network.to(self.device)
         if py.get_optimizer().lower() == "adam":
             self.optimizer = optim.Adam(self.network.parameters(),
@@ -219,6 +222,9 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
                 add_training_info(training_info, 'loss_reward', loss_reward.item())
 
         loss.backward()
+        grad_clip = py.get_grad_clip_value()
+        if grad_clip > 0.0:
+            torch.nn.utils.clip_grad_norm_(model.network.parameters(), grad_clip)
         model.optimizer.step()
         model.scheduler.step()
 

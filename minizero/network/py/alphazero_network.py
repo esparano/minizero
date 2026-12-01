@@ -1,7 +1,14 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from .network_unit import ResidualBlock, PolicyNetwork, ValueNetwork, DiscreteValueNetwork
+from .network_unit import (
+    DiscreteValueNetwork,
+    FactoredSpatialPolicyNetwork,
+    PolicyNetwork,
+    ResidualBlock,
+    ValueNetwork,
+    make_spatial_norm,
+)
 
 
 class AlphaZeroNetwork(nn.Module):
@@ -16,7 +23,10 @@ class AlphaZeroNetwork(nn.Module):
                  num_blocks,
                  action_size,
                  num_value_hidden_channels,
-                 discrete_value_size):
+                 discrete_value_size,
+                 norm_type="BN",
+                 policy_head_type="flat",
+                 policy_head_embed_dim=32):
         super(AlphaZeroNetwork, self).__init__()
         self.game_name = game_name
         self.num_input_channels = num_input_channels
@@ -29,15 +39,57 @@ class AlphaZeroNetwork(nn.Module):
         self.action_size = action_size
         self.num_value_hidden_channels = num_value_hidden_channels
         self.discrete_value_size = discrete_value_size
+        self.norm_type = norm_type
+        self.policy_head_type = policy_head_type
+        self.policy_head_embed_dim = policy_head_embed_dim
 
-        self.conv = nn.Conv2d(num_input_channels, num_hidden_channels, kernel_size=3, padding=1)
-        self.bn = nn.BatchNorm2d(num_hidden_channels)
-        self.residual_blocks = nn.ModuleList([ResidualBlock(num_hidden_channels) for _ in range(num_blocks)])
-        self.policy = PolicyNetwork(num_hidden_channels, hidden_channel_height, hidden_channel_width, action_size)
-        if self.discrete_value_size == 1:
-            self.value = ValueNetwork(num_hidden_channels, hidden_channel_height, hidden_channel_width, num_value_hidden_channels)
+        # Galcon features are current-player-relative with 2 trailing turn planes (is_p1, is_p2).
+        # Feeding only the relative planes into the trunk gives exact P1/P2 symmetry sharing while
+        # multiplying the scalar value head by (is_p1 - is_p2) outputs MiniZero's P1-frame value.
+        self.use_turn_sign = game_name.startswith("galcon") and num_input_channels > 2
+        trunk_in_channels = num_input_channels - 2 if self.use_turn_sign else num_input_channels
+
+        self.conv = nn.Conv2d(trunk_in_channels, num_hidden_channels, kernel_size=3, padding=1)
+        self.bn = make_spatial_norm(norm_type, num_hidden_channels)
+        self.residual_blocks = nn.ModuleList([ResidualBlock(num_hidden_channels, norm_type=norm_type) for _ in range(num_blocks)])
+
+        if policy_head_type == "factored_spatial":
+            policy_head_ch = min(32, max(16, num_hidden_channels))
+            self.policy = FactoredSpatialPolicyNetwork(
+                num_hidden_channels,
+                hidden_channel_height,
+                hidden_channel_width,
+                action_size,
+                embed_dim=policy_head_embed_dim,
+                policy_head_channels=policy_head_ch,
+                pass_hidden_channels=max(64, 2 * policy_head_ch),
+                norm_type=norm_type,
+            )
+            value_head_ch = min(8, num_hidden_channels)
+        elif policy_head_type == "flat":
+            self.policy = PolicyNetwork(num_hidden_channels, hidden_channel_height, hidden_channel_width, action_size, norm_type=norm_type)
+            value_head_ch = 1
         else:
-            self.value = DiscreteValueNetwork(num_hidden_channels, hidden_channel_height, hidden_channel_width, num_value_hidden_channels, discrete_value_size)
+            raise ValueError(f"Unsupported policy_head_type: {policy_head_type!r}")
+
+        if self.discrete_value_size == 1:
+            self.value = ValueNetwork(
+                num_hidden_channels,
+                hidden_channel_height,
+                hidden_channel_width,
+                num_value_hidden_channels,
+                norm_type=norm_type,
+                value_head_channels=value_head_ch,
+            )
+        else:
+            self.value = DiscreteValueNetwork(
+                num_hidden_channels,
+                hidden_channel_height,
+                hidden_channel_width,
+                num_value_hidden_channels,
+                discrete_value_size,
+                norm_type=norm_type,
+            )
 
     @torch.jit.export
     def get_type_name(self):
@@ -87,8 +139,15 @@ class AlphaZeroNetwork(nn.Module):
     def get_discrete_value_size(self):
         return self.discrete_value_size
 
-    def forward(self, state):
-        x = self.conv(state)
+    def forward(self, state: torch.Tensor):
+        if self.use_turn_sign:
+            turn_sign = (state[:, -2, 0, 0] - state[:, -1, 0, 0]).unsqueeze(1)
+            x = state[:, :-2]
+        else:
+            turn_sign = torch.ones((state.shape[0], 1), dtype=state.dtype, device=state.device)
+            x = state
+
+        x = self.conv(x)
         x = self.bn(x)
         x = F.relu(x)
         for residual_block in self.residual_blocks:
@@ -100,7 +159,7 @@ class AlphaZeroNetwork(nn.Module):
 
         # value
         if self.discrete_value_size == 1:
-            value = self.value(x)
+            value = self.value(x) * turn_sign
             return {"policy_logit": policy_logit,
                     "policy": policy,
                     "value": value}
