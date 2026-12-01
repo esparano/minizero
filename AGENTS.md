@@ -1,0 +1,73 @@
+# MiniZero (Galcon Fork) — Agent Guide
+
+High-signal notes for building, running, testing, and modifying Galcon in this repository (`esparano/minizero`, forked from `rlglab/minizero`).
+
+## 1. Architecture & Dependencies
+
+- **Zero LightZero dependency:** The C++ Galcon environment (`minizero/environment/galcon/galcon.{h,cpp}`) compiles `galcon-bot-arena`'s C++17 `sim_core.cpp` directly (configured via `GALCON_BOT_ARENA_DIR`, default `/mnt/c/Users/Evan/Documents/GitHub/galcon-bot-arena`).
+- **Two conda environments (do not mix or mutate `lightzero`):**
+  - **Runtime Python / PyTorch / Pytest:** `/home/evan/miniconda3/envs/lightzero/bin/python3` & `pytest` (PyTorch 2.12+cu130, pybind11 3.0.4). Active LightZero runs use this env — keep it read-only.
+  - **Isolated C++ build toolchain:** `/home/evan/miniconda3/envs/minizero_deps`
+    - Pins `libboost-devel=1.85.*` (**Boost 1.87+ breaks MiniZero** because `boost::asio::io_service` and `deadline_timer` were removed).
+    - Provides `cuda-nvcc=13.0.*`, `cuda-libraries-dev=13.0.*`, `cuda-driver-dev=13.0.*`, and `g++ 15.2` with a glibc 2.39 sysroot (avoids Ubuntu glibc 2.41+ `rsqrt` vs. CUDA 13.0 `nvcc` compile errors via `-DCMAKE_CUDA_HOST_COMPILER`).
+
+## 2. Build & Test Commands
+
+- **Full configure + build:**
+  ```bash
+  ./scripts/build-conda.sh galcon release
+  ```
+- **Incremental C++ rebuild (polite alongside GPU runs):**
+  ```bash
+  nice -n 19 make -C build/galcon -j4
+  ```
+- **WSL `PATH` gotcha:**
+  - CMake hangs (>60s) if Windows `/mnt/c/...` paths are in `PATH` (`scripts/build-conda.sh` strips `/mnt/c`).
+  - Runtime GPU scripts need `/usr/lib/wsl/lib` in `PATH` so `nvidia-smi` works (`scripts/train-galcon.sh` handles this).
+- **Atari/OpenCV guard:** Galcon builds without OpenCV. Keep any Atari/OpenCV code behind `#if ATARI`.
+- **Regression test suite (6 tests: sim parity, D4 symmetry, TorchScript/LibTorch LN+GN, GPU e2e, CPU-only e2e):**
+  ```bash
+  /home/evan/miniconda3/envs/lightzero/bin/pytest tests/test_galcon_minizero.py -q
+  ```
+
+## 3. Training, CPU-Only Mode & Bot Evaluation
+
+- **One-command local training (`zero-server` + `sp` + `op`):**
+  ```bash
+  # GPU mode (gpu=0)
+  ./scripts/train-galcon.sh <run_name> 200 cfg/galcon_gaz_matched.cfg 0 9999
+
+  # 100% CPU-only mode (gpu=cpu, zero CUDA usage)
+  SP_BATCH=32 SP_THREADS=4 nice -n 19 ./scripts/train-galcon.sh <run_name> 200 cfg/galcon_gaz_matched.cfg cpu 9998
+  ```
+- **Configs:**
+  - `cfg/galcon_gaz_matched.cfg`: `73.2k` params (`6` blocks × `16`ch, `nn_norm_type=LN` = `GroupNorm(1, C)`), `50` sims, Gumbel `m=8`, `batch=256`, `AdamW 3e-4`, ~160k transition window (`20 × 100` games), `rr ≈ 0.0375`. Matched to LightZero `main_5_landing7_GN`.
+  - `cfg/galcon_gaz.cfg`: `297.0k` params (`3` blocks × `64`ch, `nn_norm_type=GN` = `GroupNorm(8, C)`).
+- **CPU OpenMP oversubscription trap (65× slowdown if ignored):**
+  - LibTorch defaults to all CPU cores (e.g. 16 OpenMP threads), causing severe spin-wait contention on small `8×8` conv batches.
+  - Keep `OMP_NUM_THREADS=1` / `at::set_num_threads(1)` for CPU `sp` and `console` (handled automatically in `ActorGroup`, `Console`, `zero-worker.sh`, and `eval_galcon_bots.py`), and let `ActorGroup` spawn one single-threaded CPU network per worker thread (`zero_num_threads`).
+  - In `train.py` on CPU, PyTorch threads are capped at `min(4, cpu_count)` (33 ms/step @ `bs=256` vs. 254 ms/step at 16 threads).
+- **Bot evaluation against `galcon-bot-arena` (`--gpu -1` for CPU, `--simulations 0` for fast raw-policy eval):**
+  ```bash
+  PYTHONPATH=. /home/evan/miniconda3/envs/lightzero/bin/python3 tools/eval_galcon_bots.py     --model <run_dir>/model/weight_iter_<step>.pt     --cfg <run_dir>/<run_name>.cfg     --simulations 50 --num-seeds 8 [--gpu -1]
+  ```
+
+## 4. Critical Invariants & Upstream Gotchas
+
+1. **Normalization naming vs. LightZero:**
+   - MiniZero `nn_norm_type=LN` → `nn.GroupNorm(1, C)` (**exact match** to LightZero's `norm_type='GN'` in `main_5_landing7_GN`; spatially D4-equivariant).
+   - MiniZero `nn_norm_type=GN` → `nn.GroupNorm(min_div(8, C), C)` (multi-group GroupNorm, e.g. `GroupNorm(8, 16)` / `GroupNorm(8, 64)`).
+   - MiniZero `nn_norm_type=BN` → `nn.BatchNorm2d(C)`.
+2. **P1-perspective value sign convention:**
+   - MiniZero MCTS stores values in Player 1 (`B`) perspective and negates when `action.getPlayer() == 'W'` (`actor_mcts_value_flipping_player='W'`).
+   - Galcon inputs are `58×8×8` = `56` current-player-relative channels + `2` turn-indicator planes (`[1,0]` for P1, `[0,1]` for P2). `AlphaZeroNetwork` feeds only `x[:, :56]` to the shared ResNet trunk and multiplies the scalar value by `turn_sign = x[:, 56] - x[:, 57]` so P1/P2 share identical weights while outputting P1-perspective values.
+3. **Random-map replay (`SD[]` SGF tag):**
+   - `GalconEnv` persists `SD[<map_seed>]` in SGF records so the C++ `DataLoader` reconstructs exact maps on-the-fly with 8-fold D4 augmentation. Never drop `SD[]` from `getRecord()` or `loadFromString()`.
+4. **TorchScript exportability:**
+   - `AlphaZeroNetwork` and `FactoredSpatialPolicyNetwork` (`minizero/network/py/`) are exported via `torch.jit.script` to `.pt` for C++ LibTorch; keep all forward ops TorchScript-compatible.
+5. **Fixed upstream MiniZero bugs (do not regress):**
+   - `ActorGroup::handleCommand()` must lock `mutex_` before reading `commands_.empty()` (GCC 15 `-O3 -flto` hoisted the unlocked read into an infinite loop) and flush + `_exit(0)` on `quit` (avoids CUDA/Boost teardown deadlock).
+   - `DataLoaderThread::runJob()` uses an explicit `is_loading_data_` flag instead of `!env_strings_.empty()` to prevent load/sample race SIGSEGVs.
+6. **Git remotes & shared GPU coordination:**
+   - `origin` = `esparano/minizero`, `upstream` = `rlglab/minizero`. Always keep atomic commits with LF line endings and targeted tests.
+   - Before launching GPU runs on this machine, check `nvidia-smi` and `/home/evan/LightZero/data_sez/experiments_registry.md` so live LightZero runs are not disrupted.

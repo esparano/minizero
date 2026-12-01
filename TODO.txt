@@ -1,0 +1,37 @@
+MiniZero Galcon Experiment & Engineering TODOs
+==============================================
+
+1. Variable-Isolated Baseline & A/B Comparisons vs. LightZero
+-------------------------------------------------------------
+[ ] Run matched 73.2k-param baseline (cfg/galcon_gaz_matched.cfg: 6b x 16ch, nn_norm_type=LN = GroupNorm(1,C), 50 sims, Gumbel m=8, batch=256, AdamW 3e-4, ~160k transition window, rr ~0.0375) and evaluate against galcon-bot-arena bots (random, expand, sparky, waffleopt) at matched envsteps (250k, 500k, 1M, 2.5M) vs. LightZero main_5_landing7 / main_5_landing7_GN.
+[ ] Normalization ablation in MiniZero: compare nn_norm_type=LN (GroupNorm(1,C), matches LightZero GN) vs. nn_norm_type=GN (GroupNorm(8,C)) vs. BN.
+[ ] MCTS simulation budget & Gumbel candidate sweep: compare actor_num_simulation in {16, 32, 50, 100} and actor_gumbel_sample_size in {8, 16, 31 (all legal on 6p)}.
+[ ] Model capacity scaling once baseline is validated: compare 6b x 16ch (73.2k) vs. 3b x 64ch (297k, cfg/galcon_gaz.cfg) vs. 4-6b x 64-128ch (higher capacity for multi-fleet timing & arithmetic).
+[ ] Replay window & replay ratio tuning: sweep zero_replay_buffer (10 / 20 / 40 iters) and learner_training_step (150 / 300 / 600 steps per 100 games), plus test PER (learner_use_per=true).
+
+2. Evaluation, Diagnostics & Training Infrastructure
+----------------------------------------------------
+[ ] Add automated periodic Elo ladder & bot evaluation (paired side-swapped matches on matched map seeds against random, expand, sparky, waffleopt + historical checkpoints, logging elo_iter/* to TensorBoard like LightZero's AsyncEloEvaluator).
+[ ] Log Galcon behavioral metrics to TensorBoard (pass rate when ahead, early neutral capture rate, home rush, timeout rate, P1 vs. P2 win rate, average game length).
+[ ] Benchmark multi-worker / multi-thread scaling (zero-worker.sh with multiple sp processes or higher SP_BATCH/SP_THREADS) and consider async self-play + learner decoupling if synchronous iter barriers become a bottleneck.
+[ ] Learner speedup: test torch.compile / AMP (BF16) / TF32 in minizero/learner/train.py on RTX 5080, and check FP16/batched LibTorch inference throughput on GPU actors.
+
+3. Algorithm & MCTS Ideas (AlphaZero / Sampled AlphaZero)
+---------------------------------------------------------
+[ ] Configurable interior FPU reduction: compare MiniZero's built-in pessimistic FPU ((sum_Q - 1) / (n + 1)) against KataGo/LC0 policy-mass-scaled FPU (parent_v - c_fpu * sqrt(visited_policy_mass)) via frozen-weight H2H before training.
+[ ] Playout Cap Randomization (KataGo-style): e.g. 25% full 200-400-sim turns (policy target trained) + 75% fast 32-50-sim turns (value target trained) for stronger search at lower wall-clock cost.
+[ ] Value head & auxiliary targets:
+    - Compare scalar tanh MSE (gamma=1.0) vs. 3-bin categorical WDL {-1, 0, +1} and gamma=0.99.
+    - Add KataGo-style auxiliary heads (final ship/production margin, per-planet end-of-game ownership) to give dense gradient signal beyond +/-1 game outcomes.
+[ ] Sampled AlphaZero / Progressive Widening for massive action spaces:
+    - Keep exact C++ physics simulator inside MCTS (no learned dynamics drift), but sample K actions from the learned prior (or autoregressive factorization) at interior nodes once multi-select / variable send % / 12-20p maps push legal branching factor from ~30 into thousands or millions.
+
+4. Galcon Game Complexity & Architecture Roadmap
+------------------------------------------------
+[ ] Variable send percentage actions: extend FactoredSpatialPolicyNetwork to factored P(src, dst) * P(pct | u_src, v_dst, |dy|, |dx|) (discrete buckets e.g. 25%/50%/75%/100% or continuous).
+[ ] Multi-select actions: AlphaStar-style Bernoulli source gating p(select i | dst) or autoregressive (src_subset, dst, pct) sampling paired with Sampled AlphaZero.
+[ ] Mid-flight fleet redirection (env_galcon_enable_fleet_redirection=true): add 8,193-action decoding + D4 rotation symmetry support in galcon.{h,cpp} and policy head.
+[ ] Larger maps & richer observations:
+    - Scale 6p (8x8) -> 8p -> 12p -> 20p (16x10 or 20x12 grids), ensuring receptive field covers the full board (more ResBlocks, global pooling / SE blocks, or a Planet/Fleet Graph Transformer).
+    - Test fleet_top_k=3 + summary slot and two-hot log2 ship-count encoding (0, 2, 4, 8, ...).
+[ ] Physics / G2 jitter robustness: run clean deterministic physics inside MCTS while training the value head on jittered real-environment rollouts (re-syncing the root every 0.25s).
