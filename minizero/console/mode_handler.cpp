@@ -184,7 +184,11 @@ void ModeHandler::runEnvTest()
     std::cout << env_loader.toString() << std::endl;
 
     std::string env_str = env.toString();
+#if GALCON
+    env.reset(env_loader.getMapSeed());
+#else
     env.reset();
+#endif
     for (const auto& action_pair : env_loader.getActionPairs()) {
         bool legal = env.isLegalAction(action_pair.first);
         bool success = env.act(action_pair.first);

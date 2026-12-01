@@ -66,6 +66,7 @@ extern float learner_learning_rate;
 extern float learner_momentum;
 extern float learner_weight_decay;
 extern float learner_value_loss_scale;
+extern float learner_grad_clip_value;
 extern int learner_num_thread;
 
 // network parameters
@@ -74,6 +75,9 @@ extern int nn_num_blocks;
 extern int nn_num_hidden_channels;
 extern int nn_num_value_hidden_channels;
 extern std::string nn_type_name;
+extern std::string nn_norm_type;
+extern std::string nn_policy_head_type;
+extern int nn_policy_head_embed_dim;
 
 // environment parameters
 extern int env_board_size;
@@ -82,6 +86,25 @@ extern int env_board_size;
 extern std::string env_atari_rom_dir;
 extern std::string env_atari_name;
 extern bool env_conhex_use_swap_rule;
+extern int env_galcon_num_planets;
+extern float env_galcon_grid_square_size;
+extern float env_galcon_grid_max_x;
+extern float env_galcon_grid_max_y;
+extern int env_galcon_max_episode_steps;
+extern float env_galcon_tick_seconds;
+extern float env_galcon_fleet_speed;
+extern float env_galcon_send_ratio;
+extern float env_galcon_min_send_ships;
+extern float env_galcon_home_distance_fraction;
+extern float env_galcon_neutral_min_cost;
+extern float env_galcon_neutral_max_cost;
+extern float env_galcon_neutral_min_production;
+extern float env_galcon_neutral_max_production;
+extern int env_galcon_fleet_top_k;
+extern int env_galcon_physics_substeps;
+extern bool env_galcon_enable_fleet_redirection;
+extern int env_galcon_map_seed;
+extern int env_galcon_landing_buckets;
 extern float env_go_komi;
 extern std::string env_go_ko_rule;
 extern std::string env_go_scoring_rule;

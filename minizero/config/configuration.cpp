@@ -64,6 +64,7 @@ float learner_learning_rate = 0.02;
 float learner_momentum = 0.9;
 float learner_weight_decay = 0.0001;
 float learner_value_loss_scale = 1.0f;
+float learner_grad_clip_value = 0.0f;
 int learner_num_thread = 8;
 
 // network parameters
@@ -72,12 +73,34 @@ int nn_num_blocks = 1;
 int nn_num_hidden_channels = 256;
 int nn_num_value_hidden_channels = 256;
 std::string nn_type_name = "alphazero";
+std::string nn_norm_type = "BN";
+std::string nn_policy_head_type = "flat";
+int nn_policy_head_embed_dim = 32;
 
 // environment parameters
 int env_board_size = 0;
 std::string env_atari_rom_dir = "/opt/atari57/";
 std::string env_atari_name = "ms_pacman";
 bool env_conhex_use_swap_rule = true;
+int env_galcon_num_planets = 6;
+float env_galcon_grid_square_size = 25.0f;
+float env_galcon_grid_max_x = 100.0f;
+float env_galcon_grid_max_y = 100.0f;
+int env_galcon_max_episode_steps = 100;
+float env_galcon_tick_seconds = 0.25f;
+float env_galcon_fleet_speed = 40.0f;
+float env_galcon_send_ratio = 0.5f;
+float env_galcon_min_send_ships = 1.0f;
+float env_galcon_home_distance_fraction = 0.8f;
+float env_galcon_neutral_min_cost = 0.0f;
+float env_galcon_neutral_max_cost = 10.0f;
+float env_galcon_neutral_min_production = 15.0f;
+float env_galcon_neutral_max_production = 100.0f;
+int env_galcon_fleet_top_k = 1;
+int env_galcon_physics_substeps = 5;
+bool env_galcon_enable_fleet_redirection = false;
+int env_galcon_map_seed = -1;
+int env_galcon_landing_buckets = 7;
 float env_go_komi = 7.5;
 std::string env_go_ko_rule = "positional";
 std::string env_go_scoring_rule = "tromp_taylor";
@@ -153,6 +176,7 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("learner_momentum", learner_momentum, "hyperparameter for momentum; only for sgd", "Learner");
     cl.addParameter("learner_weight_decay", learner_weight_decay, "hyperparameter for weight decay; usually 0.0001 for sgd, 0 for adam, 0.01 for adamw", "Learner");
     cl.addParameter("learner_value_loss_scale", learner_value_loss_scale, "hyperparameter for scaling of the value loss", "Learner");
+    cl.addParameter("learner_grad_clip_value", learner_grad_clip_value, "global gradient norm clip threshold (0 disables clipping)", "Learner");
     cl.addParameter("learner_num_thread", learner_num_thread, "the number of threads for training", "Learner");
 
     // network parameters
@@ -161,6 +185,9 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("nn_num_hidden_channels", nn_num_hidden_channels, "hyperparameter for the model; the size of the hidden channels in residual blocks", "Network");               // ref: AGZ
     cl.addParameter("nn_num_value_hidden_channels", nn_num_value_hidden_channels, "hyperparameter for the model; the size of the hidden channels in the value network", "Network"); // ref: AGZ
     cl.addParameter("nn_type_name", nn_type_name, "the type of training algorithm and network: alphazero/muzero", "Network");
+    cl.addParameter("nn_norm_type", nn_norm_type, "spatial normalization type: BN, LN, or GN", "Network");
+    cl.addParameter("nn_policy_head_type", nn_policy_head_type, "policy head architecture: flat or factored_spatial", "Network");
+    cl.addParameter("nn_policy_head_embed_dim", nn_policy_head_embed_dim, "embedding dim for factored_spatial policy head", "Network");
 
     // environment parameters
     cl.addParameter("env_board_size", env_board_size, "the size of board", "Environment");
@@ -176,6 +203,26 @@ void setConfiguration(ConfigureLoader& cl)
                     "Environment");
 #elif CONHEX
     cl.addParameter("env_conhex_use_swap_rule", env_conhex_use_swap_rule, "the swap rule in ConHex", "Environment");
+#elif GALCON
+    cl.addParameter("env_galcon_num_planets", env_galcon_num_planets, "total planets on mirrored Galcon map (must be even >= 2)", "Environment");
+    cl.addParameter("env_galcon_grid_square_size", env_galcon_grid_square_size, "world units per grid cell", "Environment");
+    cl.addParameter("env_galcon_grid_max_x", env_galcon_grid_max_x, "half-width of Galcon map in world units", "Environment");
+    cl.addParameter("env_galcon_grid_max_y", env_galcon_grid_max_y, "half-height of Galcon map in world units", "Environment");
+    cl.addParameter("env_galcon_max_episode_steps", env_galcon_max_episode_steps, "maximum ticks per Galcon game", "Environment");
+    cl.addParameter("env_galcon_tick_seconds", env_galcon_tick_seconds, "seconds per simulation tick", "Environment");
+    cl.addParameter("env_galcon_fleet_speed", env_galcon_fleet_speed, "fleet travel speed in world units/sec", "Environment");
+    cl.addParameter("env_galcon_send_ratio", env_galcon_send_ratio, "fraction of planet ships launched per send", "Environment");
+    cl.addParameter("env_galcon_min_send_ships", env_galcon_min_send_ships, "minimum ships required to launch a fleet", "Environment");
+    cl.addParameter("env_galcon_home_distance_fraction", env_galcon_home_distance_fraction, "home planet distance fraction along map ellipse", "Environment");
+    cl.addParameter("env_galcon_neutral_min_cost", env_galcon_neutral_min_cost, "minimum initial ships on neutral planets", "Environment");
+    cl.addParameter("env_galcon_neutral_max_cost", env_galcon_neutral_max_cost, "maximum initial ships on neutral planets", "Environment");
+    cl.addParameter("env_galcon_neutral_min_production", env_galcon_neutral_min_production, "minimum production on neutral planets", "Environment");
+    cl.addParameter("env_galcon_neutral_max_production", env_galcon_neutral_max_production, "maximum production on neutral planets", "Environment");
+    cl.addParameter("env_galcon_fleet_top_k", env_galcon_fleet_top_k, "top-k fleets per cell per side encoded individually", "Environment");
+    cl.addParameter("env_galcon_physics_substeps", env_galcon_physics_substeps, "20 Hz physics substeps per tick", "Environment");
+    cl.addParameter("env_galcon_enable_fleet_redirection", env_galcon_enable_fleet_redirection, "enable mid-flight fleet redirection actions", "Environment");
+    cl.addParameter("env_galcon_map_seed", env_galcon_map_seed, "fixed map seed (>=0) or -1 for random map per episode", "Environment");
+    cl.addParameter("env_galcon_landing_buckets", env_galcon_landing_buckets, "number of landing ETA buckets (7 or 3)", "Environment");
 #elif GO
     cl.addParameter("env_go_komi", env_go_komi, "the komi in Go", "Environment");
     cl.addParameter("env_go_ko_rule", env_go_ko_rule, "the ko rules in Go: positional (only consider stones), situational (consider stones and the turn)", "Environment");

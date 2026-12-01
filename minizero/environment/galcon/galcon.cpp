@@ -1,0 +1,1110 @@
+#include "galcon.h"
+#include "random.h"
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <iomanip>
+#include <limits>
+#include <random>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace minizero::env::galcon {
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kShipRadius = 6.0;
+constexpr double kSepStiffness = 1.0;
+constexpr double kMaxSepPush = 6.0;
+constexpr int32_t kSepModePerShipCap = 1;
+constexpr double kObstacleEscapeEps = 0.0;
+constexpr double kShipTurnRate = kPi * 40.0 / 32.0;
+constexpr double kShipTurnMinSpeedFactor = 1.0;
+constexpr double kPlanetsSettlePadding = 8.0 + 0.70710678118654752440; // 8 + sqrt(0.5)
+constexpr int kMaxSettleAttempts = 100;
+constexpr int32_t kSimMaxTicksSentinel = 1000000;
+
+inline double g2PlanetRadius(double production)
+{
+    return std::max(12.0, (production * 12.0 / 5.0 + 168.0) / 17.0);
+}
+
+inline double round2(double v)
+{
+    return std::round(v * 100.0) / 100.0;
+}
+
+} // namespace
+
+GalconAction::GalconAction(const std::vector<std::string>& action_string_args)
+{
+    assert(action_string_args.size() == 2);
+    assert(action_string_args[0].size() == 1);
+    player_ = charToPlayer(action_string_args[0][0]);
+    assert(static_cast<int>(player_) > 0 && static_cast<int>(player_) <= kGalconNumPlayer);
+
+    const std::string& tok = action_string_args[1];
+    if (tok == "PASS" || tok == "pass" || tok == "0") {
+        action_id_ = 0;
+        return;
+    }
+
+    // Accept numeric action_id directly or formatted "S<sx>,<sy>-><dx>,<dy>" / "R<sx>,<sy>-><dx>,<dy>"
+    if ((tok[0] == 'S' || tok[0] == 's' || tok[0] == 'R' || tok[0] == 'r') && tok.find("->") != std::string::npos) {
+        const bool is_redir = (tok[0] == 'R' || tok[0] == 'r');
+        const size_t arrow = tok.find("->");
+        const std::string src_part = tok.substr(1, arrow - 1);
+        const std::string dst_part = tok.substr(arrow + 2);
+        const size_t sc = src_part.find(',');
+        const size_t dc = dst_part.find(',');
+        assert(sc != std::string::npos && dc != std::string::npos);
+        const int sx = std::stoi(src_part.substr(0, sc));
+        const int sy = std::stoi(src_part.substr(sc + 1));
+        const int dx = std::stoi(dst_part.substr(0, dc));
+        const int dy = std::stoi(dst_part.substr(dc + 1));
+        const int w = GalconEnv::computeGridWidth();
+        const int h = GalconEnv::computeGridHeight();
+        const int cells = w * h;
+        const int src_cell = sy * w + sx;
+        const int dst_cell = dy * w + dx;
+        const int pair_count = cells * cells;
+        action_id_ = (is_redir ? (pair_count + 1) : 1) + src_cell * cells + dst_cell;
+    } else {
+        action_id_ = std::stoi(tok);
+    }
+}
+
+std::string GalconAction::toConsoleString() const
+{
+    if (action_id_ == 0) { return "PASS"; }
+    const int w = GalconEnv::computeGridWidth();
+    const int h = GalconEnv::computeGridHeight();
+    const int cells = w * h;
+    const int pair_count = cells * cells;
+    int offset = action_id_ - 1;
+    char prefix = 'S';
+    if (offset >= pair_count) {
+        prefix = 'R';
+        offset -= pair_count;
+    }
+    const int src_cell = offset / cells;
+    const int dst_cell = offset % cells;
+    const int sx = src_cell % w;
+    const int sy = src_cell / w;
+    const int dx = dst_cell % w;
+    const int dy = dst_cell / w;
+    std::ostringstream oss;
+    oss << prefix << sx << "," << sy << "->" << dx << "," << dy;
+    return oss.str();
+}
+
+int GalconEnv::computeGridWidth()
+{
+    return static_cast<int>(std::ceil((2.0 * static_cast<double>(config::env_galcon_grid_max_x)) / static_cast<double>(config::env_galcon_grid_square_size)));
+}
+
+int GalconEnv::computeGridHeight()
+{
+    return static_cast<int>(std::ceil((2.0 * static_cast<double>(config::env_galcon_grid_max_y)) / static_cast<double>(config::env_galcon_grid_square_size)));
+}
+
+void GalconEnv::setUpEnv()
+{
+    config::env_board_size = computeGridWidth();
+}
+
+void GalconEnv::initConfig()
+{
+    num_planets_ = config::env_galcon_num_planets;
+    max_episode_steps_ = config::env_galcon_max_episode_steps;
+    physics_substeps_ = std::max(1, config::env_galcon_physics_substeps);
+    fleet_top_k_ = config::env_galcon_fleet_top_k;
+    landing_bucket_mode_ = config::env_galcon_landing_buckets;
+    enable_fleet_redirection_ = config::env_galcon_enable_fleet_redirection;
+
+    grid_square_size_ = static_cast<double>(config::env_galcon_grid_square_size);
+    grid_max_x_ = static_cast<double>(config::env_galcon_grid_max_x);
+    grid_max_y_ = static_cast<double>(config::env_galcon_grid_max_y);
+    tick_seconds_ = static_cast<double>(config::env_galcon_tick_seconds);
+    fleet_speed_ = static_cast<double>(config::env_galcon_fleet_speed);
+    send_ratio_ = static_cast<double>(config::env_galcon_send_ratio);
+    min_send_ships_ = static_cast<double>(config::env_galcon_min_send_ships);
+    home_distance_fraction_ = static_cast<double>(config::env_galcon_home_distance_fraction);
+    neutral_min_cost_ = static_cast<double>(config::env_galcon_neutral_min_cost);
+    neutral_max_cost_ = static_cast<double>(config::env_galcon_neutral_max_cost);
+    neutral_min_production_ = static_cast<double>(config::env_galcon_neutral_min_production);
+    neutral_max_production_ = static_cast<double>(config::env_galcon_neutral_max_production);
+    max_expected_ships_ = 250.0;
+    max_expected_production_ = 100.0;
+    max_fleet_radius_ = 500.0;
+    max_expected_eta_ = 20.0;
+
+    grid_width_ = static_cast<int>(std::ceil((2.0 * grid_max_x_) / grid_square_size_));
+    grid_height_ = static_cast<int>(std::ceil((2.0 * grid_max_y_) / grid_square_size_));
+    grid_cells_ = grid_width_ * grid_height_;
+    pair_action_count_ = grid_cells_ * grid_cells_;
+    total_num_actions_ = enable_fleet_redirection_ ? (2 * pair_action_count_ + 1) : (pair_action_count_ + 1);
+
+    if (landing_bucket_mode_ == 3) {
+        bucket_lowers_ = {0.0, 1.0, 2.0};
+        bucket_uppers_ = {1.0, 2.0, std::numeric_limits<double>::infinity()};
+    } else {
+        // Default full 7 landing buckets matching current Galcon build
+        bucket_lowers_ = {0.0, 1.0, 2.0, 4.0, 6.0, 8.0, 10.0};
+        bucket_uppers_ = {1.0, 2.0, 4.0, 6.0, 8.0, 10.0, std::numeric_limits<double>::infinity()};
+    }
+
+    const int fleet_slot_per_side = fleet_top_k_ + 1;
+    const int fleet_channels = 2 * fleet_slot_per_side * 5;
+    const int landing_channels = static_cast<int>(bucket_lowers_.size()) * 4;
+    obs_channels_ = 8 + fleet_channels + landing_channels;
+}
+
+GalconEnv::GalconEnv()
+    : BaseEnv<GalconAction>(),
+      sim_state_(nullptr),
+      map_seed_(0),
+      step_count_(0),
+      next_fleet_id_(0),
+      done_(false),
+      winner_(Player::kPlayerNone)
+{
+    initConfig();
+    reset();
+}
+
+GalconEnv::GalconEnv(const GalconEnv& other)
+    : BaseEnv<GalconAction>(other),
+      num_planets_(other.num_planets_),
+      max_episode_steps_(other.max_episode_steps_),
+      physics_substeps_(other.physics_substeps_),
+      fleet_top_k_(other.fleet_top_k_),
+      landing_bucket_mode_(other.landing_bucket_mode_),
+      enable_fleet_redirection_(other.enable_fleet_redirection_),
+      grid_width_(other.grid_width_),
+      grid_height_(other.grid_height_),
+      grid_cells_(other.grid_cells_),
+      pair_action_count_(other.pair_action_count_),
+      total_num_actions_(other.total_num_actions_),
+      obs_channels_(other.obs_channels_),
+      grid_square_size_(other.grid_square_size_),
+      grid_max_x_(other.grid_max_x_),
+      grid_max_y_(other.grid_max_y_),
+      tick_seconds_(other.tick_seconds_),
+      fleet_speed_(other.fleet_speed_),
+      send_ratio_(other.send_ratio_),
+      min_send_ships_(other.min_send_ships_),
+      home_distance_fraction_(other.home_distance_fraction_),
+      neutral_min_cost_(other.neutral_min_cost_),
+      neutral_max_cost_(other.neutral_max_cost_),
+      neutral_min_production_(other.neutral_min_production_),
+      neutral_max_production_(other.neutral_max_production_),
+      max_expected_ships_(other.max_expected_ships_),
+      max_expected_production_(other.max_expected_production_),
+      max_fleet_radius_(other.max_fleet_radius_),
+      max_expected_eta_(other.max_expected_eta_),
+      bucket_lowers_(other.bucket_lowers_),
+      bucket_uppers_(other.bucket_uppers_),
+      sim_state_(other.sim_state_ ? sim_clone(other.sim_state_) : nullptr),
+      map_seed_(other.map_seed_),
+      step_count_(other.step_count_),
+      next_fleet_id_(other.next_fleet_id_),
+      done_(other.done_),
+      winner_(other.winner_),
+      legal_mask_(other.legal_mask_)
+{
+}
+
+GalconEnv& GalconEnv::operator=(const GalconEnv& other)
+{
+    if (this == &other) { return *this; }
+    BaseEnv<GalconAction>::operator=(other);
+    num_planets_ = other.num_planets_;
+    max_episode_steps_ = other.max_episode_steps_;
+    physics_substeps_ = other.physics_substeps_;
+    fleet_top_k_ = other.fleet_top_k_;
+    landing_bucket_mode_ = other.landing_bucket_mode_;
+    enable_fleet_redirection_ = other.enable_fleet_redirection_;
+    grid_width_ = other.grid_width_;
+    grid_height_ = other.grid_height_;
+    grid_cells_ = other.grid_cells_;
+    pair_action_count_ = other.pair_action_count_;
+    total_num_actions_ = other.total_num_actions_;
+    obs_channels_ = other.obs_channels_;
+    grid_square_size_ = other.grid_square_size_;
+    grid_max_x_ = other.grid_max_x_;
+    grid_max_y_ = other.grid_max_y_;
+    tick_seconds_ = other.tick_seconds_;
+    fleet_speed_ = other.fleet_speed_;
+    send_ratio_ = other.send_ratio_;
+    min_send_ships_ = other.min_send_ships_;
+    home_distance_fraction_ = other.home_distance_fraction_;
+    neutral_min_cost_ = other.neutral_min_cost_;
+    neutral_max_cost_ = other.neutral_max_cost_;
+    neutral_min_production_ = other.neutral_min_production_;
+    neutral_max_production_ = other.neutral_max_production_;
+    max_expected_ships_ = other.max_expected_ships_;
+    max_expected_production_ = other.max_expected_production_;
+    max_fleet_radius_ = other.max_fleet_radius_;
+    max_expected_eta_ = other.max_expected_eta_;
+    bucket_lowers_ = other.bucket_lowers_;
+    bucket_uppers_ = other.bucket_uppers_;
+    if (other.sim_state_) {
+        if (sim_state_) {
+            sim_copy_into(other.sim_state_, sim_state_);
+        } else {
+            sim_state_ = sim_clone(other.sim_state_);
+        }
+    } else if (sim_state_) {
+        sim_destroy(sim_state_);
+        sim_state_ = nullptr;
+    }
+    map_seed_ = other.map_seed_;
+    step_count_ = other.step_count_;
+    next_fleet_id_ = other.next_fleet_id_;
+    done_ = other.done_;
+    winner_ = other.winner_;
+    legal_mask_ = other.legal_mask_;
+    return *this;
+}
+
+GalconEnv::GalconEnv(GalconEnv&& other) noexcept
+    : BaseEnv<GalconAction>(std::move(other)),
+      num_planets_(other.num_planets_),
+      max_episode_steps_(other.max_episode_steps_),
+      physics_substeps_(other.physics_substeps_),
+      fleet_top_k_(other.fleet_top_k_),
+      landing_bucket_mode_(other.landing_bucket_mode_),
+      enable_fleet_redirection_(other.enable_fleet_redirection_),
+      grid_width_(other.grid_width_),
+      grid_height_(other.grid_height_),
+      grid_cells_(other.grid_cells_),
+      pair_action_count_(other.pair_action_count_),
+      total_num_actions_(other.total_num_actions_),
+      obs_channels_(other.obs_channels_),
+      grid_square_size_(other.grid_square_size_),
+      grid_max_x_(other.grid_max_x_),
+      grid_max_y_(other.grid_max_y_),
+      tick_seconds_(other.tick_seconds_),
+      fleet_speed_(other.fleet_speed_),
+      send_ratio_(other.send_ratio_),
+      min_send_ships_(other.min_send_ships_),
+      home_distance_fraction_(other.home_distance_fraction_),
+      neutral_min_cost_(other.neutral_min_cost_),
+      neutral_max_cost_(other.neutral_max_cost_),
+      neutral_min_production_(other.neutral_min_production_),
+      neutral_max_production_(other.neutral_max_production_),
+      max_expected_ships_(other.max_expected_ships_),
+      max_expected_production_(other.max_expected_production_),
+      max_fleet_radius_(other.max_fleet_radius_),
+      max_expected_eta_(other.max_expected_eta_),
+      bucket_lowers_(std::move(other.bucket_lowers_)),
+      bucket_uppers_(std::move(other.bucket_uppers_)),
+      sim_state_(other.sim_state_),
+      map_seed_(other.map_seed_),
+      step_count_(other.step_count_),
+      next_fleet_id_(other.next_fleet_id_),
+      done_(other.done_),
+      winner_(other.winner_),
+      legal_mask_(std::move(other.legal_mask_))
+{
+    other.sim_state_ = nullptr;
+}
+
+GalconEnv& GalconEnv::operator=(GalconEnv&& other) noexcept
+{
+    if (this == &other) { return *this; }
+    if (sim_state_) { sim_destroy(sim_state_); }
+    BaseEnv<GalconAction>::operator=(std::move(other));
+    num_planets_ = other.num_planets_;
+    max_episode_steps_ = other.max_episode_steps_;
+    physics_substeps_ = other.physics_substeps_;
+    fleet_top_k_ = other.fleet_top_k_;
+    landing_bucket_mode_ = other.landing_bucket_mode_;
+    enable_fleet_redirection_ = other.enable_fleet_redirection_;
+    grid_width_ = other.grid_width_;
+    grid_height_ = other.grid_height_;
+    grid_cells_ = other.grid_cells_;
+    pair_action_count_ = other.pair_action_count_;
+    total_num_actions_ = other.total_num_actions_;
+    obs_channels_ = other.obs_channels_;
+    grid_square_size_ = other.grid_square_size_;
+    grid_max_x_ = other.grid_max_x_;
+    grid_max_y_ = other.grid_max_y_;
+    tick_seconds_ = other.tick_seconds_;
+    fleet_speed_ = other.fleet_speed_;
+    send_ratio_ = other.send_ratio_;
+    min_send_ships_ = other.min_send_ships_;
+    home_distance_fraction_ = other.home_distance_fraction_;
+    neutral_min_cost_ = other.neutral_min_cost_;
+    neutral_max_cost_ = other.neutral_max_cost_;
+    neutral_min_production_ = other.neutral_min_production_;
+    neutral_max_production_ = other.neutral_max_production_;
+    max_expected_ships_ = other.max_expected_ships_;
+    max_expected_production_ = other.max_expected_production_;
+    max_fleet_radius_ = other.max_fleet_radius_;
+    max_expected_eta_ = other.max_expected_eta_;
+    bucket_lowers_ = std::move(other.bucket_lowers_);
+    bucket_uppers_ = std::move(other.bucket_uppers_);
+    sim_state_ = other.sim_state_;
+    other.sim_state_ = nullptr;
+    map_seed_ = other.map_seed_;
+    step_count_ = other.step_count_;
+    next_fleet_id_ = other.next_fleet_id_;
+    done_ = other.done_;
+    winner_ = other.winner_;
+    legal_mask_ = std::move(other.legal_mask_);
+    return *this;
+}
+
+GalconEnv::~GalconEnv()
+{
+    if (sim_state_) {
+        sim_destroy(sim_state_);
+        sim_state_ = nullptr;
+    }
+}
+
+void GalconEnv::generateAndSettleMap(uint32_t seed, std::vector<GalconPlanetInit>& out_planets) const
+{
+    assert(num_planets_ >= 2 && num_planets_ % 2 == 0);
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+
+    const double angle = u01(rng) * 2.0 * kPi;
+    const double home_x = grid_max_x_ * home_distance_fraction_ * std::cos(angle);
+    const double home_y = grid_max_y_ * home_distance_fraction_ * std::sin(angle);
+
+    out_planets.clear();
+    out_planets.reserve(static_cast<size_t>(num_planets_));
+    out_planets.push_back({0, 1, 100.0, home_x, home_y, 100.0, 24.0});
+    out_planets.push_back({1, 2, 100.0, -home_x, -home_y, 100.0, 24.0});
+
+    const int neutral_pairs = (num_planets_ - 2) / 2;
+    int32_t next_id = 2;
+    for (int k = 0; k < neutral_pairs; ++k) {
+        const double x = -grid_max_x_ + (2.0 * grid_max_x_) * u01(rng);
+        const double y = -grid_max_y_ + (2.0 * grid_max_y_) * u01(rng);
+        const double ships = neutral_min_cost_ + (neutral_max_cost_ - neutral_min_cost_) * u01(rng);
+        const double prod = neutral_min_production_ + (neutral_max_production_ - neutral_min_production_) * u01(rng);
+        const double rad = g2PlanetRadius(prod);
+        out_planets.push_back({next_id++, 0, ships, x, y, prod, rad});
+        out_planets.push_back({next_id++, 0, ships, -x, -y, prod, rad});
+    }
+
+    // Settle planets symmetrically to guarantee min surface gap (2 * planets_settle_padding)
+    const double min_gap = 2.0 * kPlanetsSettlePadding;
+    std::mt19937 settle_rng(seed);
+    const size_t n = out_planets.size();
+
+    for (size_t i = 0; i < n; i += 2) {
+        auto& p = out_planets[i];
+        const double margin = p.radius + kShipRadius;
+        p.x = std::max(-grid_max_x_ + margin, std::min(grid_max_x_ - margin, p.x));
+        p.y = std::max(-grid_max_y_ + margin, std::min(grid_max_y_ - margin, p.y));
+        out_planets[i + 1].x = -p.x;
+        out_planets[i + 1].y = -p.y;
+    }
+
+    std::vector<double> disp_x(n, 0.0);
+    std::vector<double> disp_y(n, 0.0);
+    for (int attempt = 0; attempt < kMaxSettleAttempts; ++attempt) {
+        bool moved = false;
+        for (size_t i = 0; i < n; i += 2) {
+            double dx_total = 0.0;
+            double dy_total = 0.0;
+            const auto& p_i = out_planets[i];
+            for (size_t j = 0; j < n; ++j) {
+                if (j == i) { continue; }
+                const auto& p_j = out_planets[j];
+                const double dx = p_i.x - p_j.x;
+                const double dy = p_i.y - p_j.y;
+                const double dist = std::hypot(dx, dy);
+                const double min_dist = p_i.radius + p_j.radius + min_gap;
+                if (dist < min_dist) {
+                    const double overlap = min_dist - dist;
+                    double ux = 1.0, uy = 0.0;
+                    if (dist < 1e-4) {
+                        const double rand_ang = u01(settle_rng) * 2.0 * kPi;
+                        ux = std::cos(rand_ang);
+                        uy = std::sin(rand_ang);
+                    } else {
+                        ux = dx / dist;
+                        uy = dy / dist;
+                    }
+                    const double step = 0.5 * overlap + 0.01;
+                    dx_total += ux * step;
+                    dy_total += uy * step;
+                    moved = true;
+                }
+            }
+            disp_x[i] = dx_total;
+            disp_y[i] = dy_total;
+        }
+        if (!moved) { break; }
+        for (size_t i = 0; i < n; i += 2) {
+            auto& p = out_planets[i];
+            p.x += disp_x[i];
+            p.y += disp_y[i];
+            const double margin = p.radius + kShipRadius;
+            p.x = std::max(-grid_max_x_ + margin, std::min(grid_max_x_ - margin, p.x));
+            p.y = std::max(-grid_max_y_ + margin, std::min(grid_max_y_ - margin, p.y));
+            out_planets[i + 1].x = -p.x;
+            out_planets[i + 1].y = -p.y;
+        }
+    }
+}
+
+void GalconEnv::reset()
+{
+    uint32_t seed = 0;
+    if (config::env_galcon_map_seed >= 0) {
+        seed = static_cast<uint32_t>(config::env_galcon_map_seed);
+    } else {
+        seed = static_cast<uint32_t>(utils::Random::randInt() & 0x7FFFFFFF);
+    }
+    reset(seed);
+}
+
+void GalconEnv::reset(uint32_t map_seed)
+{
+    std::vector<GalconPlanetInit> planets;
+    generateAndSettleMap(map_seed, planets);
+    resetWithPlanets(planets, map_seed);
+}
+
+void GalconEnv::resetWithPlanets(const std::vector<GalconPlanetInit>& planets, uint32_t map_seed)
+{
+    std::vector<GalconPlanetInit> sorted = planets;
+    std::sort(sorted.begin(), sorted.end(), [](const GalconPlanetInit& a, const GalconPlanetInit& b) {
+        return a.id < b.id;
+    });
+
+    const int32_t np = static_cast<int32_t>(sorted.size());
+    assert(np > 0 && np <= 64);
+
+    std::vector<int32_t> p_id(np), p_owner(np);
+    std::vector<double> p_ships(np), p_x(np), p_y(np), p_prod(np), p_radius(np);
+    for (int32_t i = 0; i < np; ++i) {
+        p_id[i] = sorted[i].id;
+        p_owner[i] = sorted[i].owner;
+        p_ships[i] = sorted[i].ships;
+        p_x[i] = sorted[i].x;
+        p_y[i] = sorted[i].y;
+        p_prod[i] = sorted[i].production;
+        p_radius[i] = sorted[i].radius;
+    }
+
+    if (sim_state_) {
+        const int32_t rc = sim_update_planets(
+            sim_state_, np, p_id.data(), p_owner.data(), p_ships.data(),
+            p_x.data(), p_y.data(), p_prod.data(), p_radius.data(),
+            fleet_speed_, tick_seconds_, physics_substeps_, 1 /* clear_fleets */);
+        assert(rc == 0);
+    (void)rc;
+    } else {
+        sim_state_ = sim_create(
+            np, p_id.data(), p_owner.data(), p_ships.data(),
+            p_x.data(), p_y.data(), p_prod.data(), p_radius.data(),
+            2.0 * grid_max_x_, 2.0 * grid_max_y_,
+            fleet_speed_, tick_seconds_, kSimMaxTicksSentinel, physics_substeps_,
+            kShipRadius, kSepStiffness, kMaxSepPush, kSepModePerShipCap,
+            enable_fleet_redirection_ ? 1 : 0, kObstacleEscapeEps,
+            kShipTurnRate, kShipTurnMinSpeedFactor);
+        assert(sim_state_ != nullptr);
+    }
+
+    map_seed_ = map_seed;
+    turn_ = Player::kPlayer1;
+    actions_.clear();
+    observations_.clear();
+    step_count_ = 0;
+    next_fleet_id_ = np;
+    done_ = false;
+    winner_ = Player::kPlayerNone;
+
+    updateLegalMask();
+}
+
+int32_t GalconEnv::worldToCell(double x, double y) const
+{
+    int32_t gx = static_cast<int32_t>(std::floor((x + grid_max_x_) / grid_square_size_));
+    if (gx < 0) {
+        gx = 0;
+    } else if (gx >= grid_width_) {
+        gx = grid_width_ - 1;
+    }
+    int32_t gy = static_cast<int32_t>(std::floor((y + grid_max_y_) / grid_square_size_));
+    if (gy < 0) {
+        gy = 0;
+    } else if (gy >= grid_height_) {
+        gy = grid_height_ - 1;
+    }
+    return gy * grid_width_ + gx;
+}
+
+int32_t GalconEnv::findPlanetIdxAtCell(int32_t cell, int32_t owner_filter) const
+{
+    SimStateView view;
+    sim_get_state_view(sim_state_, &view);
+    for (int32_t i = 0; i < view.n_planets; ++i) {
+        if (owner_filter >= 0 && view.p_owner[i] != owner_filter) { continue; }
+        if (worldToCell(view.p_x[i], view.p_y[i]) == cell) { return i; }
+    }
+    return -1;
+}
+
+void GalconEnv::applyAction(int action_id, int32_t cur_player)
+{
+    if (action_id <= 0 || action_id >= total_num_actions_) { return; }
+
+    int offset = action_id - 1;
+    const bool is_redirect = (offset >= pair_action_count_);
+    if (is_redirect) {
+        if (!enable_fleet_redirection_) { return; }
+        offset -= pair_action_count_;
+    }
+
+    const int32_t src_cell = offset / grid_cells_;
+    const int32_t dst_cell = offset % grid_cells_;
+    const int32_t dst_idx = findPlanetIdxAtCell(dst_cell, -1);
+    if (dst_idx < 0) { return; }
+
+    if (is_redirect) {
+        SimStateView view;
+        sim_get_state_view(sim_state_, &view);
+        if (view.n_fleets <= 0) { return; }
+        std::vector<int32_t> fl_id(view.n_fleets), fl_owner(view.n_fleets), fl_src(view.n_fleets),
+            fl_tgt(view.n_fleets), fl_us(view.n_fleets), fl_uc(view.n_fleets);
+        std::vector<double> fl_ships(view.n_fleets), fl_cx(view.n_fleets), fl_cy(view.n_fleets), fl_rad(view.n_fleets);
+        sim_read_fleets(sim_state_, fl_id.data(), fl_owner.data(), fl_src.data(), fl_tgt.data(),
+                        fl_us.data(), fl_uc.data(), fl_ships.data(), fl_cx.data(), fl_cy.data(), fl_rad.data());
+        for (int32_t f = 0; f < view.n_fleets; ++f) {
+            if (fl_owner[f] != cur_player) { continue; }
+            if (worldToCell(fl_cx[f], fl_cy[f]) == src_cell) {
+                sim_set_fleet_target_by_id(sim_state_, fl_id[f], dst_idx);
+            }
+        }
+        return;
+    }
+
+    // Planet send action
+    const int32_t src_idx = findPlanetIdxAtCell(src_cell, cur_player);
+    if (src_idx < 0 || src_idx == dst_idx) { return; }
+
+    SimStateView view;
+    sim_get_state_view(sim_state_, &view);
+    const double ships = view.p_ships[src_idx];
+    if (ships <= 0.0) { return; }
+    const double scaled = ships * send_ratio_;
+    const double to_send = std::floor(ships < scaled ? ships : scaled);
+    if (to_send < min_send_ships_ || to_send <= 0.0) { return; }
+
+    const int32_t rc = sim_spawn_fleet_exact(
+        sim_state_, cur_player, src_idx, dst_idx, to_send, next_fleet_id_,
+        nullptr, nullptr, nullptr, nullptr);
+    if (rc == 0) { ++next_fleet_id_; }
+}
+
+void GalconEnv::updateTerminalState()
+{
+    SimStateView view;
+    sim_get_state_view(sim_state_, &view);
+
+    bool p1_alive = false;
+    bool p2_alive = false;
+    double p1_prod = 0.0, p2_prod = 0.0;
+    double p1_ships = 0.0, p2_ships = 0.0;
+
+    for (int32_t i = 0; i < view.n_planets; ++i) {
+        const int32_t own = view.p_owner[i];
+        if (own == 1) {
+            p1_alive = true;
+            p1_prod += view.p_prod[i];
+            p1_ships += view.p_ships[i];
+        } else if (own == 2) {
+            p2_alive = true;
+            p2_prod += view.p_prod[i];
+            p2_ships += view.p_ships[i];
+        }
+    }
+    for (int32_t f = 0; f < view.n_fleets; ++f) {
+        const int32_t own = view.fl_owner[f];
+        if (own == 1) {
+            p1_alive = true;
+            p1_ships += view.fl_ships[f];
+        } else if (own == 2) {
+            p2_alive = true;
+            p2_ships += view.fl_ships[f];
+        }
+    }
+
+    if (p1_alive && !p2_alive) {
+        done_ = true;
+        winner_ = Player::kPlayer1;
+    } else if (p2_alive && !p1_alive) {
+        done_ = true;
+        winner_ = Player::kPlayer2;
+    } else if (!p1_alive && !p2_alive) {
+        done_ = true;
+        winner_ = Player::kPlayerNone;
+    } else if (step_count_ >= max_episode_steps_) {
+        done_ = true;
+        const double p1_prod_r = round2(p1_prod);
+        const double p2_prod_r = round2(p2_prod);
+        const double p1_ships_r = round2(p1_ships);
+        const double p2_ships_r = round2(p2_ships);
+        if (p1_prod_r > p2_prod_r) {
+            winner_ = Player::kPlayer1;
+        } else if (p2_prod_r > p1_prod_r) {
+            winner_ = Player::kPlayer2;
+        } else if (p1_ships_r > p2_ships_r) {
+            winner_ = Player::kPlayer1;
+        } else if (p2_ships_r > p1_ships_r) {
+            winner_ = Player::kPlayer2;
+        } else {
+            winner_ = Player::kPlayerNone;
+        }
+    } else {
+        done_ = false;
+        winner_ = Player::kPlayerNone;
+    }
+}
+
+void GalconEnv::updateLegalMask()
+{
+    legal_mask_.assign(static_cast<size_t>(total_num_actions_), 0);
+    if (done_ || !sim_state_) { return; }
+    const int32_t cur_player = (turn_ == Player::kPlayer1 ? 1 : 2);
+    const int32_t rc = sim_encode_obs_and_mask(
+        sim_state_, cur_player,
+        grid_width_, grid_height_,
+        grid_max_x_, grid_max_y_, grid_square_size_,
+        fleet_top_k_,
+        max_expected_ships_, max_expected_production_, max_fleet_radius_, max_expected_eta_,
+        send_ratio_, min_send_ships_,
+        enable_fleet_redirection_ ? 1 : 0,
+        static_cast<int32_t>(bucket_lowers_.size()),
+        bucket_lowers_.data(), bucket_uppers_.data(),
+        nullptr /* out_obs */,
+        legal_mask_.data());
+    assert(rc == 0);
+    (void)rc;
+}
+
+bool GalconEnv::act(const GalconAction& action)
+{
+    if (!isLegalAction(action)) { return false; }
+    actions_.push_back(action);
+
+    const int32_t cur_player = (action.getPlayer() == Player::kPlayer1 ? 1 : 2);
+    if (action.getActionID() > 0) {
+        applyAction(action.getActionID(), cur_player);
+    }
+
+    sim_step_ticks(sim_state_, 1);
+    ++step_count_;
+    updateTerminalState();
+
+    turn_ = action.nextPlayer();
+    updateLegalMask();
+    return true;
+}
+
+std::vector<GalconAction> GalconEnv::getLegalActions() const
+{
+    std::vector<GalconAction> legal;
+    if (done_) { return legal; }
+    legal.reserve(64);
+    for (int id = 0; id < total_num_actions_; ++id) {
+        if (legal_mask_[id]) { legal.emplace_back(id, turn_); }
+    }
+    return legal;
+}
+
+bool GalconEnv::isLegalAction(const GalconAction& action) const
+{
+    if (done_) { return false; }
+    if (action.getPlayer() != turn_) { return false; }
+    const int id = action.getActionID();
+    if (id < 0 || id >= total_num_actions_) { return false; }
+    return legal_mask_[id] != 0;
+}
+
+float GalconEnv::getEvalScore(bool is_resign) const
+{
+    Player result = is_resign ? getNextPlayer(turn_, kGalconNumPlayer) : winner_;
+    switch (result) {
+        case Player::kPlayer1: return 1.0f;
+        case Player::kPlayer2: return -1.0f;
+        default: return 0.0f;
+    }
+}
+
+utils::Rotation GalconEnv::effectiveRotation(utils::Rotation rotation) const
+{
+    if (grid_width_ == grid_height_) { return rotation; }
+    // Restrict rectangular grids to the 4 axis-aligned X/Y reflections
+    switch (rotation) {
+        case utils::Rotation::kRotationNone:
+        case utils::Rotation::kRotation90:
+            return utils::Rotation::kRotationNone;
+        case utils::Rotation::kRotation180:
+        case utils::Rotation::kRotation270:
+            return utils::Rotation::kRotation180;
+        case utils::Rotation::kHorizontalRotation:
+        case utils::Rotation::kHorizontalRotation90:
+            return utils::Rotation::kHorizontalRotation;
+        case utils::Rotation::kHorizontalRotation180:
+        case utils::Rotation::kHorizontalRotation270:
+            return utils::Rotation::kHorizontalRotation180;
+        default:
+            return utils::Rotation::kRotationNone;
+    }
+}
+
+void GalconEnv::rotateUnitCoords(utils::Rotation rotation, float u, float v, float& out_u, float& out_v)
+{
+    switch (rotation) {
+        case utils::Rotation::kRotationNone:
+            out_u = u;
+            out_v = v;
+            break;
+        case utils::Rotation::kRotation90:
+            out_u = v;
+            out_v = 1.0f - u;
+            break;
+        case utils::Rotation::kRotation180:
+            out_u = 1.0f - u;
+            out_v = 1.0f - v;
+            break;
+        case utils::Rotation::kRotation270:
+            out_u = 1.0f - v;
+            out_v = u;
+            break;
+        case utils::Rotation::kHorizontalRotation:
+            out_u = u;
+            out_v = 1.0f - v;
+            break;
+        case utils::Rotation::kHorizontalRotation90:
+            out_u = 1.0f - v;
+            out_v = 1.0f - u;
+            break;
+        case utils::Rotation::kHorizontalRotation180:
+            out_u = 1.0f - u;
+            out_v = v;
+            break;
+        case utils::Rotation::kHorizontalRotation270:
+            out_u = v;
+            out_v = u;
+            break;
+        default:
+            out_u = u;
+            out_v = v;
+            break;
+    }
+}
+
+int GalconEnv::getRotatePosition(int position, utils::Rotation rotation) const
+{
+    assert(position >= 0 && position < grid_cells_);
+    const utils::Rotation eff = effectiveRotation(rotation);
+    if (grid_width_ == grid_height_) {
+        return utils::getPositionByRotating(eff, position, grid_width_);
+    }
+    const int x = position % grid_width_;
+    const int y = position / grid_width_;
+    int rx = x;
+    int ry = y;
+    switch (eff) {
+        case utils::Rotation::kRotationNone:
+            break;
+        case utils::Rotation::kRotation180:
+            rx = grid_width_ - 1 - x;
+            ry = grid_height_ - 1 - y;
+            break;
+        case utils::Rotation::kHorizontalRotation:
+            ry = grid_height_ - 1 - y;
+            break;
+        case utils::Rotation::kHorizontalRotation180:
+            rx = grid_width_ - 1 - x;
+            break;
+        default:
+            break;
+    }
+    return ry * grid_width_ + rx;
+}
+
+int GalconEnv::getRotateAction(int action_id, utils::Rotation rotation) const
+{
+    assert(action_id >= 0 && action_id < total_num_actions_);
+    if (action_id == 0) { return 0; }
+    const int offset = action_id - 1;
+    const int layer = offset / pair_action_count_;
+    const int rem = offset % pair_action_count_;
+    const int src = rem / grid_cells_;
+    const int dst = rem % grid_cells_;
+    const int rot_src = getRotatePosition(src, rotation);
+    const int rot_dst = getRotatePosition(dst, rotation);
+    return 1 + layer * pair_action_count_ + rot_src * grid_cells_ + rot_dst;
+}
+
+std::vector<float> GalconEnv::getFeatures(utils::Rotation rotation) const
+{
+    const int total_ch = getNumInputChannels();
+    std::vector<float> features(static_cast<size_t>(total_ch) * static_cast<size_t>(grid_cells_), 0.0f);
+    if (!sim_state_) { return features; }
+
+    const int32_t cur_player = (turn_ == Player::kPlayer1 ? 1 : 2);
+    const utils::Rotation eff = effectiveRotation(rotation);
+
+    if (eff == utils::Rotation::kRotationNone) {
+        const int32_t rc = sim_encode_obs_and_mask(
+            sim_state_, cur_player,
+            grid_width_, grid_height_,
+            grid_max_x_, grid_max_y_, grid_square_size_,
+            fleet_top_k_,
+            max_expected_ships_, max_expected_production_, max_fleet_radius_, max_expected_eta_,
+            send_ratio_, min_send_ships_,
+            enable_fleet_redirection_ ? 1 : 0,
+            static_cast<int32_t>(bucket_lowers_.size()),
+            bucket_lowers_.data(), bucket_uppers_.data(),
+            features.data(),
+            nullptr /* out_mask */);
+        assert(rc == 0);
+    (void)rc;
+    } else {
+        std::vector<float> raw(static_cast<size_t>(obs_channels_) * static_cast<size_t>(grid_cells_), 0.0f);
+        const int32_t rc = sim_encode_obs_and_mask(
+            sim_state_, cur_player,
+            grid_width_, grid_height_,
+            grid_max_x_, grid_max_y_, grid_square_size_,
+            fleet_top_k_,
+            max_expected_ships_, max_expected_production_, max_fleet_radius_, max_expected_eta_,
+            send_ratio_, min_send_ships_,
+            enable_fleet_redirection_ ? 1 : 0,
+            static_cast<int32_t>(bucket_lowers_.size()),
+            bucket_lowers_.data(), bucket_uppers_.data(),
+            raw.data(),
+            nullptr /* out_mask */);
+        assert(rc == 0);
+    (void)rc;
+
+        const utils::Rotation inv_rot = utils::reversed_rotation[static_cast<int>(eff)];
+        std::vector<int> src_map(static_cast<size_t>(grid_cells_));
+        for (int pos = 0; pos < grid_cells_; ++pos) {
+            src_map[pos] = getRotatePosition(pos, inv_rot);
+        }
+
+        for (int c = 0; c < obs_channels_; ++c) {
+            const float* src_plane = raw.data() + static_cast<size_t>(c) * grid_cells_;
+            float* dst_plane = features.data() + static_cast<size_t>(c) * grid_cells_;
+            for (int pos = 0; pos < grid_cells_; ++pos) {
+                dst_plane[pos] = src_plane[src_map[pos]];
+            }
+        }
+
+        // Transform planet local (x, y) coordinates on occupied planet cells
+        for (int pos = 0; pos < grid_cells_; ++pos) {
+            const float planet_occ =
+                features[2 * grid_cells_ + pos] + features[3 * grid_cells_ + pos] +
+                features[4 * grid_cells_ + pos] + features[5 * grid_cells_ + pos] +
+                features[6 * grid_cells_ + pos] + features[7 * grid_cells_ + pos];
+            if (planet_occ > 0.0f) {
+                float nu = 0.0f, nv = 0.0f;
+                rotateUnitCoords(eff, features[0 * grid_cells_ + pos], features[1 * grid_cells_ + pos], nu, nv);
+                features[0 * grid_cells_ + pos] = nu;
+                features[1 * grid_cells_ + pos] = nv;
+            }
+        }
+
+        // Transform fleet target (tx, ty) normalized coordinates on occupied fleet slots
+        const int num_fleet_slots = 2 * (fleet_top_k_ + 1);
+        for (int s = 0; s < num_fleet_slots; ++s) {
+            const int base = 8 + s * 5;
+            for (int pos = 0; pos < grid_cells_; ++pos) {
+                if (features[(base + 3) * grid_cells_ + pos] > 0.0f) {
+                    float nu = 0.0f, nv = 0.0f;
+                    rotateUnitCoords(eff, features[(base + 0) * grid_cells_ + pos], features[(base + 1) * grid_cells_ + pos], nu, nv);
+                    features[(base + 0) * grid_cells_ + pos] = nu;
+                    features[(base + 1) * grid_cells_ + pos] = nv;
+                }
+            }
+        }
+    }
+
+    // Append MiniZero turn-indicator planes (ch obs_channels_ = P1, ch obs_channels_+1 = P2)
+    const float is_p1 = (turn_ == Player::kPlayer1) ? 1.0f : 0.0f;
+    const float is_p2 = (turn_ == Player::kPlayer2) ? 1.0f : 0.0f;
+    float* p1_plane = features.data() + static_cast<size_t>(obs_channels_) * grid_cells_;
+    float* p2_plane = features.data() + static_cast<size_t>(obs_channels_ + 1) * grid_cells_;
+    std::fill(p1_plane, p1_plane + grid_cells_, is_p1);
+    std::fill(p2_plane, p2_plane + grid_cells_, is_p2);
+
+    return features;
+}
+
+std::vector<float> GalconEnv::getActionFeatures(const GalconAction& action, utils::Rotation rotation) const
+{
+    const int n_ch = getNumActionFeatureChannels();
+    std::vector<float> feat(static_cast<size_t>(n_ch) * static_cast<size_t>(grid_cells_), 0.0f);
+    const int rot_id = getRotateAction(action.getActionID(), rotation);
+    if (rot_id > 0) {
+        const int offset = rot_id - 1;
+        const int layer = offset / pair_action_count_;
+        const int rem = offset % pair_action_count_;
+        const int src = rem / grid_cells_;
+        const int dst = rem % grid_cells_;
+        const int ch_base = layer * 2;
+        if (ch_base + 1 < n_ch) {
+            feat[ch_base * grid_cells_ + src] = 1.0f;
+            feat[(ch_base + 1) * grid_cells_ + dst] = 1.0f;
+        }
+    }
+    return feat;
+}
+
+std::string GalconEnv::toString() const
+{
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2);
+    oss << "Galcon(seed=" << map_seed_
+        << ", step=" << step_count_ << "/" << max_episode_steps_
+        << ", turn=" << playerToChar(turn_)
+        << ", done=" << (done_ ? 1 : 0)
+        << ", winner=" << playerToChar(winner_) << ")\n";
+    if (!sim_state_) { return oss.str(); }
+    SimStateView view;
+    sim_get_state_view(sim_state_, &view);
+    oss << "Planets (" << view.n_planets << "):\n";
+    for (int32_t i = 0; i < view.n_planets; ++i) {
+        const int32_t cell = worldToCell(view.p_x[i], view.p_y[i]);
+        oss << "  p" << view.p_id[i]
+            << " own=" << view.p_owner[i]
+            << " ships=" << view.p_ships[i]
+            << " prod=" << view.p_prod[i]
+            << " pos=(" << view.p_x[i] << "," << view.p_y[i] << ")"
+            << " cell=(" << (cell % grid_width_) << "," << (cell / grid_width_) << ")\n";
+    }
+    oss << "Fleets (" << view.n_fleets << "):\n";
+    for (int32_t f = 0; f < view.n_fleets; ++f) {
+        oss << "  f" << f
+            << " own=" << view.fl_owner[f]
+            << " ships=" << view.fl_ships[f]
+            << " tgt=" << view.fl_target_idx[f]
+            << " pos=(" << view.fl_cx[f] << "," << view.fl_cy[f] << ")\n";
+    }
+    return oss.str();
+}
+
+void GalconEnvLoader::loadFromEnvironment(const GalconEnv& env, const std::vector<std::vector<std::pair<std::string, std::string>>>& action_info_history)
+{
+    BaseEnvLoader<GalconAction, GalconEnv>::loadFromEnvironment(env, action_info_history);
+    addTag("SD", std::to_string(env.getMapSeed()));
+    addTag("SZ", std::to_string(env.getGridWidth()));
+}
+
+uint32_t GalconEnvLoader::getMapSeed() const
+{
+    const std::string sd = getTag("SD");
+    if (sd.empty()) { return 0; }
+    return static_cast<uint32_t>(std::stoul(sd));
+}
+
+std::vector<float> GalconEnvLoader::getFeatures(const int pos, utils::Rotation rotation) const
+{
+    GalconEnv env;
+    env.reset(getMapSeed());
+    const int limit = std::min(pos, static_cast<int>(action_pairs_.size()));
+    for (int i = 0; i < limit; ++i) {
+        const bool ok = env.act(action_pairs_[i].first);
+        assert(ok);
+        (void)ok;
+    }
+    return env.getFeatures(rotation);
+}
+
+std::vector<float> GalconEnvLoader::getActionFeatures(const int pos, utils::Rotation rotation) const
+{
+    const int w = GalconEnv::computeGridWidth();
+    const int h = GalconEnv::computeGridHeight();
+    const int cells = w * h;
+    const int pair_count = cells * cells;
+    const int n_ch = config::env_galcon_enable_fleet_redirection ? 4 : 2;
+    std::vector<float> feat(static_cast<size_t>(n_ch) * static_cast<size_t>(cells), 0.0f);
+    if (pos < static_cast<int>(action_pairs_.size())) {
+        const int rot_id = getRotateAction(action_pairs_[pos].first.getActionID(), rotation);
+        if (rot_id > 0) {
+            const int offset = rot_id - 1;
+            const int layer = offset / pair_count;
+            const int rem = offset % pair_count;
+            const int src = rem / cells;
+            const int dst = rem % cells;
+            const int ch_base = layer * 2;
+            if (ch_base + 1 < n_ch) {
+                feat[ch_base * cells + src] = 1.0f;
+                feat[(ch_base + 1) * cells + dst] = 1.0f;
+            }
+        }
+    }
+    return feat;
+}
+
+int GalconEnvLoader::getPolicySize() const
+{
+    const int cells = GalconEnv::computeGridWidth() * GalconEnv::computeGridHeight();
+    const int pair_count = cells * cells;
+    return config::env_galcon_enable_fleet_redirection ? (2 * pair_count + 1) : (pair_count + 1);
+}
+
+int GalconEnvLoader::getRotatePosition(int position, utils::Rotation rotation) const
+{
+    const int w = GalconEnv::computeGridWidth();
+    const int h = GalconEnv::computeGridHeight();
+    if (w == h) {
+        return utils::getPositionByRotating(rotation, position, w);
+    }
+    const int x = position % w;
+    const int y = position / w;
+    int rx = x;
+    int ry = y;
+    switch (rotation) {
+        case utils::Rotation::kRotationNone:
+        case utils::Rotation::kRotation90:
+            break;
+        case utils::Rotation::kRotation180:
+        case utils::Rotation::kRotation270:
+            rx = w - 1 - x;
+            ry = h - 1 - y;
+            break;
+        case utils::Rotation::kHorizontalRotation:
+        case utils::Rotation::kHorizontalRotation90:
+            ry = h - 1 - y;
+            break;
+        case utils::Rotation::kHorizontalRotation180:
+        case utils::Rotation::kHorizontalRotation270:
+            rx = w - 1 - x;
+            break;
+        default:
+            break;
+    }
+    return ry * w + rx;
+}
+
+int GalconEnvLoader::getRotateAction(int action_id, utils::Rotation rotation) const
+{
+    if (action_id == 0) { return 0; }
+    const int cells = GalconEnv::computeGridWidth() * GalconEnv::computeGridHeight();
+    const int pair_count = cells * cells;
+    const int offset = action_id - 1;
+    const int layer = offset / pair_count;
+    const int rem = offset % pair_count;
+    const int src = rem / cells;
+    const int dst = rem % cells;
+    return 1 + layer * pair_count + getRotatePosition(src, rotation) * cells + getRotatePosition(dst, rotation);
+}
+
+} // namespace minizero::env::galcon

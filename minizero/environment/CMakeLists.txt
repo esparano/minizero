@@ -2,6 +2,9 @@ file(GLOB_RECURSE SRCS *.cpp)
 if(NOT GAME_TYPE STREQUAL "ATARI")
     list(FILTER SRCS EXCLUDE REGEX ".*/atari/.*")
 endif()
+if(NOT GAME_TYPE STREQUAL "GALCON")
+    list(FILTER SRCS EXCLUDE REGEX ".*/galcon/.*")
+endif()
 
 add_library(environment ${SRCS})
 target_include_directories(
@@ -15,6 +18,7 @@ target_include_directories(
     conhex
     connect6
     dotsandboxes
+    galcon
     go
     gomoku
     havannah
@@ -42,4 +46,15 @@ if(GAME_TYPE STREQUAL "ATARI")
         ale::ale-lib
         ${OpenCV_LIBS}
     )
+endif()
+
+if(GAME_TYPE STREQUAL "GALCON")
+    set(GALCON_BOT_ARENA_DIR "/mnt/c/Users/Evan/Documents/GitHub/galcon-bot-arena" CACHE PATH "Path to galcon-bot-arena repository")
+    set(GALCON_SIM_CORE_CPP "${GALCON_BOT_ARENA_DIR}/galcon_bot_arena/sim/sim_core.cpp")
+    if(NOT EXISTS "${GALCON_SIM_CORE_CPP}")
+        message(FATAL_ERROR "Could not find galcon-bot-arena sim_core.cpp at '${GALCON_SIM_CORE_CPP}'. Pass -DGALCON_BOT_ARENA_DIR=/path/to/galcon-bot-arena.")
+    endif()
+    add_library(galcon_sim_core STATIC "${GALCON_SIM_CORE_CPP}")
+    target_compile_options(galcon_sim_core PRIVATE -O3 -ffp-contract=off -fPIC -Wno-unused-function -Wno-sign-compare)
+    target_link_libraries(environment galcon_sim_core)
 endif()

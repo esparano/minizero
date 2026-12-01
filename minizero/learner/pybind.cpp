@@ -125,6 +125,10 @@ PYBIND11_MODULE(minizero_py, m)
     m.def("get_nn_num_value_hidden_channels", []() { return config::nn_num_value_hidden_channels; });
     m.def("get_nn_discrete_value_size", []() { return kEnvInstance->getDiscreteValueSize(); });
     m.def("get_nn_type_name", []() { return config::nn_type_name; });
+    m.def("get_nn_norm_type", []() { return config::nn_norm_type; });
+    m.def("get_nn_policy_head_type", []() { return config::nn_policy_head_type; });
+    m.def("get_nn_policy_head_embed_dim", []() { return config::nn_policy_head_embed_dim; });
+    m.def("get_grad_clip_value", []() { return config::learner_grad_clip_value; });
 
     py::class_<Environment>(m, "Environment", "MiniZero environment for the compiled GAME_TYPE.")
         .def(py::init([]() {
@@ -189,7 +193,74 @@ PYBIND11_MODULE(minizero_py, m)
             })
         .def("discrete_value_size", &Environment::getDiscreteValueSize)
         .def("to_string", &Environment::toString)
-        .def("__str__", &Environment::toString);
+        .def("__str__", &Environment::toString)
+        .def("rotate_position", [](const Environment& env, int pos, int rotation) { return env.getRotatePosition(pos, rotationFromInt(rotation)); }, py::arg("pos"), py::arg("rotation"))
+        .def("rotate_action", [](const Environment& env, int action_id, int rotation) { return env.getRotateAction(action_id, rotationFromInt(rotation)); }, py::arg("action_id"), py::arg("rotation"))
+#if GALCON
+        .def("reset_seed", [](Environment& env, uint32_t seed) { env.reset(seed); }, py::arg("seed"))
+        .def("reset_with_planets", [](Environment& env,
+                                      const std::vector<int32_t>& p_id,
+                                      const std::vector<int32_t>& p_owner,
+                                      const std::vector<double>& p_ships,
+                                      const std::vector<double>& p_x,
+                                      const std::vector<double>& p_y,
+                                      const std::vector<double>& p_prod,
+                                      const std::vector<double>& p_radius,
+                                      uint32_t seed) {
+            std::vector<minizero::env::galcon::GalconPlanetInit> planets;
+            planets.reserve(p_id.size());
+            for (size_t i = 0; i < p_id.size(); ++i) {
+                planets.push_back({p_id[i], p_owner[i], p_ships[i], p_x[i], p_y[i], p_prod[i], p_radius[i]});
+            }
+            env.resetWithPlanets(planets, seed);
+        }, py::arg("p_id"), py::arg("p_owner"), py::arg("p_ships"), py::arg("p_x"), py::arg("p_y"), py::arg("p_prod"), py::arg("p_radius"), py::arg("seed") = 0)
+        .def("map_seed", &Environment::getMapSeed)
+        .def("step_count", &Environment::getStepCount)
+        .def("obs_channels", &Environment::getObsChannels)
+        .def("get_planets", [](const Environment& env) {
+            SimStateView view;
+            sim_get_state_view(env.getSimState(), &view);
+            py::list out;
+            for (int32_t i = 0; i < view.n_planets; ++i) {
+                py::dict d;
+                d["id"] = view.p_id[i];
+                d["owner"] = view.p_owner[i];
+                d["ships"] = view.p_ships[i];
+                d["x"] = view.p_x[i];
+                d["y"] = view.p_y[i];
+                d["production"] = view.p_prod[i];
+                d["radius"] = view.p_radius[i];
+                out.append(d);
+            }
+            return out;
+        })
+        .def("get_fleets", [](const Environment& env) {
+            SimStateView view;
+            sim_get_state_view(env.getSimState(), &view);
+            py::list out;
+            if (view.n_fleets > 0) {
+                std::vector<int32_t> fid(view.n_fleets), fown(view.n_fleets), fsrc(view.n_fleets), ftgt(view.n_fleets), fus(view.n_fleets), fuc(view.n_fleets);
+                std::vector<double> fsh(view.n_fleets), fcx(view.n_fleets), fcy(view.n_fleets), frad(view.n_fleets);
+                sim_read_fleets(env.getSimState(), fid.data(), fown.data(), fsrc.data(), ftgt.data(), fus.data(), fuc.data(), fsh.data(), fcx.data(), fcy.data(), frad.data());
+                for (int32_t f = 0; f < view.n_fleets; ++f) {
+                    py::dict d;
+                    d["id"] = fid[f];
+                    d["owner"] = fown[f];
+                    d["source"] = fsrc[f];
+                    d["target_idx"] = ftgt[f];
+                    d["target_id"] = (ftgt[f] >= 0 && ftgt[f] < view.n_planets) ? view.p_id[ftgt[f]] : -1;
+                    d["ships"] = fsh[f];
+                    d["x"] = fcx[f];
+                    d["y"] = fcy[f];
+                    d["radius"] = frad[f];
+                    d["num_units"] = fuc[f];
+                    out.append(d);
+                }
+            }
+            return out;
+        })
+#endif
+        ;
 
     py::class_<learner::DataLoader>(m, "DataLoader")
         .def(py::init<std::string>())

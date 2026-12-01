@@ -37,6 +37,11 @@ typedef minizero::env::connect6::Connect6EnvLoader EnvironmentLoader;
 typedef minizero::env::dotsandboxes::DotsAndBoxesAction Action;
 typedef minizero::env::dotsandboxes::DotsAndBoxesEnv Environment;
 typedef minizero::env::dotsandboxes::DotsAndBoxesEnvLoader EnvironmentLoader;
+#elif GALCON
+#include "galcon.h"
+typedef minizero::env::galcon::GalconAction Action;
+typedef minizero::env::galcon::GalconEnv Environment;
+typedef minizero::env::galcon::GalconEnvLoader EnvironmentLoader;
 #elif GO
 #include "go.h"
 typedef minizero::env::go::GoAction Action;
