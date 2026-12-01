@@ -19,7 +19,14 @@ public:
 
 class BatchDataPtr : public BaseBatchDataPtr {
 public:
-    BatchDataPtr() {}
+    BatchDataPtr()
+        : features_(nullptr),
+          action_features_(nullptr),
+          policy_(nullptr),
+          value_(nullptr),
+          reward_(nullptr),
+          loss_scale_(nullptr),
+          sampled_index_(nullptr) {}
     virtual ~BatchDataPtr() = default;
 
     float* features_;
@@ -56,7 +63,8 @@ public:
     virtual void createDataPtr() { data_ptr_ = std::make_shared<BatchDataPtr>(); }
     inline std::shared_ptr<BatchDataPtr> getDataPtr() { return std::static_pointer_cast<BatchDataPtr>(data_ptr_); }
 
-    int batch_index_;
+    bool is_loading_data_ = false;
+    int batch_index_ = 0;
     ReplayBuffer replay_buffer_;
     std::mutex mutex_;
     std::deque<std::string> env_strings_;

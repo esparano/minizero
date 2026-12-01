@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <thread>
+#include <unistd.h>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -253,7 +254,9 @@ void ActorGroup::handleCommand(const std::string& command_prefix, const std::str
         running_ = false;
     } else if (command_prefix == "quit") {
         std::cerr << "[command] " << command << std::endl;
-        exit(0);
+        std::cout.flush();
+        std::cerr.flush();
+        _exit(0);
     }
 }
 

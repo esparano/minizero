@@ -98,7 +98,7 @@ void DataLoaderThread::initialize()
 
 void DataLoaderThread::runJob()
 {
-    if (!getSharedData()->env_strings_.empty()) {
+    if (getSharedData()->is_loading_data_) {
         while (addEnvironmentLoader()) {}
     } else {
         while (sampleData()) {}
@@ -218,6 +218,7 @@ void DataLoader::loadDataFromFile(const std::string& file_name)
     std::ifstream fin(file_name, std::ifstream::in);
     for (std::string content; std::getline(fin, content);) { getSharedData()->env_strings_.push_back(content); }
 
+    getSharedData()->is_loading_data_ = true;
     for (auto& t : slave_threads_) { t->start(); }
     for (auto& t : slave_threads_) { t->finish(); }
     getSharedData()->replay_buffer_.game_priority_sum_ = std::accumulate(getSharedData()->replay_buffer_.game_priorities_.begin(), getSharedData()->replay_buffer_.game_priorities_.end(), 0.0f);
@@ -225,6 +226,7 @@ void DataLoader::loadDataFromFile(const std::string& file_name)
 
 void DataLoader::sampleData()
 {
+    getSharedData()->is_loading_data_ = false;
     getSharedData()->batch_index_ = 0;
     for (auto& t : slave_threads_) { t->start(); }
     for (auto& t : slave_threads_) { t->finish(); }
