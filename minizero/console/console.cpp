@@ -37,6 +37,9 @@ Console::Console()
     RegisterFunction("load_model", this, &Console::cmdLoadModel);
     RegisterFunction("get_conf_str", this, &Console::cmdGetConfigString);
     RegisterFunction("load_game", this, &Console::cmdLoadGame);
+#if GALCON
+    RegisterFunction("set_seed", this, &Console::cmdSetSeed);
+#endif
 }
 
 void Console::initialize()
@@ -354,5 +357,17 @@ void Console::reply(ConsoleResponse response, const std::string& reply)
 {
     std::cout << static_cast<char>(response) << command_id_ << " " << reply << "\n\n";
 }
+
+#if GALCON
+void Console::cmdSetSeed(const std::vector<std::string>& args)
+{
+    if (!checkArgument(args, 2, 2)) { return; }
+    const uint32_t seed = static_cast<uint32_t>(std::stoul(args[1]));
+    actor_->reset();
+    actor_->getEnvironment().reset(seed);
+    actor_->resetSearch();
+    reply(ConsoleResponse::kSuccess, "");
+}
+#endif
 
 } // namespace minizero::console

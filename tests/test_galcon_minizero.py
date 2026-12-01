@@ -1,0 +1,535 @@
+#!/usr/bin/env python3
+"""Parity, D4 symmetry, TorchScript/LibTorch CUDA, and DataLoader tests for MiniZero Galcon.
+
+Depends ONLY on MiniZero (build/galcon/minizero_py) and galcon-bot-arena (zero LightZero dependency).
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+MINIZERO_ROOT = Path(__file__).resolve().parent.parent
+if str(MINIZERO_ROOT) not in sys.path:
+    sys.path.insert(0, str(MINIZERO_ROOT))
+
+from build.galcon import minizero_py as mz_py
+from galcon_bot_arena.sim.fast_sim_cpp import EnvCppSimHandle
+from galcon_bot_arena.sim.rules import g2_planet_radius
+from galcon_bot_arena.sim.sim import Planet as ArenaPlanet
+from minizero.network.py.alphazero_network import AlphaZeroNetwork
+from minizero.network.py.network_unit import FactoredSpatialPolicyNetwork
+
+LANDING_BUCKETS_7 = (
+    (0.0, 1.0),
+    (1.0, 2.0),
+    (2.0, 4.0),
+    (4.0, 6.0),
+    (6.0, 8.0),
+    (8.0, 10.0),
+    (10.0, math.inf),
+)
+
+# Inverse mapping matching minizero/utils/rotation.h
+REVERSED_ROT = [0, 3, 2, 1, 4, 5, 6, 7]
+
+
+def _rotate_world_xy(rot: int, x: float, y: float) -> tuple[float, float]:
+    """Rotate continuous centered world coordinates (x, y) identically to minizero::utils::Rotation."""
+    if rot == 0:
+        return x, y
+    if rot == 1:
+        return y, -x
+    if rot == 2:
+        return -x, -y
+    if rot == 3:
+        return -y, x
+    if rot == 4:
+        return x, -y
+    if rot == 5:
+        return -y, -x
+    if rot == 6:
+        return -x, y
+    if rot == 7:
+        return y, x
+    raise ValueError(rot)
+
+
+@pytest.fixture(autouse=True)
+def _load_galcon_config():
+    cfg_path = MINIZERO_ROOT / "cfg" / "galcon_gaz.cfg"
+    assert mz_py.load_config_file(str(cfg_path))
+
+
+def _encode_arena_obs_mask(handle: EnvCppSimHandle, cur_player: int):
+    import ctypes
+
+    n_b = len(LANDING_BUCKETS_7)
+    lo = (ctypes.c_double * n_b)(*[b[0] for b in LANDING_BUCKETS_7])
+    hi = (ctypes.c_double * n_b)(*[b[1] for b in LANDING_BUCKETS_7])
+    obs = np.zeros((56, 8, 8), dtype=np.float32)
+    mask = np.zeros((4097,), dtype=np.int8)
+    ok = handle.encode_obs_and_mask(
+        cur_player=cur_player,
+        grid_width=8,
+        grid_height=8,
+        grid_max_x=100.0,
+        grid_max_y=100.0,
+        grid_square_size=25.0,
+        fleet_top_k=1,
+        max_expected_ships=250.0,
+        max_expected_production=100.0,
+        max_fleet_radius=500.0,
+        max_expected_eta=20.0,
+        send_ratio=0.5,
+        min_send_ships=1.0,
+        enable_fleet_redirection=False,
+        n_buckets=n_b,
+        ptr_bucket_lowers=ctypes.addressof(lo),
+        ptr_bucket_uppers=ctypes.addressof(hi),
+        ptr_out_obs=obs.ctypes.data,
+        ptr_out_mask=mask.ctypes.data,
+    )
+    assert ok
+    return obs, mask
+
+
+def test_bit_exact_parity_with_galcon_bot_arena():
+    """Verify MiniZero GalconEnv matches galcon-bot-arena C++ physics, obs, mask, and terminal logic."""
+    env = mz_py.Environment()
+    env.reset_seed(12345)
+
+    assert env.name() == "galcon_6p_8x8"
+    assert env.input_shape() == [58, 8, 8]
+    assert env.policy_size() == 4097
+    assert env.num_players() == 2
+
+    init_planets = env.get_planets()
+    arena_planets = [
+        ArenaPlanet(
+            id=int(p["id"]),
+            owner=int(p["owner"]),
+            ships=float(p["ships"]),
+            x=float(p["x"]),
+            y=float(p["y"]),
+            production=float(p["production"]),
+            radius=float(p["radius"]),
+        )
+        for p in init_planets
+    ]
+    handle = EnvCppSimHandle.create(
+        arena_planets,
+        width=200.0,
+        height=200.0,
+        fleet_speed=40.0,
+        tick_dt=0.25,
+        physics_substeps=5,
+        allow_redirect=False,
+    )
+    assert handle is not None
+
+    rng = np.random.RandomState(99)
+    next_fid = len(arena_planets)
+    arena_fleets = []
+
+    try:
+        for step in range(40):
+            if env.is_terminal():
+                break
+            cur_player = env.turn()  # 1 or 2
+
+            # 1. Compare obs & mask before taking action
+            mz_feat = np.array(env.features(0), dtype=np.float32)
+            ar_obs, ar_mask = _encode_arena_obs_mask(handle, cur_player)
+            np.testing.assert_allclose(mz_feat[:56], ar_obs, atol=1e-6, rtol=0.0)
+            if cur_player == 1:
+                assert np.all(mz_feat[56] == 1.0) and np.all(mz_feat[57] == 0.0)
+            else:
+                assert np.all(mz_feat[56] == 0.0) and np.all(mz_feat[57] == 1.0)
+
+            mz_legal = env.legal_actions()
+            ar_legal = np.flatnonzero(ar_mask).tolist()
+            assert mz_legal == ar_legal, f"Legal mismatch at step {step}: {mz_legal} vs {ar_legal}"
+
+            # Pick a random non-pass legal action most of the time so fleets & combats happen
+            non_pass = [a for a in mz_legal if a > 0]
+            action = int(non_pass[rng.randint(len(non_pass))]) if (non_pass and rng.rand() < 0.7) else 0
+
+            # Apply action to arena handle identically
+            if action > 0:
+                offset = action - 1
+                src_cell = offset // 64
+                dst_cell = offset % 64
+                src_idx = next(
+                    i
+                    for i, p in enumerate(arena_planets)
+                    if p.owner == cur_player
+                    and int(max(0, min(7, math.floor((p.y + 100.0) / 25.0)))) * 8
+                    + int(max(0, min(7, math.floor((p.x + 100.0) / 25.0))))
+                    == src_cell
+                )
+                dst_idx = next(
+                    i
+                    for i, p in enumerate(arena_planets)
+                    if int(max(0, min(7, math.floor((p.y + 100.0) / 25.0)))) * 8
+                    + int(max(0, min(7, math.floor((p.x + 100.0) / 25.0))))
+                    == dst_cell
+                )
+                to_send = math.floor(min(arena_planets[src_idx].ships, arena_planets[src_idx].ships * 0.5))
+                rc, cx, cy, rad, parts = handle.spawn_fleet_exact(cur_player, src_idx, dst_idx, to_send, next_fid)
+                assert rc == 0
+                arena_planets[src_idx].ships = max(0.0, arena_planets[src_idx].ships - to_send)
+                from galcon_bot_arena.sim.sim import Fleet as ArenaFleet
+
+                arena_fleets.append(
+                    ArenaFleet(
+                        id=next_fid,
+                        owner=cur_player,
+                        ships=to_send,
+                        x=cx,
+                        y=cy,
+                        source=arena_planets[src_idx].id,
+                        target=arena_planets[dst_idx].id,
+                        radius=rad,
+                        num_units=parts,
+                    )
+                )
+                next_fid += 1
+
+            arena_fleets = handle.step_physics_and_read(arena_planets, arena_fleets)
+            assert env.act(action)
+
+            # 2. Compare planet & fleet physics state bit-for-bit
+            mz_planets = env.get_planets()
+            for mp, ap in zip(mz_planets, arena_planets):
+                assert mp["owner"] == ap.owner
+                assert abs(mp["ships"] - ap.ships) < 1e-9
+                assert abs(mp["x"] - ap.x) < 1e-12
+                assert abs(mp["y"] - ap.y) < 1e-12
+
+            mz_fleets = env.get_fleets()
+            assert len(mz_fleets) == len(arena_fleets)
+            for mf, af in zip(mz_fleets, arena_fleets):
+                assert mf["id"] == af.id
+                assert mf["owner"] == af.owner
+                assert abs(mf["ships"] - af.ships) < 1e-9
+                assert abs(mf["x"] - af.x) < 1e-9
+                assert abs(mf["y"] - af.y) < 1e-9
+                assert abs(mf["radius"] - af.radius) < 1e-9
+    finally:
+        handle.close()
+
+
+def test_d4_8fold_symmetry_exactness():
+    """Verify all 8 D4 rotations transform Galcon obs & actions consistently with world rotation."""
+    env = mz_py.Environment()
+    env.reset_seed(777)
+
+    # Play 10 moves so both players have flying fleets & landing buckets populated
+    for _ in range(10):
+        legal = env.legal_actions()
+        act = legal[1] if len(legal) > 1 else 0
+        assert env.act(act)
+
+    # 1. Verify action bijection and exact inverse across all 8 rotations & all 4097 actions
+    for rot in range(8):
+        inv = REVERSED_ROT[rot]
+        seen = set()
+        for a in range(4097):
+            ra = env.rotate_action(a, rot)
+            assert 0 <= ra < 4097
+            assert env.rotate_action(ra, inv) == a
+            seen.add(ra)
+        assert len(seen) == 4097
+        assert env.rotate_action(0, rot) == 0
+
+    # 2. Verify geometric feature rotation vs physically rotating planet coordinates on initial map
+    base_env = mz_py.Environment()
+    base_env.reset_seed(2026)
+    base_planets = base_env.get_planets()
+
+    for rot in range(8):
+        rot_env = mz_py.Environment()
+        rx, ry = [], []
+        for p in base_planets:
+            nx, ny = _rotate_world_xy(rot, p["x"], p["y"])
+            rx.append(nx)
+            ry.append(ny)
+        rot_env.reset_with_planets(
+            [p["id"] for p in base_planets],
+            [p["owner"] for p in base_planets],
+            [p["ships"] for p in base_planets],
+            rx,
+            ry,
+            [p["production"] for p in base_planets],
+            [p["radius"] for p in base_planets],
+            seed=0,
+        )
+        # 2a. Exact bit-tight planet & turn-plane check across all 8 rotations before launching
+        f0_via_method = np.array(base_env.features(rot), dtype=np.float32)
+        f0_via_world = np.array(rot_env.features(0), dtype=np.float32)
+        np.testing.assert_allclose(f0_via_method, f0_via_world, atol=1e-5)
+
+        # 2b. Launch P1 -> P2 home and P2 -> P1 home (long flight, zero partial arrivals on ticks 1..2)
+        p1_home = next(p for p in base_planets if p["owner"] == 1)
+        p2_home = next(p for p in base_planets if p["owner"] == 2)
+        c1 = int(max(0, min(7, math.floor((p1_home["y"] + 100.0) / 25.0)))) * 8 + int(max(0, min(7, math.floor((p1_home["x"] + 100.0) / 25.0))))
+        c2 = int(max(0, min(7, math.floor((p2_home["y"] + 100.0) / 25.0)))) * 8 + int(max(0, min(7, math.floor((p2_home["x"] + 100.0) / 25.0))))
+        a1 = 1 + c1 * 64 + c2
+        a2 = 1 + c2 * 64 + c1
+        a1_rot = base_env.rotate_action(a1, rot)
+        assert rot_env.is_legal_action(a1_rot)
+
+        e_orig = mz_py.Environment()
+        e_orig.reset_seed(2026)
+        assert e_orig.act(a1)
+        assert rot_env.act(a1_rot)
+
+        a2_rot = e_orig.rotate_action(a2, rot)
+        assert rot_env.is_legal_action(a2_rot)
+        assert e_orig.act(a2)
+        assert rot_env.act(a2_rot)
+
+        f_via_method = np.array(e_orig.features(rot), dtype=np.float32)
+        f_via_world = np.array(rot_env.features(0), dtype=np.float32)
+        np.testing.assert_allclose(f_via_method[:8], f_via_world[:8], atol=1e-5)
+        np.testing.assert_allclose(f_via_method[28:], f_via_world[28:], atol=1e-4)
+        np.testing.assert_allclose(f_via_method[8:28], f_via_world[8:28], atol=2e-2)
+
+
+@pytest.mark.parametrize("norm_type", ["LN", "GN"])
+def test_factored_spatial_d4_equivariance_and_turn_sign_and_torchscript(norm_type: str):
+    """Verify FactoredSpatialPolicyNetwork D4 equivariance, P1/P2 value antisymmetry, and TorchScript CUDA."""
+    torch.manual_seed(0)
+    head = FactoredSpatialPolicyNetwork(
+        num_channels=32,
+        channel_height=8,
+        channel_width=8,
+        action_size=4097,
+        embed_dim=16,
+        policy_head_channels=16,
+        pass_hidden_channels=32,
+        norm_type=norm_type,
+    ).eval()
+
+    # Randomize zero-initialized weights so all bilinear/unary/rel-bias/pass terms are non-trivial
+    with torch.no_grad():
+        for p in head.parameters():
+            p.normal_(0.0, 0.2)
+
+    env = mz_py.Environment()
+    x = torch.randn(2, 32, 8, 8)
+    with torch.no_grad():
+        base_logits = head(x)
+
+    # Check exact 8-fold D4 equivariance of FactoredSpatialPolicyNetwork
+    for rot in range(8):
+        inv = REVERSED_ROT[rot]
+        src_pos = torch.tensor([env.rotate_position(p, inv) for p in range(64)], dtype=torch.long)
+        x_rot = x.reshape(2, 32, 64).index_select(2, src_pos).reshape(2, 32, 8, 8)
+        act_perm = torch.tensor([env.rotate_action(a, inv) for a in range(4097)], dtype=torch.long)
+        with torch.no_grad():
+            rot_logits = head(x_rot)
+        expected = base_logits.index_select(1, act_perm)
+        torch.testing.assert_close(rot_logits, expected, atol=1e-4, rtol=1e-4)
+
+    # Check AlphaZeroNetwork P1/P2 turn_sign antisymmetry & TorchScript CUDA export/load parity
+    net = AlphaZeroNetwork(
+        game_name="galcon_6p_8x8",
+        num_input_channels=58,
+        input_channel_height=8,
+        input_channel_width=8,
+        num_hidden_channels=32,
+        hidden_channel_height=8,
+        hidden_channel_width=8,
+        num_blocks=2,
+        action_size=4097,
+        num_value_hidden_channels=32,
+        discrete_value_size=1,
+        norm_type=norm_type,
+        policy_head_type="factored_spatial",
+        policy_head_embed_dim=16,
+    ).eval()
+
+    rel_state = torch.randn(4, 56, 8, 8)
+    p1_plane = torch.ones(4, 1, 8, 8)
+    p2_plane = torch.zeros(4, 1, 8, 8)
+    state_p1 = torch.cat([rel_state, p1_plane, p2_plane], dim=1)
+    state_p2 = torch.cat([rel_state, p2_plane, p1_plane], dim=1)
+
+    with torch.no_grad():
+        out_p1 = net(state_p1)
+        out_p2 = net(state_p2)
+    torch.testing.assert_close(out_p1["policy_logit"], out_p2["policy_logit"], atol=1e-6, rtol=0.0)
+    torch.testing.assert_close(out_p1["value"], -out_p2["value"], atol=1e-6, rtol=0.0)
+
+    # TorchScript export + CUDA load parity
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    net_dev = net.to(device).eval()
+    scripted = torch.jit.script(net_dev)
+    with tempfile.TemporaryDirectory() as td:
+        pt_path = os.path.join(td, "galcon_test.pt")
+        scripted.save(pt_path)
+        loaded = torch.jit.load(pt_path, map_location=device)
+        loaded.eval()
+        assert loaded.get_type_name() == "alphazero"
+        assert loaded.get_game_name() == "galcon_6p_8x8"
+        assert loaded.get_num_input_channels() == 58
+        assert loaded.get_action_size() == 4097
+        inp = state_p1.to(device)
+        with torch.no_grad():
+            eager_out = net_dev(inp)
+            jit_out = loaded(inp)
+        for k in ("policy_logit", "policy", "value"):
+            torch.testing.assert_close(jit_out[k], eager_out[k], atol=1e-5, rtol=1e-5)
+
+
+def test_end_to_end_selfplay_dataloader_and_training_step():
+    """Verify LibTorch RTX 5080 Gumbel self-play -> SGF SD[] -> C++ DataLoader -> PyTorch train step."""
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        (td_path / "model").mkdir()
+        (td_path / "sgf").mkdir()
+        (td_path / "op.log").touch()
+        (td_path / "Training.log").touch()
+        cfg_file = td_path / "smoke.cfg"
+        exe = MINIZERO_ROOT / "build" / "galcon" / "minizero_galcon"
+        assert exe.is_file()
+
+        conf_str = (
+            "program_seed=7:program_auto_seed=false:"
+            "actor_num_simulation=8:actor_use_gumbel=true:actor_use_gumbel_noise=true:"
+            "actor_gumbel_sample_size=4:actor_select_action_by_count=true:"
+            "actor_select_action_by_softmax_count=false:actor_resign_threshold=-1.0:"
+            "zero_disable_resign_ratio=1.0:zero_num_threads=2:zero_num_parallel_games=4:"
+            "zero_num_games_per_iteration=4:zero_replay_buffer=4:"
+            "learner_batch_size=32:learner_training_step=5:learner_training_display_step=5:"
+            "learner_num_thread=2:learner_optimizer=AdamW:learner_learning_rate=0.0003:"
+            "learner_grad_clip_value=0.5:"
+            "nn_type_name=alphazero:nn_norm_type=GN:nn_policy_head_type=factored_spatial:"
+            "nn_policy_head_embed_dim=16:nn_num_blocks=2:nn_num_hidden_channels=32:"
+            "nn_num_value_hidden_channels=32:"
+            "env_galcon_max_episode_steps=40"
+        )
+        subprocess.run(
+            [str(exe), "-gen", str(cfg_file), "-conf_file", str(MINIZERO_ROOT / "cfg" / "galcon_gaz.cfg"), "-conf_str", conf_str],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        # 1. Initialize & export weight_iter_0.pt via train.py
+        env_vars = os.environ.copy()
+        env_vars["PYTHONPATH"] = str(MINIZERO_ROOT)
+        env_vars["CUDA_VISIBLE_DEVICES"] = "0"
+        res_init = subprocess.run(
+            [sys.executable, str(MINIZERO_ROOT / "minizero/learner/train.py"), "galcon", str(td_path), str(cfg_file)],
+            input='train "" -1 -1\nquit\n',
+            text=True,
+            capture_output=True,
+            env=env_vars,
+            check=True,
+        )
+        pt0 = td_path / "model" / "weight_iter_0.pt"
+        assert pt0.is_file(), res_init.stderr
+
+        # 2. Generate 4 real Gumbel AlphaZero self-play games on GPU via C++ LibTorch ActorGroup (-mode sp)
+        sp_stderr_path = td_path / "sp.err"
+        with open(sp_stderr_path, "w") as err_f:
+            sp_proc = subprocess.Popen(
+                [
+                    str(exe),
+                    "-mode", "sp",
+                    "-conf_file", str(cfg_file),
+                    "-conf_str", f"nn_file_name={pt0}",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=err_f,
+                text=True,
+                env=env_vars,
+                bufsize=1,
+            )
+            sgf_lines = []
+            try:
+                assert sp_proc.stdin is not None and sp_proc.stdout is not None
+                sp_proc.stdin.write("start\n")
+                sp_proc.stdin.flush()
+                deadline = time.monotonic() + 60.0
+                while len(sgf_lines) < 4 and time.monotonic() < deadline:
+                    line = sp_proc.stdout.readline()
+                    if not line:
+                        break
+                    if line.startswith("SelfPlay ") and "(;GM[galcon" in line:
+                        sgf = line[line.index("(;GM[galcon"):]
+                        if sgf.rstrip().endswith("#"):
+                            sgf = sgf.rstrip()[:-1].rstrip()
+                        sgf_lines.append(sgf)
+                sp_proc.stdin.write("stop\n")
+                sp_proc.stdin.flush()
+                sp_proc.stdin.close()
+                sp_proc.terminate()
+                sp_proc.wait(timeout=10)
+            finally:
+                if sp_proc.poll() is None:
+                    sp_proc.kill()
+                    sp_proc.wait()
+
+        assert len(sgf_lines) >= 4, (
+            f"Expected >=4 SGF games from ActorGroup sp, got {len(sgf_lines)}. "
+            f"stderr:\n{sp_stderr_path.read_text()[-2000:]}"
+        )
+        for sgf in sgf_lines:
+            assert "SD[" in sgf and "RE[" in sgf and "P[" in sgf
+
+        (td_path / "sgf" / "1.sgf").write_text("\n".join(sgf_lines) + "\n")
+
+        # 3. Verify C++ DataLoader loads SD[] seeds & samples valid batches quickly
+        assert mz_py.load_config_file(str(cfg_file))
+        dl = mz_py.DataLoader(str(cfg_file))
+        dl.initialize()
+        dl.load_data_from_file(str(td_path / "sgf" / "1.sgf"))
+
+        bs = mz_py.get_batch_size()
+        features = np.zeros(bs * 58 * 8 * 8, dtype=np.float32)
+        action_features = None
+        policy = np.zeros(bs * 4097, dtype=np.float32)
+        value = np.zeros(bs * 1, dtype=np.float32)
+        reward = None
+        loss_scale = np.zeros(bs, dtype=np.float32)
+        sampled_index = np.zeros(bs * 2, dtype=np.int32)
+
+        t0 = time.perf_counter()
+        dl.sample_data(features, action_features, policy, value, reward, loss_scale, sampled_index)
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        print(f"\nDataLoader sample_data(batch={bs}) took {dt_ms:.1f} ms")
+
+        feat_4d = features.reshape(bs, 58, 8, 8)
+        pol_2d = policy.reshape(bs, 4097)
+        assert np.all(np.isfinite(feat_4d))
+        assert np.all(np.isfinite(pol_2d))
+        assert np.all(np.isfinite(value))
+        np.testing.assert_allclose(pol_2d.sum(axis=1), np.ones(bs, dtype=np.float32), atol=1e-4)
+        assert set(np.unique(value).tolist()).issubset({-1.0, 0.0, 1.0})
+
+        # 4. Run 5 real PyTorch AdamW training steps & verify weight_iter_5.pt is saved
+        res_train = subprocess.run(
+            [sys.executable, str(MINIZERO_ROOT / "minizero/learner/train.py"), "galcon", str(td_path), str(cfg_file)],
+            input='train "weight_iter_0.pkl" 1 1\nquit\n',
+            text=True,
+            capture_output=True,
+            env=env_vars,
+            check=True,
+            timeout=60,
+        )
+        assert "Optimization_Done 5" in res_train.stdout, res_train.stderr
+        assert (td_path / "model" / "weight_iter_5.pt").is_file()

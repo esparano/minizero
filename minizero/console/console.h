@@ -64,6 +64,9 @@ protected:
     void cmdLoadModel(const std::vector<std::string>& args);
     void cmdGetConfigString(const std::vector<std::string>& args);
     void cmdLoadGame(const std::vector<std::string>& args);
+#if GALCON
+    void cmdSetSeed(const std::vector<std::string>& args);
+#endif
 
     virtual void calculatePolicyValue(std::vector<float>& policy, float& value, utils::Rotation rotation = utils::Rotation::kRotationNone);
     bool checkArgument(const std::vector<std::string>& args, int min_argc, int max_argc);
