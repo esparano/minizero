@@ -19,6 +19,9 @@ ReplayBuffer::ReplayBuffer()
     game_priorities_.clear();
     position_priorities_.clear();
     env_loaders_.clear();
+    game_priority_cdf_.clear();
+    data_ranges_.clear();
+    position_priority_cdfs_.clear();
 }
 
 void ReplayBuffer::addData(const EnvironmentLoader& env_loader)
@@ -50,11 +53,66 @@ void ReplayBuffer::addData(const EnvironmentLoader& env_loader)
     }
 }
 
+void ReplayBuffer::rebuildSamplingCache()
+{
+    const size_t n_games = game_priorities_.size();
+    game_priority_cdf_.resize(n_games);
+    data_ranges_.resize(n_games);
+    double total = 0.0;
+    for (size_t i = 0; i < n_games; ++i) {
+        total += static_cast<double>(game_priorities_[i]);
+        game_priority_cdf_[i] = total;
+        data_ranges_[i] = env_loaders_[i].getDataRange();
+    }
+    game_priority_sum_ = static_cast<float>(total);
+
+    if (config::learner_use_per) {
+        position_priority_cdfs_.resize(n_games);
+        for (size_t i = 0; i < n_games; ++i) {
+            const auto& pos_p = position_priorities_[i];
+            auto& cdf = position_priority_cdfs_[i];
+            cdf.resize(pos_p.size());
+            double psum = 0.0;
+            for (size_t j = 0; j < pos_p.size(); ++j) {
+                psum += static_cast<double>(pos_p[j]);
+                cdf[j] = psum;
+            }
+        }
+    } else {
+        position_priority_cdfs_.clear();
+    }
+}
+
 std::pair<int, int> ReplayBuffer::sampleEnvAndPos()
 {
-    int env_id = sampleIndex(game_priorities_);
-    int pos_id = sampleIndex(position_priorities_[env_id]);
+    if (game_priority_cdf_.empty()) {
+        int env_id = sampleIndex(game_priorities_);
+        int pos_id = sampleIndex(position_priorities_[env_id]);
+        return {env_id, pos_id};
+    }
+
+    int env_id = sampleCdf(game_priority_cdf_);
+    int pos_id = 0;
+    if (!config::learner_use_per) {
+        const auto& range = data_ranges_[env_id];
+        const int span = range.second - range.first + 1;
+        pos_id = range.first + (span > 1 ? static_cast<int>(Random::randInt() % static_cast<unsigned int>(span)) : 0);
+    } else {
+        pos_id = sampleCdf(position_priority_cdfs_[env_id]);
+    }
     return {env_id, pos_id};
+}
+
+int ReplayBuffer::sampleCdf(const std::vector<double>& cdf)
+{
+    double total = cdf.back();
+    if (total <= 0.0) { return 0; }
+    std::uniform_real_distribution<double> dis(0.0, total);
+    double u = dis(Random::generator_);
+    auto it = std::upper_bound(cdf.begin(), cdf.end(), u);
+    size_t idx = static_cast<size_t>(it - cdf.begin());
+    if (idx >= cdf.size()) { idx = cdf.size() - 1; }
+    return static_cast<int>(idx);
 }
 
 int ReplayBuffer::sampleIndex(const std::deque<float>& weight)
@@ -222,7 +280,7 @@ void DataLoader::loadDataFromFile(const std::string& file_name)
     getSharedData()->is_loading_data_ = true;
     for (auto& t : slave_threads_) { t->start(); }
     for (auto& t : slave_threads_) { t->finish(); }
-    getSharedData()->replay_buffer_.game_priority_sum_ = std::accumulate(getSharedData()->replay_buffer_.game_priorities_.begin(), getSharedData()->replay_buffer_.game_priorities_.end(), 0.0f);
+    getSharedData()->replay_buffer_.rebuildSamplingCache();
 }
 
 void DataLoader::startSampleData()
@@ -267,7 +325,7 @@ void DataLoader::updatePriority(int* sampled_index, float* batch_values)
     for (size_t i = 0; i < getSharedData()->replay_buffer_.game_priorities_.size(); ++i) {
         getSharedData()->replay_buffer_.game_priorities_[i] = std::accumulate(getSharedData()->replay_buffer_.position_priorities_[i].begin(), getSharedData()->replay_buffer_.position_priorities_[i].end(), 0.0f);
     }
-    getSharedData()->replay_buffer_.game_priority_sum_ = std::accumulate(getSharedData()->replay_buffer_.game_priorities_.begin(), getSharedData()->replay_buffer_.game_priorities_.end(), 0.0f);
+    getSharedData()->replay_buffer_.rebuildSamplingCache();
 }
 
 } // namespace minizero::learner

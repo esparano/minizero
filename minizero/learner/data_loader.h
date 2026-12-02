@@ -48,10 +48,15 @@ public:
     std::deque<float> game_priorities_;
     std::deque<std::deque<float>> position_priorities_;
     std::deque<EnvironmentLoader> env_loaders_;
+    std::vector<double> game_priority_cdf_;
+    std::vector<std::pair<int, int>> data_ranges_;
+    std::vector<std::vector<double>> position_priority_cdfs_;
 
     void addData(const EnvironmentLoader& env_loader);
+    void rebuildSamplingCache();
     std::pair<int, int> sampleEnvAndPos();
     int sampleIndex(const std::deque<float>& weight);
+    int sampleCdf(const std::vector<double>& cdf);
     float getLossScale(const std::pair<int, int>& p);
 };
 
