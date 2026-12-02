@@ -143,12 +143,20 @@ def test_train_skips_analysis_by_default_and_honors_opt_in(tmp_path, monkeypatch
         def get_training_step():
             return 0
 
+        @staticmethod
+        def use_per():
+            return False
+
     class _FakeDataLoader:
         def load_data(self, *args, **kwargs):
             pass
 
+        def iter_batches(self, num_steps, *args, **kwargs):
+            return iter(())
+
     class _FakeModel:
         training_step = 0
+        device = "cpu"
 
         def save_model(self, *args, **kwargs):
             pass
