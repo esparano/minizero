@@ -1,0 +1,784 @@
+#!/usr/bin/env python3
+"""Frozen external benchmark pool for drift-free, cross-run comparable Elo evaluation.
+
+Solves two failure modes of independent per-run self-play Elo ladders:
+  1. Anchor-bot calibration drift (re-calibrating bots per run shifts the entire scale +/-100 Elo).
+  2. Self-play ladder inflation (smaller replay buffers adapt faster to their own recent checkpoints
+     and inflate internal Elo without actually beating external opponents).
+
+Every run evaluates checkpoints against the SAME frozen, pre-calibrated external rungs (bots +
+style-diverse neural checkpoints) using fixed deterministic held-out map seeds, and fits a 1D
+Bradley-Terry MLE rating against those locked opponent ratings.
+
+CLI usage:
+    # Build the initial frozen pool from the 3,540-game calibrated replay-buffer sweep tournament:
+    PYTHONPATH=. python3 tools/benchmark_pool.py build-default
+
+    # Inspect an existing frozen pool:
+    PYTHONPATH=. python3 tools/benchmark_pool.py show
+
+    # Calibrate and append a new stronger champion rung without modifying existing ratings:
+    PYTHONPATH=. python3 tools/benchmark_pool.py add-rung \
+        --id ref:v2_big_net_150k \
+        --model /path/to/weight_iter_150000.pt \
+        --cfg /path/to/run.cfg \
+        --games 60
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import shutil
+import sys
+import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+MINIZERO_ROOT = Path(__file__).resolve().parent.parent
+if str(MINIZERO_ROOT) not in sys.path:
+    sys.path.insert(0, str(MINIZERO_ROOT))
+
+DEFAULT_BENCHMARK_POOL_DIR = Path("/home/evan/minizero_runs/benchmark_pool")
+DEFAULT_BENCHMARK_POOL_PATH = DEFAULT_BENCHMARK_POOL_DIR / "6p_8x8_noredir_t100" / "benchmark_pool.json"
+DEFAULT_TOURNAMENT_JSON = Path("/home/evan/minizero_runs/sweep_rb_tournament_results.json")
+
+_LN10_OVER_400 = math.log(10.0) / 400.0
+
+
+def _parse_cfg_kv(cfg_path: Path) -> Dict[str, str]:
+    kv: Dict[str, str] = {}
+    for raw in cfg_path.read_text(errors="ignore").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        kv[k.strip()] = v.strip()
+    return kv
+
+
+def env_signature_from_cfg(cfg_path: Path) -> Dict[str, object]:
+    """Extract the canonical Galcon ruleset signature that determines Elo scale compatibility."""
+    kv = _parse_cfg_kv(cfg_path)
+
+    def _int(k: str, default: int) -> int:
+        return int(float(kv[k])) if k in kv else default
+
+    def _float(k: str, default: float) -> float:
+        return round(float(kv[k]), 4) if k in kv else default
+
+    def _bool(k: str, default: bool) -> bool:
+        if k not in kv:
+            return default
+        return kv[k].lower() in ("1", "true", "yes", "on")
+
+    return {
+        "num_planets": _int("env_galcon_num_planets", 6),
+        "board_size": _int("env_board_size", 8),
+        "enable_fleet_redirection": _bool("env_galcon_enable_fleet_redirection", False),
+        "max_episode_steps": _int("env_galcon_max_episode_steps", 100),
+        "send_ratio": _float("env_galcon_send_ratio", 0.5),
+        "map_seed": _int("env_galcon_map_seed", -1),
+    }
+
+
+def env_signature_slug(sig: Dict[str, object]) -> str:
+    """Short filesystem-safe slug for a Galcon ruleset (e.g., '6p_8x8_noredir_t100' or '6p_8x8_redir_t100')."""
+    np_ = int(sig.get("num_planets", 6))
+    bs = int(sig.get("board_size", 8))
+    redir = "redir" if bool(sig.get("enable_fleet_redirection", False)) else "noredir"
+    steps = int(sig.get("max_episode_steps", 100))
+    slug = f"{np_}p_{bs}x{bs}_{redir}_t{steps}"
+    sr = round(float(sig.get("send_ratio", 0.5)), 4)
+    if abs(sr - 0.5) > 1e-4:
+        slug += f"_sr{int(round(sr * 100))}"
+    ms = int(sig.get("map_seed", -1))
+    if ms >= 0:
+        slug += f"_seed{ms}"
+    return slug
+
+
+def default_pool_path_for_cfg(cfg_path: Path, pool_root: Path = DEFAULT_BENCHMARK_POOL_DIR) -> Path:
+    """Return the canonical benchmark_pool.json path keyed by the cfg's Galcon ruleset."""
+    sig = env_signature_from_cfg(cfg_path)
+    return (pool_root / env_signature_slug(sig) / "benchmark_pool.json").resolve()
+
+
+@dataclass(frozen=True)
+class BenchmarkRung:
+    rung_id: str
+    kind: str  # "bot" or "minizero"
+    elo: float
+    elo_std: float = 0.0
+    bot_type: Optional[str] = None
+    model_path: Optional[str] = None  # Relative to pool_dir (portable) or absolute
+    cfg_path: Optional[str] = None  # Relative to pool_dir (portable) or absolute
+    simulations: int = 50
+    notes: str = ""
+
+    def resolved_model_path(self, pool_dir: Path) -> Optional[Path]:
+        if not self.model_path:
+            return None
+        p = Path(self.model_path)
+        return p if p.is_absolute() else (pool_dir / p).resolve()
+
+    def resolved_cfg_path(self, pool_dir: Path) -> Optional[Path]:
+        if not self.cfg_path:
+            return None
+        p = Path(self.cfg_path)
+        return p if p.is_absolute() else (pool_dir / p).resolve()
+
+
+def _sigmoid(x: float) -> float:
+    if x >= 0.0:
+        z = math.exp(-x)
+        return 1.0 / (1.0 + z)
+    z = math.exp(x)
+    return z / (1.0 + z)
+
+
+def fit_1d_elo_against_fixed_rungs(
+    results: Sequence[Tuple[float, int, int, int]],
+    prior_sigma: float = 500.0,
+    max_iter: int = 60,
+    tol: float = 1e-8,
+) -> Tuple[float, float]:
+    """Exact 1D Bradley-Terry MLE for a candidate against fixed-rating opponents.
+
+    Args:
+        results: Sequence of (opponent_elo, wins, draws, losses) tuples.
+        prior_sigma: Weak Gaussian prior std (Elo) centered at the game-weighted mean
+            opponent Elo to keep 100%/0% sweeps finite while shifting interior win rates
+            by <3 Elo. Set <= 0 to disable prior.
+        max_iter: Maximum Newton-Raphson iterations.
+        tol: Convergence tolerance in Elo points.
+
+    Returns:
+        (elo, elo_std) where elo_std = 1 / sqrt(-d^2 ell / dR^2) is the asymptotic SE.
+    """
+    valid = [(float(r), int(w), int(d), int(l)) for r, w, d, l in results if (w + d + l) > 0]
+    if not valid:
+        return 0.0, float("inf")
+
+    total_games = sum(w + d + l for _, w, d, l in valid)
+    mean_opp_elo = sum(r * (w + d + l) for r, w, d, l in valid) / float(total_games)
+    inv_var_prior = (1.0 / (prior_sigma * prior_sigma)) if prior_sigma > 0.0 else 0.0
+
+    # Strictly concave objective in R -> Newton-Raphson converges globally with step damping.
+    theta = mean_opp_elo
+    c = _LN10_OVER_400
+    c2 = c * c
+
+    for _ in range(max_iter):
+        grad = -inv_var_prior * (theta - mean_opp_elo)
+        hess = -inv_var_prior  # negative definite
+        for opp_r, w, d, l in valid:
+            n = float(w + d + l)
+            s = float(w) + 0.5 * float(d)
+            p = _sigmoid(c * (theta - opp_r))
+            grad += c * (s - n * p)
+            hess -= c2 * n * p * (1.0 - p)
+
+        if abs(hess) < 1e-18:
+            break
+        step = -grad / hess  # hess < 0, so -grad/hess moves uphill
+        # Damp large jumps on extreme 100%/0% sweeps for guaranteed monotonic convergence
+        if abs(step) > 250.0:
+            step = math.copysign(250.0, step)
+        theta += step
+        if abs(step) < tol:
+            break
+
+    # Final curvature for exact asymptotic standard error
+    neg_hess = inv_var_prior
+    for opp_r, w, d, l in valid:
+        n = float(w + d + l)
+        p = _sigmoid(c * (theta - opp_r))
+        neg_hess += c2 * n * p * (1.0 - p)
+    elo_std = 1.0 / math.sqrt(max(neg_hess, 1e-12))
+    return float(theta), float(elo_std)
+
+
+class FrozenBenchmarkPool:
+    """Immutable external benchmark pool with adaptive bracketing opponent selection."""
+
+    def __init__(
+        self,
+        pool_path: Path,
+        rungs: Sequence[BenchmarkRung],
+        anchor_id: str = "bot:random",
+        anchor_elo: float = 0.0,
+        eval_seed_base: int = 800000,
+        description: str = "",
+        version: int = 1,
+        env_signature: Optional[Dict[str, object]] = None,
+    ) -> None:
+        self.pool_path = pool_path.resolve()
+        self.pool_dir = self.pool_path.parent
+        self.rungs: List[BenchmarkRung] = sorted(rungs, key=lambda r: (r.elo, r.rung_id))
+        self.rung_map: Dict[str, BenchmarkRung] = {r.rung_id: r for r in self.rungs}
+        self.anchor_id = anchor_id
+        self.anchor_elo = float(anchor_elo)
+        self.eval_seed_base = int(eval_seed_base)
+        self.description = description
+        self.version = int(version)
+        self.env_signature: Optional[Dict[str, object]] = dict(env_signature) if env_signature is not None else None
+        self.env_slug: Optional[str] = env_signature_slug(self.env_signature) if self.env_signature is not None else None
+
+    def validate_compatible(self, cfg_path: Path) -> None:
+        """Verify that a run's .cfg matches this pool's Galcon ruleset (redirect, planets, grid, ticks)."""
+        if self.env_signature is None:
+            return
+        run_sig = env_signature_from_cfg(cfg_path)
+        mismatches = []
+        for k, expected in self.env_signature.items():
+            actual = run_sig.get(k)
+            if actual != expected:
+                mismatches.append(f"{k}: pool={expected!r} vs run={actual!r}")
+        if mismatches:
+            raise ValueError(
+                f"Benchmark pool '{self.pool_path}' (env={self.env_slug}) is incompatible with "
+                f"run config '{cfg_path}' (env={env_signature_slug(run_sig)}): "
+                + "; ".join(mismatches)
+                + ". Use a ruleset-matched pool or create one via 'tools/benchmark_pool.py init-bots --cfg <cfg>'."
+            )
+
+    @property
+    def top_rung(self) -> BenchmarkRung:
+        return self.rungs[-1]
+
+    @property
+    def bottom_rung(self) -> BenchmarkRung:
+        return self.rungs[0]
+
+    def get(self, rung_id: str) -> BenchmarkRung:
+        return self.rung_map[rung_id]
+
+    def select_opponents(
+        self,
+        target_elo: Optional[float],
+        k: int = 4,
+        exclude_ids: Optional[Set[str]] = None,
+    ) -> List[BenchmarkRung]:
+        """Select up to k frozen rungs closest to target_elo (bracketing above & below)."""
+        excluded = exclude_ids or set()
+        candidates = [r for r in self.rungs if r.rung_id not in excluded]
+        if not candidates:
+            return []
+        k = max(1, min(int(k), len(candidates)))
+
+        if target_elo is None or not math.isfinite(target_elo):
+            # Initial evaluation (e.g., iter 0): start with the lowest k rungs (the 4 anchor bots)
+            return candidates[:k]
+
+        below = [r for r in candidates if r.elo <= target_elo]
+        above = [r for r in candidates if r.elo > target_elo]
+        chosen: List[BenchmarkRung] = []
+
+        # Bracket target_elo: take closest below and closest above first, then fill by proximity
+        if below:
+            chosen.append(below[-1])
+        if above and len(chosen) < k:
+            chosen.append(above[0])
+
+        chosen_ids = {r.rung_id for r in chosen}
+        remaining = [r for r in candidates if r.rung_id not in chosen_ids]
+        remaining.sort(key=lambda r: (abs(r.elo - target_elo), r.elo))
+        chosen.extend(remaining[: max(0, k - len(chosen))])
+        chosen.sort(key=lambda r: (r.elo, r.rung_id))
+        return chosen
+
+    def select_expansion_opponents(
+        self,
+        played_ids: Set[str],
+        direction: int,
+        max_extra: int = 2,
+    ) -> List[BenchmarkRung]:
+        """Pick 1-2 step-up (direction > 0) or step-down (direction < 0) unplayed rungs.
+
+        Used when a candidate scores >=90% (or <=10%) against its initial bracket so it
+        snaps onto the right Elo neighborhood in a single eval round.
+        """
+        if not played_ids or max_extra <= 0:
+            return []
+        played_elos = [self.rung_map[rid].elo for rid in played_ids if rid in self.rung_map]
+        if not played_elos:
+            return []
+
+        if direction > 0:
+            hi = max(played_elos)
+            higher = [r for r in self.rungs if r.rung_id not in played_ids and r.elo > hi]
+            if not higher:
+                return []
+            if len(higher) <= max_extra:
+                return higher
+            # Include a mid step-up rung plus the strongest rung to bracket fast jumps cleanly
+            picks = [higher[len(higher) // 2], higher[-1]]
+            return picks[:max_extra]
+        else:
+            lo = min(played_elos)
+            lower = [r for r in self.rungs if r.rung_id not in played_ids and r.elo < lo]
+            if not lower:
+                return []
+            if len(lower) <= max_extra:
+                return lower
+            picks = [lower[0], lower[len(lower) // 2]]
+            return picks[:max_extra]
+
+    def seeds_for_rung(self, rung_id: str, num_pairs: int) -> List[int]:
+        """Deterministic held-out map seeds fixed per rung so every run sees identical maps."""
+        idx = next((i for i, r in enumerate(self.rungs) if r.rung_id == rung_id), 0)
+        start = self.eval_seed_base + idx * 1000
+        return list(range(start, start + max(1, int(num_pairs))))
+
+    def format_table(self) -> str:
+        env_part = f", env={self.env_slug}" if self.env_slug else ""
+        lines = [
+            f"Frozen Benchmark Pool: {self.pool_path} ({len(self.rungs)} rungs{env_part}, seed_base={self.eval_seed_base})",
+            f"{'Rank':>4}  {'Rung ID':22s}  {'Kind':8s}  {'Frozen Elo':>10s}  {'Calib ±SE':>9s}  {'Sims':>4s}  Notes",
+            "-" * 96,
+        ]
+        for rank, r in enumerate(reversed(self.rungs), 1):
+            sims_s = str(r.simulations) if r.kind == "minizero" else "-"
+            lines.append(
+                f"{rank:4d}  {r.rung_id:22s}  {r.kind:8s}  {r.elo:10.1f}  {r.elo_std:9.1f}  {sims_s:>4s}  {r.notes}"
+            )
+        return "\n".join(lines)
+
+    def to_dict(self) -> Dict:
+        return {
+            "version": self.version,
+            "env_slug": self.env_slug,
+            "env_signature": self.env_signature,
+            "description": self.description,
+            "anchor_id": self.anchor_id,
+            "anchor_elo": self.anchor_elo,
+            "eval_seed_base": self.eval_seed_base,
+            "rungs": [asdict(r) for r in self.rungs],
+        }
+
+    def save(self, path: Optional[Path] = None) -> Path:
+        target = (path or self.pool_path).resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(self.to_dict(), indent=2) + "\n")
+        tmp.replace(target)
+        return target
+
+    @classmethod
+    def load(cls, path: Path) -> "FrozenBenchmarkPool":
+        p = path.resolve()
+        data = json.loads(p.read_text())
+        rungs = [BenchmarkRung(**r) for r in data["rungs"]]
+        return cls(
+            pool_path=p,
+            rungs=rungs,
+            anchor_id=data.get("anchor_id", "bot:random"),
+            anchor_elo=float(data.get("anchor_elo", 0.0)),
+            eval_seed_base=int(data.get("eval_seed_base", 800000)),
+            description=data.get("description", ""),
+            version=int(data.get("version", 1)),
+            env_signature=data.get("env_signature"),
+        )
+
+
+def build_default_pool(
+    tournament_json: Path = DEFAULT_TOURNAMENT_JSON,
+    pool_root: Path = DEFAULT_BENCHMARK_POOL_DIR,
+) -> FrozenBenchmarkPool:
+    """Build and freeze the canonical Galcon 6p no-redirect benchmark pool from the 3,540-game tournament."""
+    data = json.loads(tournament_json.read_text())
+    est = data["estimates"]
+
+    ref_cfg = Path("/home/evan/minizero_runs/sweep_rb_20/sweep_rb_20.cfg")
+    env_sig = env_signature_from_cfg(ref_cfg)
+    slug = env_signature_slug(env_sig)
+    pool_dir = (pool_root / slug).resolve()
+    models_dir = pool_dir / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+
+    rungs: List[BenchmarkRung] = []
+
+    # 1. Fixed heuristic anchor bots (calibrated from 3,540-game unified tournament)
+    bot_notes = {
+        "random": "Uniform random legal move anchor (pinned 0.0)",
+        "expand": "galcon-bot-arena ExpandBot",
+        "sparky": "galcon-bot-arena SparkyBot",
+        "waffleopt": "galcon-bot-arena WaffleOptBot",
+    }
+    for b in ("random", "expand", "sparky", "waffleopt"):
+        e = est[f"bot:{b}"]
+        rungs.append(
+            BenchmarkRung(
+                rung_id=f"bot:{b}",
+                kind="bot",
+                elo=round(float(e["elo"]), 2),
+                elo_std=round(float(e["elo_std"]), 2),
+                bot_type=b,
+                notes=bot_notes[b],
+            )
+        )
+
+    # 2. Style-diverse frozen neural checkpoints spanning ~980 -> ~1227 Elo
+    neural_specs = [
+        (
+            "ref:sgaz_rb20_30k",
+            "rb20@30k",
+            Path("/home/evan/minizero_runs/sweep_rb_20/model/weight_iter_30000.pt"),
+            Path("/home/evan/minizero_runs/sweep_rb_20/sweep_rb_20.cfg"),
+            "Sampled GAZ 73k (rb=20, 30k steps) - early mid-tier rung",
+        ),
+        (
+            "ref:sgaz_rb10_30k",
+            "rb10@30k",
+            Path("/home/evan/minizero_runs/sweep_rb_10/model/weight_iter_30000.pt"),
+            Path("/home/evan/minizero_runs/sweep_rb_10/sweep_rb_10.cfg"),
+            "Sampled GAZ 73k (rb=10, 30k steps) - ~1050 bridge rung",
+        ),
+        (
+            "ref:sgaz_rb40_60k",
+            "rb40@60k",
+            Path("/home/evan/minizero_runs/sweep_rb_40/model/weight_iter_60000.pt"),
+            Path("/home/evan/minizero_runs/sweep_rb_40/sweep_rb_40.cfg"),
+            "Sampled GAZ 73k (rb=40, 60k steps) - ~1105 mid-tier rung",
+        ),
+        (
+            "ref:sgaz_rb5_90k",
+            "rb5@90k",
+            Path("/home/evan/minizero_runs/sweep_rb_5/model/weight_iter_90000.pt"),
+            Path("/home/evan/minizero_runs/sweep_rb_5/sweep_rb_5.cfg"),
+            "Sampled GAZ 73k (rb=5, 90k steps) - aggressive narrow-buffer style",
+        ),
+        (
+            "ref:gaz_120k",
+            "ref_gaz@120k",
+            Path("/home/evan/minizero_runs/mz_gaz_matched_cpu/model/weight_iter_120000.pt"),
+            Path("/home/evan/minizero_runs/mz_gaz_matched_cpu/mz_gaz_matched_cpu.cfg"),
+            "Regular full-expansion GAZ 73k (120k steps) - style diversity anchor",
+        ),
+        (
+            "ref:sgaz_rb80_120k",
+            "rb80@120k",
+            Path("/home/evan/minizero_runs/sweep_rb_80/model/weight_iter_120000.pt"),
+            Path("/home/evan/minizero_runs/sweep_rb_80/sweep_rb_80.cfg"),
+            "Sampled GAZ 73k (rb=80, 120k steps, 40-0 vs waffleopt) - wide-buffer style",
+        ),
+        (
+            "ref:sgaz_rb20_120k",
+            "rb20@120k",
+            Path("/home/evan/minizero_runs/sweep_rb_20/model/weight_iter_120000.pt"),
+            Path("/home/evan/minizero_runs/sweep_rb_20/sweep_rb_20.cfg"),
+            "Sampled GAZ 73k (rb=20, 120k steps) - #1 calibrated champion",
+        ),
+    ]
+
+    for rung_id, tourney_key, src_pt, src_cfg, notes in neural_specs:
+        assert src_pt.is_file(), f"Missing model checkpoint: {src_pt}"
+        assert src_cfg.is_file(), f"Missing cfg file: {src_cfg}"
+        safe = rung_id.replace(":", "_")
+        dst_pt = models_dir / f"{safe}.pt"
+        dst_cfg = models_dir / f"{safe}.cfg"
+        shutil.copy2(src_pt, dst_pt)
+        shutil.copy2(src_cfg, dst_cfg)
+        e = est[tourney_key]
+        rungs.append(
+            BenchmarkRung(
+                rung_id=rung_id,
+                kind="minizero",
+                elo=round(float(e["elo"]), 2),
+                elo_std=round(float(e["elo_std"]), 2),
+                model_path=f"models/{dst_pt.name}",
+                cfg_path=f"models/{dst_cfg.name}",
+                simulations=50,
+                notes=notes,
+            )
+        )
+
+    pool = FrozenBenchmarkPool(
+        pool_path=pool_dir / "benchmark_pool.json",
+        rungs=rungs,
+        anchor_id="bot:random",
+        anchor_elo=0.0,
+        eval_seed_base=800000,
+        description=(
+            f"Frozen Galcon benchmark pool ({slug}) calibrated from 3,540 paired side-swapped "
+            "Bradley-Terry tournament games (2026-12-01, bot:random=0.0, 50-sim noise-free eval)."
+        ),
+        version=1,
+        env_signature=env_sig,
+    )
+    pool.save()
+    return pool
+
+
+def init_bot_pool(
+    cfg_path: Path,
+    pool_root: Path = DEFAULT_BENCHMARK_POOL_DIR,
+    games_per_pair: int = 40,
+    bots: Sequence[str] = ("random", "expand", "sparky", "waffleopt"),
+) -> FrozenBenchmarkPool:
+    """Calibrate and freeze a fresh bot-only benchmark pool for any Galcon ruleset (.cfg)."""
+    from build.galcon import minizero_py as mz_py
+    from galcon_bot_arena.bots import make_bot
+    from galcon_bot_arena.elo.elo_rating import EloLadder
+    from tools.elo_ladder_galcon import play_paired_match
+
+    cfg_path = cfg_path.resolve()
+    env_sig = env_signature_from_cfg(cfg_path)
+    slug = env_signature_slug(env_sig)
+    pool_dir = (pool_root / slug).resolve()
+    pool_path = pool_dir / "benchmark_pool.json"
+
+    assert mz_py.load_config_file(str(cfg_path)), f"Failed to load cfg {cfg_path}"
+    env = mz_py.Environment()
+    ladder = EloLadder(anchor_bots=tuple(bots), anchor_elo=0.0, prior_draws=0.1, l2_reg=1e-4)
+    num_pairs = max(1, int(games_per_pair) // 2)
+    seed_cursor = 880000
+    print(f"Calibrating bot-only frozen pool for env '{slug}' ({len(bots)} bots, {2 * num_pairs} games/pair)...", flush=True)
+    for i in range(len(bots)):
+        for j in range(i + 1, len(bots)):
+            ba, bb = bots[i], bots[j]
+            obj_a = make_bot(ba) if ba not in ("random", "pass") else None
+            obj_b = make_bot(bb) if bb not in ("random", "pass") else None
+            seeds = list(range(seed_cursor, seed_cursor + num_pairs))
+            seed_cursor += num_pairs
+            res = play_paired_match(env, seeds, "bot", obj_a, ba, "bot", obj_b, bb)
+            ladder.record_match(f"bot:{ba}", f"bot:{bb}", int(res["wins_a"]), int(res["draws"]), int(res["losses_a"]))
+    est = ladder.fit_ratings()
+
+    rungs = [
+        BenchmarkRung(
+            rung_id=f"bot:{b}",
+            kind="bot",
+            elo=round(float(est[f"bot:{b}"].elo), 2),
+            elo_std=round(float(est[f"bot:{b}"].elo_std), 2),
+            bot_type=b,
+            notes=f"Calibrated under {slug} ({2 * num_pairs} games/pair)",
+        )
+        for b in bots
+    ]
+    pool = FrozenBenchmarkPool(
+        pool_path=pool_path,
+        rungs=rungs,
+        anchor_id="bot:random",
+        anchor_elo=0.0,
+        eval_seed_base=800000,
+        description=f"Frozen Galcon bot-only benchmark pool for ruleset '{slug}' ({2 * num_pairs} games/pair).",
+        version=1,
+        env_signature=env_sig,
+    )
+    pool.save()
+    return pool
+
+
+def _calib_chunk_worker(args: Tuple[str, str, int, Dict, List[int]]) -> Tuple[str, int, int, int]:
+    """Worker to play paired calibration games for add-rung."""
+    cand_model, cand_cfg, cand_sims, opp_dict, seeds = args
+    from build.galcon import minizero_py as mz_py
+    from galcon_bot_arena.bots import make_bot
+    from tools.eval_galcon_bots import MiniZeroConsolePlayer, _bot_pick_action
+    import numpy as np
+
+    mz_py.load_config_file(cand_cfg)
+    env = mz_py.Environment()
+    cand_c = MiniZeroConsolePlayer(Path(cand_model), Path(cand_cfg), simulations=cand_sims, gpu_id=-1)
+    opp_c = None
+    opp_bot = None
+    if opp_dict["kind"] == "minizero":
+        opp_c = MiniZeroConsolePlayer(
+            Path(opp_dict["model_abs"]),
+            Path(opp_dict["cfg_abs"]),
+            simulations=int(opp_dict["simulations"]),
+            gpu_id=-1,
+        )
+    else:
+        bname = opp_dict["bot_type"]
+        opp_bot = None if bname in ("random", "pass") else make_bot(bname)
+
+    wins = draws = losses = 0
+    try:
+        for s in seeds:
+            for cand_side in (1, 2):
+                env.reset_seed(s)
+                cand_c.reset_seed(s)
+                if opp_c is not None:
+                    opp_c.reset_seed(s)
+                if opp_bot is not None and hasattr(opp_bot, "reset"):
+                    opp_bot.reset()
+                rng = np.random.RandomState(s * 31 + cand_side)
+                while not env.is_terminal():
+                    turn = env.turn()
+                    if turn == cand_side:
+                        act = cand_c.genmove(turn)
+                        if opp_c is not None:
+                            opp_c.play(turn, act)
+                    else:
+                        if opp_c is not None:
+                            act = opp_c.genmove(turn)
+                        else:
+                            act = _bot_pick_action(opp_bot, opp_dict["bot_type"], env, turn, rng)
+                        cand_c.play(turn, act)
+                    assert env.act(act)
+                sc_p1 = float(env.eval_score(False))
+                sc = sc_p1 if cand_side == 1 else -sc_p1
+                if sc > 0.0:
+                    wins += 1
+                elif sc < 0.0:
+                    losses += 1
+                else:
+                    draws += 1
+    finally:
+        cand_c.close()
+        if opp_c is not None:
+            opp_c.close()
+    return opp_dict["rung_id"], wins, draws, losses
+
+
+def add_calibrated_rung(
+    pool_path: Path,
+    rung_id: str,
+    model_pt: Path,
+    cfg_path: Path,
+    simulations: int = 50,
+    games_per_opponent: int = 60,
+    num_opponents: int = 4,
+    workers: int = 12,
+    notes: str = "",
+) -> BenchmarkRung:
+    """Calibrate a new champion against the top existing frozen rungs and append it."""
+    pool = FrozenBenchmarkPool.load(pool_path)
+    pool.validate_compatible(cfg_path)
+    if rung_id in pool.rung_map:
+        raise ValueError(f"Rung '{rung_id}' already exists in {pool_path}")
+
+    opps = pool.rungs[-max(1, min(num_opponents, len(pool.rungs))) :]
+    num_pairs = max(1, games_per_opponent // 2)
+    calib_seed_base = 890000 + len(pool.rungs) * 1000
+    jobs = []
+    for idx, opp in enumerate(opps):
+        opp_dict = {
+            "rung_id": opp.rung_id,
+            "kind": opp.kind,
+            "bot_type": opp.bot_type,
+            "simulations": opp.simulations,
+            "model_abs": str(opp.resolved_model_path(pool.pool_dir)) if opp.model_path else None,
+            "cfg_abs": str(opp.resolved_cfg_path(pool.pool_dir)) if opp.cfg_path else None,
+        }
+        seeds = list(range(calib_seed_base + idx * num_pairs, calib_seed_base + (idx + 1) * num_pairs))
+        chunk = max(1, math.ceil(len(seeds) / max(1, workers // len(opps) + 1)))
+        for c in range(0, len(seeds), chunk):
+            jobs.append((str(model_pt.resolve()), str(cfg_path.resolve()), simulations, opp_dict, seeds[c : c + chunk]))
+
+    agg: Dict[str, List[int]] = {o.rung_id: [0, 0, 0] for o in opps}
+    t0 = time.time()
+    print(f"Calibrating {rung_id} vs {[o.rung_id for o in opps]} ({2 * num_pairs} games/opp)...", flush=True)
+    with ProcessPoolExecutor(max_workers=workers) as ex:
+        for rid, w, d, l in [f.result() for f in as_completed([ex.submit(_calib_chunk_worker, j) for j in jobs])]:
+            agg[rid][0] += w
+            agg[rid][1] += d
+            agg[rid][2] += l
+
+    bt_inputs = []
+    for o in opps:
+        w, d, l = agg[o.rung_id]
+        n = w + d + l
+        print(f"  vs {o.rung_id:22s} (Elo {o.elo:6.1f}): {w}W/{d}D/{l}L ({(w + 0.5*d)/max(1, n)*100:5.1f}%)", flush=True)
+        bt_inputs.append((o.elo, w, d, l))
+
+    elo, elo_std = fit_1d_elo_against_fixed_rungs(bt_inputs)
+    print(f"Calibrated {rung_id}: Elo={elo:.1f} ± {elo_std:.1f} ({time.time() - t0:.1f}s)", flush=True)
+
+    models_dir = pool.pool_dir / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    safe = rung_id.replace(":", "_")
+    dst_pt = models_dir / f"{safe}.pt"
+    dst_cfg = models_dir / f"{safe}.cfg"
+    shutil.copy2(model_pt, dst_pt)
+    shutil.copy2(cfg_path, dst_cfg)
+
+    new_rung = BenchmarkRung(
+        rung_id=rung_id,
+        kind="minizero",
+        elo=round(elo, 2),
+        elo_std=round(elo_std, 2),
+        model_path=f"models/{dst_pt.name}",
+        cfg_path=f"models/{dst_cfg.name}",
+        simulations=simulations,
+        notes=notes or f"Calibrated against {[o.rung_id for o in opps]} ({games_per_opponent}g/opp)",
+    )
+    updated = FrozenBenchmarkPool(
+        pool_path=pool.pool_path,
+        rungs=[*pool.rungs, new_rung],
+        anchor_id=pool.anchor_id,
+        anchor_elo=pool.anchor_elo,
+        eval_seed_base=pool.eval_seed_base,
+        description=pool.description,
+        version=pool.version,
+        env_signature=pool.env_signature,
+    )
+    updated.save()
+    return new_rung
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Manage ruleset-keyed frozen Galcon Elo benchmark pools")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_build = sub.add_parser("build-default", help="Build default 6p no-redirect pool from calibrated tournament JSON")
+    p_build.add_argument("--tournament-json", type=Path, default=DEFAULT_TOURNAMENT_JSON)
+    p_build.add_argument("--pool-root", type=Path, default=DEFAULT_BENCHMARK_POOL_DIR)
+
+    p_init = sub.add_parser("init-bots", help="Calibrate a fresh bot-only frozen pool for any Galcon ruleset (.cfg)")
+    p_init.add_argument("--cfg", required=True, type=Path)
+    p_init.add_argument("--pool-root", type=Path, default=DEFAULT_BENCHMARK_POOL_DIR)
+    p_init.add_argument("--games", type=int, default=40, help="Paired games per bot pair")
+    p_init.add_argument("--bots", type=str, default="random,expand,sparky,waffleopt")
+
+    p_show = sub.add_parser("show", help="Display a frozen benchmark pool")
+    p_show.add_argument("--pool", type=Path, default=None)
+    p_show.add_argument("--cfg", type=Path, default=None, help="Auto-resolve pool for this cfg's ruleset")
+
+    p_add = sub.add_parser("add-rung", help="Calibrate and append a new frozen checkpoint rung")
+    p_add.add_argument("--pool", type=Path, default=None, help="Pool JSON (auto-resolved from --cfg ruleset if omitted)")
+    p_add.add_argument("--id", required=True, type=str)
+    p_add.add_argument("--model", required=True, type=Path)
+    p_add.add_argument("--cfg", required=True, type=Path)
+    p_add.add_argument("--simulations", type=int, default=50)
+    p_add.add_argument("--games", type=int, default=60)
+    p_add.add_argument("--opponents", type=int, default=4)
+    p_add.add_argument("--workers", type=int, default=12)
+    p_add.add_argument("--notes", type=str, default="")
+
+    args = parser.parse_args()
+    if args.cmd == "build-default":
+        pool = build_default_pool(args.tournament_json, args.pool_root)
+        print(pool.format_table())
+    elif args.cmd == "init-bots":
+        bots = [b.strip() for b in args.bots.split(",") if b.strip()]
+        pool = init_bot_pool(args.cfg, args.pool_root, games_per_pair=args.games, bots=bots)
+        print(pool.format_table())
+    elif args.cmd == "show":
+        target = args.pool or (default_pool_path_for_cfg(args.cfg) if args.cfg else DEFAULT_BENCHMARK_POOL_PATH)
+        pool = FrozenBenchmarkPool.load(target)
+        print(pool.format_table())
+    elif args.cmd == "add-rung":
+        target = args.pool or default_pool_path_for_cfg(args.cfg)
+        add_calibrated_rung(
+            pool_path=target,
+            rung_id=args.id,
+            model_pt=args.model,
+            cfg_path=args.cfg,
+            simulations=args.simulations,
+            games_per_opponent=args.games,
+            num_opponents=args.opponents,
+            workers=args.workers,
+            notes=args.notes,
+        )
+        print(FrozenBenchmarkPool.load(target).format_table())
+
+
+if __name__ == "__main__":
+    main()

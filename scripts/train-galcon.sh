@@ -74,11 +74,27 @@ ELO_PID=""
 if [[ "${ENABLE_ELO:-0}" == "1" ]]; then
     ELO_GPU="${ELO_GPU:--1}"
     ELO_SIMS="${ELO_SIMS:-50}"
-    ELO_MIN_STEP_GAP="${ELO_MIN_STEP_GAP:-1500}"
-    ELO_GAMES="${ELO_GAMES:-8}"
+    ELO_MIN_STEP_GAP="${ELO_MIN_STEP_GAP:-3000}"
+    ELO_GAMES="${ELO_GAMES:-16}"
     ELO_OPPS="${ELO_OPPS:-4}"
     ELO_POLL="${ELO_POLL:-15}"
-    PYTHONPATH="${REPO_ROOT}" "${PY}" "${REPO_ROOT}/tools/elo_ladder_galcon.py"         --run-dir "${RUN_NAME}"         --simulations "${ELO_SIMS}"         --gpu "${ELO_GPU}"         --min-step-gap "${ELO_MIN_STEP_GAP}"         --games-per-opponent "${ELO_GAMES}"         --opponents-per-eval "${ELO_OPPS}"         --poll-interval "${ELO_POLL}"         > "${RUN_NAME}/elo.log" 2>&1 &
+    ELO_BENCHMARK_POOL="${ELO_BENCHMARK_POOL:-auto}"
+    ELO_ENABLE_SELF_PLAY="${ELO_ENABLE_SELF_PLAY:-0}"
+    ELO_EXTRA_ARGS=()
+    if [[ "${ELO_ENABLE_SELF_PLAY}" == "1" ]]; then
+        ELO_EXTRA_ARGS+=(--enable-self-play-elo)
+    fi
+    PYTHONPATH="${REPO_ROOT}" "${PY}" "${REPO_ROOT}/tools/elo_ladder_galcon.py" \
+        --run-dir "${RUN_NAME}" \
+        --simulations "${ELO_SIMS}" \
+        --gpu "${ELO_GPU}" \
+        --benchmark-pool "${ELO_BENCHMARK_POOL}" \
+        --min-step-gap "${ELO_MIN_STEP_GAP}" \
+        --games-per-opponent "${ELO_GAMES}" \
+        --opponents-per-eval "${ELO_OPPS}" \
+        --poll-interval "${ELO_POLL}" \
+        "${ELO_EXTRA_ARGS[@]}" \
+        > "${RUN_NAME}/elo.log" 2>&1 &
     ELO_PID=$!
 fi
 

@@ -38,6 +38,16 @@ if str(MINIZERO_ROOT) not in sys.path:
 from build.galcon import minizero_py as mz_py
 from galcon_bot_arena.bots import make_bot
 from galcon_bot_arena.elo.elo_rating import EloLadder, MatchRecord, PlayerEntry
+from tools.benchmark_pool import (
+    BenchmarkRung,
+    DEFAULT_BENCHMARK_POOL_DIR,
+    DEFAULT_BENCHMARK_POOL_PATH,
+    FrozenBenchmarkPool,
+    default_pool_path_for_cfg,
+    env_signature_from_cfg,
+    env_signature_slug,
+    fit_1d_elo_against_fixed_rungs,
+)
 from tools.eval_galcon_bots import MiniZeroConsolePlayer, MiniZeroPolicyPlayer, _bot_pick_action
 from tools.galcon_behavior_metrics import (
     GalconBehaviorTracker,
@@ -377,6 +387,42 @@ def _seed_anchor_bot_matches(env: mz_py.Environment, ladder: EloLadder, num_pair
     print("[EloLadder] Anchor calibration complete:\n" + ladder.format_leaderboard(), flush=True)
 
 
+def resolve_benchmark_pool_arg(
+    raw: Optional[str],
+    cfg_path: Optional[Path] = None,
+    pool_root: Path = DEFAULT_BENCHMARK_POOL_DIR,
+) -> Optional[Path]:
+    """Resolve --benchmark-pool CLI value ('auto', 'none', or explicit path).
+
+    In 'auto' mode, resolves strictly to the ruleset-keyed pool matching cfg_path
+    (e.g. '<pool_root>/6p_8x8_noredir_t100/benchmark_pool.json' vs '6p_8x8_redir_t100')
+    so redirect/no-redirect or different map sizes never mix Elo scales.
+    """
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s or s.lower() in ("none", "off", "false", "disabled"):
+        return None
+    if s.lower() == "auto":
+        if cfg_path is not None:
+            keyed = default_pool_path_for_cfg(cfg_path, pool_root=pool_root)
+            if keyed.is_file():
+                return keyed
+            slug = env_signature_slug(env_signature_from_cfg(cfg_path))
+            print(
+                f"[BenchElo] No frozen benchmark pool found for env '{slug}' at {keyed}; "
+                f"falling back to self-play ladder (run 'PYTHONPATH=. python3 tools/benchmark_pool.py "
+                f"init-bots --cfg {cfg_path}' to create a frozen pool for this ruleset).",
+                flush=True,
+            )
+            return None
+        return DEFAULT_BENCHMARK_POOL_PATH if DEFAULT_BENCHMARK_POOL_PATH.is_file() else None
+    p = Path(s).expanduser().resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"Benchmark pool file not found: {p}")
+    return p
+
+
 class MiniZeroEloDaemon:
     def __init__(
         self,
@@ -395,24 +441,43 @@ class MiniZeroEloDaemon:
         eval_random_games: int = 16,
         poll_interval: float = 15.0,
         base_seed: int = 100000,
+        benchmark_pool_path: Optional[Path] = None,
+        enable_self_play_elo: Optional[bool] = None,
     ) -> None:
         self.run_dir = run_dir.resolve()
         self.cfg_path = cfg_path.resolve()
         self.simulations = int(simulations)
         self.gpu_id = int(gpu_id)
         self.games_per_opponent = max(2, int(games_per_opponent))
+        self.opponents_per_eval = max(1, int(opponents_per_eval))
         self.eval_random_games = max(2, int(eval_random_games))
         self.min_step_gap = max(0, int(min_step_gap))
         self.poll_interval = float(poll_interval)
         self.base_seed = int(base_seed)
 
+        self.benchmark_pool: Optional[FrozenBenchmarkPool] = (
+            FrozenBenchmarkPool.load(benchmark_pool_path) if benchmark_pool_path is not None else None
+        )
+        if self.benchmark_pool is not None:
+            self.benchmark_pool.validate_compatible(self.cfg_path)
+        if enable_self_play_elo is None:
+            # Default: frozen benchmark Elo ONLY when a pool is configured; legacy self-play otherwise.
+            self.enable_self_play_elo: bool = self.benchmark_pool is None
+        else:
+            self.enable_self_play_elo = bool(enable_self_play_elo)
+        if self.benchmark_pool is None and not self.enable_self_play_elo:
+            raise ValueError("At least one of benchmark_pool_path or enable_self_play_elo must be enabled.")
+
         self.elo_dir = self.run_dir / "elo_ladder"
         self.rungs_dir = self.elo_dir / "rungs"
         self.state_path = self.elo_dir / "state.json"
         self.leaderboard_path = self.elo_dir / "leaderboard.txt"
+        self.benchmark_history_path = self.elo_dir / "benchmark_history.txt"
         self.best_ckpt_path = self.elo_dir / "elo_ckpt_best.pt"
+        self.self_best_ckpt_path = self.elo_dir / "elo_ckpt_self_best.pt"
         self.elo_dir.mkdir(parents=True, exist_ok=True)
-        self.rungs_dir.mkdir(parents=True, exist_ok=True)
+        if self.enable_self_play_elo:
+            self.rungs_dir.mkdir(parents=True, exist_ok=True)
 
         self.learner_tb = SummaryWriter(str(self.run_dir / "log" / "learner"))
         self.eval_tb = SummaryWriter(str(self.run_dir / "log" / "evaluator"))
@@ -424,44 +489,105 @@ class MiniZeroEloDaemon:
         self._behavior_tracker = GalconBehaviorTracker(self.metrics_cfg)
         self._sgf_metrics_cache: Dict[int, Tuple[Optional[float], Dict[str, float]]] = {}
 
+        self.ladder: Optional[EloLadder] = None
+        self.benchmark_last_elo: Optional[float] = None
+        self.benchmark_best_elo: float = float("-inf")
+        self.benchmark_best_step: Optional[int] = None
+        self.benchmark_history: List[Dict[str, object]] = []
+
         if self.state_path.is_file():
             data = json.loads(self.state_path.read_text())
-            self.ladder = EloLadder.from_dict(data["ladder"])
             self.last_eval_step: int = int(data.get("last_eval_step", -1))
             self.eval_count: int = int(data.get("eval_count", 0))
             self.last_mirrored_op_step: int = int(data.get("last_mirrored_op_step", -1))
+            if "benchmark" in data and isinstance(data["benchmark"], dict):
+                bdata = data["benchmark"]
+                raw_last = bdata.get("last_elo")
+                self.benchmark_last_elo = float(raw_last) if raw_last is not None else None
+                raw_best = bdata.get("best_elo")
+                self.benchmark_best_elo = float(raw_best) if raw_best is not None else float("-inf")
+                self.benchmark_best_step = bdata.get("best_step")
+                self.benchmark_history = list(bdata.get("history", []))
+            if self.enable_self_play_elo:
+                if data.get("ladder") is not None:
+                    self.ladder = EloLadder.from_dict(data["ladder"])
+                else:
+                    self.ladder = EloLadder(
+                        anchor_bots=anchor_bots,
+                        anchor_elo=0.0,
+                        max_ladder_size=max_ladder_size,
+                        opponents_per_eval=self.opponents_per_eval,
+                        promotion_win_rate=promotion_win_rate,
+                        promotion_elo_margin=promotion_elo_margin,
+                        prior_draws=prior_draws,
+                    )
+                    _seed_anchor_bot_matches(self.env, self.ladder)
+                    self._save_state()
             print(f"[EloLadder] Resumed from {self.state_path} (last_eval_step={self.last_eval_step})", flush=True)
         else:
-            self.ladder = EloLadder(
-                anchor_bots=anchor_bots,
-                anchor_elo=0.0,
-                max_ladder_size=max_ladder_size,
-                opponents_per_eval=opponents_per_eval,
-                promotion_win_rate=promotion_win_rate,
-                promotion_elo_margin=promotion_elo_margin,
-                prior_draws=prior_draws,
-            )
             self.last_eval_step = -1
             self.eval_count = 0
             self.last_mirrored_op_step = -1
-            _seed_anchor_bot_matches(self.env, self.ladder)
+            if self.enable_self_play_elo:
+                self.ladder = EloLadder(
+                    anchor_bots=anchor_bots,
+                    anchor_elo=0.0,
+                    max_ladder_size=max_ladder_size,
+                    opponents_per_eval=self.opponents_per_eval,
+                    promotion_win_rate=promotion_win_rate,
+                    promotion_elo_margin=promotion_elo_margin,
+                    prior_draws=prior_draws,
+                )
+                _seed_anchor_bot_matches(self.env, self.ladder)
             self._save_state()
 
         self._cand_console: Optional[MiniZeroConsolePlayer] = None
-        self._opp_console: Optional[MiniZeroConsolePlayer] = None
+        self._opp_consoles: Dict[Tuple[str, int], Tuple[MiniZeroConsolePlayer, str]] = {}
         self._stop = False
 
+    def _format_benchmark_history(self) -> str:
+        lines = []
+        if self.benchmark_pool is not None:
+            lines.append(self.benchmark_pool.format_table())
+            lines.append("")
+        lines.append("Evaluation History (Frozen External Benchmark Scale):")
+        lines.append(f"{'Step':>8}  {'Envsteps':>10}  {'Elo':>8}  {'±Std':>6}  {'Best':>8}  {'WR%':>6}  {'Games':>5}  Opponents")
+        lines.append("-" * 100)
+        for row in self.benchmark_history:
+            opps_s = ", ".join(f"{o['rung_id']}({o['wins']}-{o['losses']})" for o in row.get("opponents", []))
+            lines.append(
+                f"{int(row['step']):8d}  {int(row['envsteps']):10d}  "
+                f"{float(row['elo']):8.1f}  {float(row['elo_std']):6.1f}  "
+                f"{float(row['best_elo']):8.1f}  {float(row['win_rate']) * 100.0:5.1f}%  "
+                f"{int(row['games']):5d}  {opps_s}"
+            )
+        return "\n".join(lines) + "\n"
+
     def _save_state(self) -> None:
-        payload = {
+        payload: Dict[str, object] = {
             "last_eval_step": self.last_eval_step,
             "eval_count": self.eval_count,
             "last_mirrored_op_step": self.last_mirrored_op_step,
-            "ladder": self.ladder.to_dict(),
+            "mode": {
+                "benchmark_pool": str(self.benchmark_pool.pool_path) if self.benchmark_pool is not None else None,
+                "enable_self_play_elo": self.enable_self_play_elo,
+            },
+            "benchmark": {
+                "pool_path": str(self.benchmark_pool.pool_path) if self.benchmark_pool is not None else None,
+                "last_elo": self.benchmark_last_elo,
+                "best_elo": self.benchmark_best_elo if math.isfinite(self.benchmark_best_elo) else None,
+                "best_step": self.benchmark_best_step,
+                "history": self.benchmark_history,
+            },
+            "ladder": self.ladder.to_dict() if self.ladder is not None else None,
         }
         tmp = self.state_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, indent=2))
         os.replace(tmp, self.state_path)
-        self.leaderboard_path.write_text(self.ladder.format_leaderboard() + "\n")
+        if self.ladder is not None:
+            self.leaderboard_path.write_text(self.ladder.format_leaderboard() + "\n")
+        if self.benchmark_pool is not None:
+            self.benchmark_history_path.write_text(self._format_benchmark_history())
 
     def _get_sgf_metrics(self, iteration: int) -> Tuple[Optional[float], Dict[str, float]]:
         if iteration <= 0:
@@ -567,117 +693,489 @@ class MiniZeroEloDaemon:
             self._save_state()
         return sp_iters, op_rows
 
-    def _get_player(self, slot: str, model_pt: Path):
-        if self.simulations <= 0:
+    def _snapshot_checkpoint(self, ckpt_path: Path, snap_dir: Path) -> Path:
+        """Copy checkpoint after waiting briefly for its size to stabilize (avoids mid-write reads)."""
+        prev_size = -1
+        for _ in range(10):
+            cur_size = ckpt_path.stat().st_size if ckpt_path.is_file() else -1
+            if cur_size > 0 and cur_size == prev_size:
+                break
+            prev_size = cur_size
+            time.sleep(0.15)
+        snap_pt = snap_dir / ckpt_path.name
+        shutil.copy2(ckpt_path, snap_pt)
+        return snap_pt
+
+    def _get_player(
+        self,
+        slot: str,
+        model_pt: Path,
+        cfg_path: Optional[Path] = None,
+        simulations: Optional[int] = None,
+    ):
+        sims = self.simulations if simulations is None else int(simulations)
+        cfg = (self.cfg_path if cfg_path is None else cfg_path).resolve()
+        if sims <= 0:
             return "policy", MiniZeroPolicyPlayer(model_pt, gpu_id=self.gpu_id)
         if slot == "cand":
             if self._cand_console is None:
-                self._cand_console = MiniZeroConsolePlayer(model_pt, self.cfg_path, self.simulations, gpu_id=self.gpu_id)
+                self._cand_console = MiniZeroConsolePlayer(model_pt, cfg, sims, gpu_id=self.gpu_id)
             else:
-                self._cand_console.load_model(model_pt)
+                try:
+                    self._cand_console.load_model(model_pt)
+                except RuntimeError:
+                    # Recover cleanly if console exited on a transient load error
+                    self._cand_console.close()
+                    self._cand_console = MiniZeroConsolePlayer(model_pt, cfg, sims, gpu_id=self.gpu_id)
             return "console", self._cand_console
         else:
-            if self._opp_console is None:
-                self._opp_console = MiniZeroConsolePlayer(model_pt, self.cfg_path, self.simulations, gpu_id=self.gpu_id)
+            key = (str(cfg), sims)
+            entry = self._opp_consoles.get(key)
+            if entry is None:
+                player = MiniZeroConsolePlayer(model_pt, cfg, sims, gpu_id=self.gpu_id)
+                self._opp_consoles[key] = (player, str(model_pt))
+                return "console", player
+            player, loaded_pt = entry
+            if loaded_pt != str(model_pt):
+                try:
+                    player.load_model(model_pt)
+                except RuntimeError:
+                    player.close()
+                    player = MiniZeroConsolePlayer(model_pt, cfg, sims, gpu_id=self.gpu_id)
+                self._opp_consoles[key] = (player, str(model_pt))
+            return "console", player
+
+    def _play_benchmark_rung(
+        self,
+        step: int,
+        rung: BenchmarkRung,
+        num_pairs: int,
+        cand_kind: str,
+        cand_obj,
+        candidate_id: str,
+    ) -> Dict[str, object]:
+        assert self.benchmark_pool is not None
+        seeds = self.benchmark_pool.seeds_for_rung(rung.rung_id, num_pairs)
+        if rung.kind == "bot":
+            bot_name = rung.bot_type or rung.rung_id.replace("bot:", "")
+            opp_obj = make_bot(bot_name) if bot_name not in ("random", "pass") else None
+            res = play_paired_match(
+                self.env, seeds, cand_kind, cand_obj, candidate_id, "bot", opp_obj, bot_name,
+                tracker=self._behavior_tracker,
+            )
+        else:
+            opp_pt = rung.resolved_model_path(self.benchmark_pool.pool_dir)
+            opp_cfg = rung.resolved_cfg_path(self.benchmark_pool.pool_dir)
+            assert opp_pt is not None and opp_pt.is_file(), f"Missing frozen rung model: {opp_pt}"
+            assert opp_cfg is not None and opp_cfg.is_file(), f"Missing frozen rung cfg: {opp_cfg}"
+            opp_kind, opp_obj = self._get_player("opp", opp_pt, cfg_path=opp_cfg, simulations=rung.simulations)
+            res = play_paired_match(
+                self.env, seeds, cand_kind, cand_obj, candidate_id, opp_kind, opp_obj, rung.rung_id,
+                tracker=self._behavior_tracker,
+            )
+        w, d, l = int(res["wins_a"]), int(res["draws"]), int(res["losses_a"])
+        wr = (w + 0.5 * d) / max(1, w + d + l)
+        print(
+            f"  [bench iter {step}] vs {rung.rung_id:20s} (Elo {rung.elo:6.1f}): "
+            f"{w}W/{d}D/{l}L ({wr * 100:5.1f}%)",
+            flush=True,
+        )
+        return res
+
+    def _evaluate_benchmark_pool(
+        self,
+        step: int,
+        envsteps: int,
+        snap_pt: Path,
+        cand_kind: str,
+        cand_obj,
+        candidate_id: str,
+        random_res_accum: Dict[str, int],
+        random_behavior_pools: Dict[str, List[float]],
+    ) -> Tuple[float, float, Dict[str, float]]:
+        assert self.benchmark_pool is not None
+        t0 = time.perf_counter()
+        num_pairs = max(1, self.games_per_opponent // 2)
+        initial_rungs = self.benchmark_pool.select_opponents(self.benchmark_last_elo, k=self.opponents_per_eval)
+
+        played_ids: set = set()
+        bt_inputs: List[Tuple[float, int, int, int]] = []
+        opp_summaries: List[Dict[str, object]] = []
+        bot_win_rates: Dict[str, float] = {}
+        score_vs_top: Optional[float] = None
+        score_vs_anchor: Optional[float] = None
+
+        tot_wins = tot_draws = tot_losses = tot_steps = 0
+        tot_p1_score = 0.0
+        tot_p1_games = 0
+        tot_wins_as_p1 = tot_draws_as_p1 = tot_games_as_p1 = 0
+        tot_wins_as_p2 = tot_draws_as_p2 = tot_games_as_p2 = 0
+        elo_behavior_pools: Dict[str, List[float]] = {}
+
+        def _record_rung_result(rung: BenchmarkRung, res: Dict[str, object]) -> None:
+            nonlocal tot_wins, tot_draws, tot_losses, tot_steps
+            nonlocal tot_p1_score, tot_p1_games
+            nonlocal tot_wins_as_p1, tot_draws_as_p1, tot_games_as_p1
+            nonlocal tot_wins_as_p2, tot_draws_as_p2, tot_games_as_p2
+            nonlocal score_vs_top, score_vs_anchor
+
+            w, d, l = int(res["wins_a"]), int(res["draws"]), int(res["losses_a"])
+            n = w + d + l
+            wr = (w + 0.5 * d) / max(1, n)
+            played_ids.add(rung.rung_id)
+            bt_inputs.append((rung.elo, w, d, l))
+            opp_summaries.append({"rung_id": rung.rung_id, "elo": rung.elo, "wins": w, "draws": d, "losses": l})
+
+            tot_wins += w
+            tot_draws += d
+            tot_losses += l
+            tot_steps += int(res["total_steps"])
+            tot_p1_score += float(res["p1_score"])
+            tot_p1_games += int(res["p1_games"])
+            tot_wins_as_p1 += int(res["wins_a_p1"])
+            tot_draws_as_p1 += int(res["draws_a_p1"])
+            tot_games_as_p1 += int(res["games_a_p1"])
+            tot_wins_as_p2 += int(res["wins_a_p2"])
+            tot_draws_as_p2 += int(res["draws_a_p2"])
+            tot_games_as_p2 += int(res["games_a_p2"])
+            for bk, bvals in res["behavior_a"].items():
+                elo_behavior_pools.setdefault(bk, []).extend(bvals)
+
+            if rung.kind == "bot":
+                bname = rung.bot_type or rung.rung_id.replace("bot:", "")
+                bot_win_rates[bname] = wr
+                if bname == "random":
+                    for k in random_res_accum:
+                        random_res_accum[k] += int(res[k])
+                    for bk, bvals in res["behavior_a"].items():
+                        random_behavior_pools.setdefault(bk, []).extend(bvals)
+            if rung.rung_id == self.benchmark_pool.top_rung.rung_id:
+                score_vs_top = wr
+            if rung.rung_id == self.benchmark_pool.anchor_id:
+                score_vs_anchor = wr
+
+        for rung in initial_rungs:
+            _record_rung_result(rung, self._play_benchmark_rung(step, rung, num_pairs, cand_kind, cand_obj, candidate_id))
+
+        # Smart bracket expansion: if candidate crushed (>=90%) or got crushed (<=10%) by its
+        # initial bracket (e.g., rapid early jump from iter 0 -> iter 3000), step up/down immediately.
+        init_n = tot_wins + tot_draws + tot_losses
+        init_wr = (tot_wins + 0.5 * tot_draws) / max(1, init_n)
+        if init_wr >= 0.90:
+            extra_rungs = self.benchmark_pool.select_expansion_opponents(played_ids, direction=+1, max_extra=2)
+            for rung in extra_rungs:
+                _record_rung_result(rung, self._play_benchmark_rung(step, rung, num_pairs, cand_kind, cand_obj, candidate_id))
+        elif init_wr <= 0.10:
+            extra_rungs = self.benchmark_pool.select_expansion_opponents(played_ids, direction=-1, max_extra=2)
+            for rung in extra_rungs:
+                _record_rung_result(rung, self._play_benchmark_rung(step, rung, num_pairs, cand_kind, cand_obj, candidate_id))
+
+        cand_elo, cand_std = fit_1d_elo_against_fixed_rungs(bt_inputs)
+        self.benchmark_last_elo = cand_elo
+        is_new_best = (not math.isfinite(self.benchmark_best_elo)) or (cand_elo >= self.benchmark_best_elo)
+        if is_new_best:
+            self.benchmark_best_elo = cand_elo
+            self.benchmark_best_step = step
+            shutil.copy2(snap_pt, self.best_ckpt_path)
+
+        n_games = tot_wins + tot_draws + tot_losses
+        overall_wr = (tot_wins + 0.5 * tot_draws) / max(1, n_games)
+        avg_ep_len = tot_steps / max(1, n_games)
+        p1_wr = tot_p1_score / max(1, tot_p1_games)
+        elapsed = time.perf_counter() - t0
+
+        self.benchmark_history.append({
+            "step": step,
+            "envsteps": envsteps,
+            "elo": round(cand_elo, 2),
+            "elo_std": round(cand_std, 2),
+            "best_elo": round(self.benchmark_best_elo, 2),
+            "win_rate": round(overall_wr, 4),
+            "games": n_games,
+            "opponents": opp_summaries,
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        })
+
+        scalars: Dict[str, float] = {
+            "rating": cand_elo,
+            "rating_std": cand_std if math.isfinite(cand_std) else 0.0,
+            "best_rating": self.benchmark_best_elo,
+            "top_rung_rating": self.benchmark_pool.top_rung.elo,
+            "win_rate_overall": overall_wr,
+            "avg_episode_length": avg_ep_len,
+            "p1_win_rate": p1_wr,
+            "benchmark_rungs": float(len(self.benchmark_pool.rungs)),
+            "games_played": float(n_games),
+            "eval_time_sec": elapsed,
+        }
+        if score_vs_top is not None:
+            scalars["win_rate_vs_top_rung"] = score_vs_top
+        if score_vs_anchor is not None:
+            scalars["win_rate_vs_anchor"] = score_vs_anchor
+        for bname, bwr in bot_win_rates.items():
+            scalars[f"win_rate_vs_bot_{bname}"] = bwr
+        for bk, bvals in sorted(elo_behavior_pools.items()):
+            if bvals:
+                mean_val = float(sum(bvals) / len(bvals))
+                if math.isfinite(mean_val):
+                    scalars[f"behavior_{bk}"] = mean_val
+        if tot_games_as_p1 > 0 and tot_games_as_p2 > 0:
+            wr_p1 = (tot_wins_as_p1 + 0.5 * tot_draws_as_p1) / tot_games_as_p1
+            wr_p2 = (tot_wins_as_p2 + 0.5 * tot_draws_as_p2) / tot_games_as_p2
+            scalars["behavior_p1_minus_p2_win_rate"] = float(wr_p1 - wr_p2)
+
+        return cand_elo, cand_std, scalars
+
+    def _evaluate_self_play_ladder(
+        self,
+        step: int,
+        envsteps: int,
+        snap_pt: Path,
+        cand_kind: str,
+        cand_obj,
+        candidate_id: str,
+        random_res_accum: Dict[str, int],
+        random_behavior_pools: Dict[str, List[float]],
+        is_primary: bool,
+    ) -> Tuple[float, float, float, str, Dict[str, float]]:
+        assert self.ladder is not None
+        t0 = time.perf_counter()
+        opponents = self.ladder.select_opponents(candidate_id)
+        champ_before = self.ladder.get_champion()
+        champ_before_id = champ_before.player_id if champ_before is not None else None
+
+        num_pairs = max(1, self.games_per_opponent // 2)
+        seed_base = self.base_seed + self.eval_count * 1000
+        new_matches: List[MatchRecord] = []
+        bot_win_rates: Dict[str, float] = {}
+        score_vs_champ: Optional[float] = None
+        score_vs_anchor: Optional[float] = None
+
+        tot_wins = tot_draws = tot_losses = tot_steps = 0
+        tot_p1_score = 0.0
+        tot_p1_games = 0
+        tot_wins_as_p1 = tot_draws_as_p1 = tot_games_as_p1 = 0
+        tot_wins_as_p2 = tot_draws_as_p2 = tot_games_as_p2 = 0
+        elo_behavior_pools: Dict[str, List[float]] = {}
+
+        for opp_idx, opp in enumerate(opponents):
+            seeds = list(range(seed_base + opp_idx * num_pairs, seed_base + (opp_idx + 1) * num_pairs))
+            if opp.kind == "bot":
+                bot_name = opp.bot_type or opp.player_id.replace("bot:", "")
+                opp_obj = make_bot(bot_name) if bot_name not in ("random", "pass") else None
+                res = play_paired_match(
+                    self.env, seeds, cand_kind, cand_obj, candidate_id, "bot", opp_obj, bot_name,
+                    tracker=self._behavior_tracker,
+                )
             else:
-                self._opp_console.load_model(model_pt)
-            return "console", self._opp_console
+                assert opp.ckpt_path is not None and Path(opp.ckpt_path).is_file(), f"Missing rung {opp.ckpt_path}"
+                opp_cfg = Path(opp.config_path) if opp.config_path else self.cfg_path
+                opp_kind, opp_obj = self._get_player("opp", Path(opp.ckpt_path), cfg_path=opp_cfg)
+                res = play_paired_match(
+                    self.env, seeds, cand_kind, cand_obj, candidate_id, opp_kind, opp_obj, opp.player_id,
+                    tracker=self._behavior_tracker,
+                )
+
+            rec = MatchRecord(
+                player_a=candidate_id,
+                player_b=opp.player_id,
+                wins_a=int(res["wins_a"]),
+                draws=int(res["draws"]),
+                losses_a=int(res["losses_a"]),
+                metadata={"train_iter": step, "envstep": envsteps},
+            )
+            new_matches.append(rec)
+
+            tot_wins += int(res["wins_a"])
+            tot_draws += int(res["draws"])
+            tot_losses += int(res["losses_a"])
+            tot_steps += int(res["total_steps"])
+            tot_p1_score += float(res["p1_score"])
+            tot_p1_games += int(res["p1_games"])
+            tot_wins_as_p1 += int(res["wins_a_p1"])
+            tot_draws_as_p1 += int(res["draws_a_p1"])
+            tot_games_as_p1 += int(res["games_a_p1"])
+            tot_wins_as_p2 += int(res["wins_a_p2"])
+            tot_draws_as_p2 += int(res["draws_a_p2"])
+            tot_games_as_p2 += int(res["games_a_p2"])
+            for bk, bvals in res["behavior_a"].items():
+                elo_behavior_pools.setdefault(bk, []).extend(bvals)
+
+            wr = rec.win_rate_a
+            if opp.kind == "bot":
+                bot_name = opp.bot_type or opp.player_id.replace("bot:", "")
+                bot_win_rates[bot_name] = wr
+                if bot_name == "random":
+                    for k in random_res_accum:
+                        random_res_accum[k] += int(res[k])
+                    for bk, bvals in res["behavior_a"].items():
+                        random_behavior_pools.setdefault(bk, []).extend(bvals)
+            if champ_before_id is not None and opp.player_id == champ_before_id:
+                score_vs_champ = wr
+            if opp.player_id == self.ladder.anchor_id:
+                score_vs_anchor = wr
+
+            print(
+                f"  [self iter {step}] vs {opp.player_id:16s}: {rec.wins_a}W/{rec.draws}D/{rec.losses_a}L ({wr * 100:5.1f}%)",
+                flush=True,
+            )
+
+        est_map = self.ladder.fit_with_candidate(candidate_id, new_matches, ignore_existing_matches=True)
+        cand_est = est_map[candidate_id]
+        cand_elo = float(cand_est.elo)
+        cand_std = float(cand_est.elo_std)
+
+        existing_ckpts = [p for p in self.ladder.active_checkpoint_rungs() if p.player_id != candidate_id]
+        if not existing_ckpts:
+            promoted, reason = True, "first_checkpoint_seed"
+        else:
+            champ_elo_post = max(float(est_map[p.player_id].elo) for p in existing_ckpts)
+            if (
+                math.isfinite(cand_elo)
+                and cand_elo >= champ_elo_post + self.ladder.promotion_elo_margin
+                and (score_vs_champ is None or score_vs_champ >= 0.5)
+            ):
+                promoted, reason = True, f"elo_margin (+{cand_elo - champ_elo_post:.1f})"
+            elif (
+                math.isfinite(cand_elo)
+                and score_vs_champ is not None
+                and score_vs_champ >= self.ladder.promotion_win_rate
+                and cand_elo > champ_elo_post
+            ):
+                promoted, reason = True, f"beat_champion ({score_vs_champ:.1%})"
+            else:
+                promoted, reason = False, "below_promotion_threshold"
+
+        if promoted:
+            rung_path = self.rungs_dir / f"rung_iter_{step}.pt"
+            shutil.copy2(snap_pt, rung_path)
+            self.ladder.register_player(
+                PlayerEntry(
+                    player_id=candidate_id,
+                    kind="checkpoint",
+                    ckpt_path=str(rung_path),
+                    config_path=str(self.cfg_path),
+                    train_iter=step,
+                    envstep=envsteps,
+                    active=True,
+                )
+            )
+            for m in new_matches:
+                self.ladder.record_match(m.player_a, m.player_b, m.wins_a, m.draws, m.losses_a, m.metadata)
+            self.ladder.fit_ratings()
+            self.ladder.last_candidate_elo = float(self.ladder.get_elo(candidate_id))
+            self.ladder.evals_since_promotion = 0
+
+            cand_elo = float(self.ladder.estimates[candidate_id].elo)
+            cand_std = float(self.ladder.estimates[candidate_id].elo_std)
+
+            if self.ladder.best_player_id is None or cand_elo >= self.ladder.best_elo:
+                self.ladder.best_elo = cand_elo
+                self.ladder.best_player_id = candidate_id
+                shutil.copy2(snap_pt, self.best_ckpt_path if is_primary else self.self_best_ckpt_path)
+
+            protected = {candidate_id}
+            if self.ladder.best_player_id is not None:
+                protected.add(self.ladder.best_player_id)
+            self.ladder.prune_if_needed(protected_ids=protected)
+        else:
+            self.ladder.estimate_candidate(
+                candidate_id,
+                new_matches,
+                update_last_candidate_elo=True,
+                record_history=True,
+            )
+            self.ladder.evals_since_promotion += 1
+
+        champ_after = self.ladder.get_champion()
+        champ_rating = self.ladder.get_elo(champ_after.player_id) if champ_after is not None else cand_elo
+        best_rating = self.ladder.best_elo if math.isfinite(self.ladder.best_elo) else cand_elo
+
+        n_games = tot_wins + tot_draws + tot_losses
+        overall_wr = (tot_wins + 0.5 * tot_draws) / max(1, n_games)
+        avg_ep_len = tot_steps / max(1, n_games)
+        p1_wr = tot_p1_score / max(1, tot_p1_games)
+        elapsed = time.perf_counter() - t0
+
+        prefix = "" if is_primary else "self_"
+        scalars: Dict[str, float] = {
+            f"{prefix}rating": cand_elo,
+            f"{prefix}rating_std": cand_std if math.isfinite(cand_std) else 0.0,
+            f"{prefix}best_rating": best_rating,
+            f"{prefix}champion_rating": champ_rating,
+            f"{prefix}win_rate_overall": overall_wr,
+            f"{prefix}promoted": 1.0 if promoted else 0.0,
+            f"{prefix}checkpoint_rungs": float(len(self.ladder.active_checkpoint_rungs())),
+            f"{prefix}ladder_size": float(len(self.ladder.active_rungs())),
+            f"{prefix}games_played": float(n_games),
+            f"{prefix}eval_time_sec": elapsed,
+        }
+        if is_primary:
+            scalars["avg_episode_length"] = avg_ep_len
+            scalars["p1_win_rate"] = p1_wr
+            if score_vs_champ is not None:
+                scalars["win_rate_vs_champion"] = score_vs_champ
+            if score_vs_anchor is not None:
+                scalars["win_rate_vs_anchor"] = score_vs_anchor
+            for bname, bwr in bot_win_rates.items():
+                scalars[f"win_rate_vs_bot_{bname}"] = bwr
+            for bk, bvals in sorted(elo_behavior_pools.items()):
+                if bvals:
+                    mean_val = float(sum(bvals) / len(bvals))
+                    if math.isfinite(mean_val):
+                        scalars[f"behavior_{bk}"] = mean_val
+            if tot_games_as_p1 > 0 and tot_games_as_p2 > 0:
+                wr_p1 = (tot_wins_as_p1 + 0.5 * tot_draws_as_p1) / tot_games_as_p1
+                wr_p2 = (tot_wins_as_p2 + 0.5 * tot_draws_as_p2) / tot_games_as_p2
+                scalars["behavior_p1_minus_p2_win_rate"] = float(wr_p1 - wr_p2)
+
+        return cand_elo, cand_std, (1.0 if promoted else 0.0), reason, scalars
 
     def evaluate_checkpoint(self, step: int, ckpt_path: Path, envsteps: int) -> Dict[str, float]:
         t0 = time.perf_counter()
         candidate_id = f"ckpt_iter_{step}"
         snap_dir = Path(tempfile.mkdtemp(prefix=f"mz_elo_snap_{step}_"))
-        snap_pt = snap_dir / ckpt_path.name
-        shutil.copy2(ckpt_path, snap_pt)
+        snap_pt = self._snapshot_checkpoint(ckpt_path, snap_dir)
 
         try:
             cand_kind, cand_obj = self._get_player("cand", snap_pt)
-            opponents = self.ladder.select_opponents(candidate_id)
-            champ_before = self.ladder.get_champion()
-            champ_before_id = champ_before.player_id if champ_before is not None else None
-
-            num_pairs = max(1, self.games_per_opponent // 2)
-            seed_base = self.base_seed + self.eval_count * 1000
-            new_matches: List[MatchRecord] = []
-            bot_win_rates: Dict[str, float] = {}
-            score_vs_champ: Optional[float] = None
-            score_vs_anchor: Optional[float] = None
-
-            tot_wins = tot_draws = tot_losses = tot_steps = 0
-            tot_p1_score = 0.0
-            tot_p1_games = 0
-            tot_wins_as_p1 = tot_draws_as_p1 = tot_games_as_p1 = 0
-            tot_wins_as_p2 = tot_draws_as_p2 = tot_games_as_p2 = 0
-            elo_behavior_pools: Dict[str, List[float]] = {}
             random_behavior_pools: Dict[str, List[float]] = {}
             random_res_accum = {"wins_a": 0, "draws": 0, "losses_a": 0, "games": 0, "total_steps": 0}
+            scalars: Dict[str, float] = {}
 
-            for opp_idx, opp in enumerate(opponents):
-                seeds = list(range(seed_base + opp_idx * num_pairs, seed_base + (opp_idx + 1) * num_pairs))
-                if opp.kind == "bot":
-                    bot_name = opp.bot_type or opp.player_id.replace("bot:", "")
-                    opp_obj = make_bot(bot_name) if bot_name not in ("random", "pass") else None
-                    res = play_paired_match(
-                        self.env, seeds, cand_kind, cand_obj, candidate_id, "bot", opp_obj, bot_name,
-                        tracker=self._behavior_tracker,
-                    )
-                else:
-                    assert opp.ckpt_path is not None and Path(opp.ckpt_path).is_file(), f"Missing rung {opp.ckpt_path}"
-                    opp_kind, opp_obj = self._get_player("opp", Path(opp.ckpt_path))
-                    res = play_paired_match(
-                        self.env, seeds, cand_kind, cand_obj, candidate_id, opp_kind, opp_obj, opp.player_id,
-                        tracker=self._behavior_tracker,
-                    )
+            primary_elo = 0.0
+            primary_std = 0.0
+            self_elo: Optional[float] = None
+            promoted_flag = 0.0
+            promo_reason = "n/a"
 
-                rec = MatchRecord(
-                    player_a=candidate_id,
-                    player_b=opp.player_id,
-                    wins_a=int(res["wins_a"]),
-                    draws=int(res["draws"]),
-                    losses_a=int(res["losses_a"]),
-                    metadata={"train_iter": step, "envstep": envsteps},
+            if self.benchmark_pool is not None:
+                primary_elo, primary_std, bench_scalars = self._evaluate_benchmark_pool(
+                    step, envsteps, snap_pt, cand_kind, cand_obj, candidate_id,
+                    random_res_accum, random_behavior_pools,
                 )
-                new_matches.append(rec)
+                scalars.update(bench_scalars)
 
-                tot_wins += int(res["wins_a"])
-                tot_draws += int(res["draws"])
-                tot_losses += int(res["losses_a"])
-                tot_steps += int(res["total_steps"])
-                tot_p1_score += float(res["p1_score"])
-                tot_p1_games += int(res["p1_games"])
-                tot_wins_as_p1 += int(res["wins_a_p1"])
-                tot_draws_as_p1 += int(res["draws_a_p1"])
-                tot_games_as_p1 += int(res["games_a_p1"])
-                tot_wins_as_p2 += int(res["wins_a_p2"])
-                tot_draws_as_p2 += int(res["draws_a_p2"])
-                tot_games_as_p2 += int(res["games_a_p2"])
-                for bk, bvals in res["behavior_a"].items():
-                    elo_behavior_pools.setdefault(bk, []).extend(bvals)
-
-                wr = rec.win_rate_a
-                if opp.kind == "bot":
-                    bot_name = opp.bot_type or opp.player_id.replace("bot:", "")
-                    bot_win_rates[bot_name] = wr
-                    if bot_name == "random":
-                        for k in random_res_accum:
-                            random_res_accum[k] += int(res[k])
-                        for bk, bvals in res["behavior_a"].items():
-                            random_behavior_pools.setdefault(bk, []).extend(bvals)
-                if champ_before_id is not None and opp.player_id == champ_before_id:
-                    score_vs_champ = wr
-                if opp.player_id == self.ladder.anchor_id:
-                    score_vs_anchor = wr
-
-                print(
-                    f"  [iter {step}] vs {opp.player_id:16s}: {rec.wins_a}W/{rec.draws}D/{rec.losses_a}L ({wr*100:5.1f}%)",
-                    flush=True,
+            if self.enable_self_play_elo:
+                is_primary = self.benchmark_pool is None
+                s_elo, s_std, promoted_flag, promo_reason, self_scalars = self._evaluate_self_play_ladder(
+                    step, envsteps, snap_pt, cand_kind, cand_obj, candidate_id,
+                    random_res_accum, random_behavior_pools, is_primary=is_primary,
                 )
+                scalars.update(self_scalars)
+                self_elo = s_elo
+                if is_primary:
+                    primary_elo, primary_std = s_elo, s_std
 
             # Top up standalone bot:random eval to eval_random_games (matching LightZero evaluator_iter/*)
             extra_rand_games = max(0, self.eval_random_games - random_res_accum["games"])
             if extra_rand_games > 0:
                 extra_pairs = max(1, (extra_rand_games + 1) // 2)
-                rand_seeds = list(range(seed_base + 500, seed_base + 500 + extra_pairs))
+                if self.benchmark_pool is not None:
+                    rand_seeds = self.benchmark_pool.seeds_for_rung("bot:random", extra_pairs)
+                else:
+                    seed_base = self.base_seed + self.eval_count * 1000
+                    rand_seeds = list(range(seed_base + 500, seed_base + 500 + extra_pairs))
                 rres = play_paired_match(
                     self.env, rand_seeds, cand_kind, cand_obj, candidate_id, "bot", None, "random",
                     tracker=self._behavior_tracker,
@@ -686,85 +1184,6 @@ class MiniZeroEloDaemon:
                     random_res_accum[k] += int(rres[k])
                 for bk, bvals in rres["behavior_a"].items():
                     random_behavior_pools.setdefault(bk, []).extend(bvals)
-
-            # Joint Bradley-Terry fit with transient candidate
-            est_map = self.ladder.fit_with_candidate(candidate_id, new_matches, ignore_existing_matches=True)
-            cand_est = est_map[candidate_id]
-            cand_elo = float(cand_est.elo)
-            cand_std = float(cand_est.elo_std)
-
-            # Promotion check (exact EloLadder hybrid rule using post-refit champion Elo)
-            existing_ckpts = [p for p in self.ladder.active_checkpoint_rungs() if p.player_id != candidate_id]
-            if not existing_ckpts:
-                promoted, reason = True, "first_checkpoint_seed"
-            else:
-                champ_elo_post = max(float(est_map[p.player_id].elo) for p in existing_ckpts)
-                if (
-                    math.isfinite(cand_elo)
-                    and cand_elo >= champ_elo_post + self.ladder.promotion_elo_margin
-                    and (score_vs_champ is None or score_vs_champ >= 0.5)
-                ):
-                    promoted, reason = True, f"elo_margin (+{cand_elo - champ_elo_post:.1f})"
-                elif (
-                    math.isfinite(cand_elo)
-                    and score_vs_champ is not None
-                    and score_vs_champ >= self.ladder.promotion_win_rate
-                    and cand_elo > champ_elo_post
-                ):
-                    promoted, reason = True, f"beat_champion ({score_vs_champ:.1%})"
-                else:
-                    promoted, reason = False, "below_promotion_threshold"
-
-            if promoted:
-                rung_path = self.rungs_dir / f"rung_iter_{step}.pt"
-                shutil.copy2(snap_pt, rung_path)
-                self.ladder.register_player(
-                    PlayerEntry(
-                        player_id=candidate_id,
-                        kind="checkpoint",
-                        ckpt_path=str(rung_path),
-                        config_path=str(self.cfg_path),
-                        train_iter=step,
-                        envstep=envsteps,
-                        active=True,
-                    )
-                )
-                for m in new_matches:
-                    self.ladder.record_match(m.player_a, m.player_b, m.wins_a, m.draws, m.losses_a, m.metadata)
-                self.ladder.fit_ratings()
-                self.ladder.last_candidate_elo = float(self.ladder.get_elo(candidate_id))
-                self.ladder.evals_since_promotion = 0
-
-                cand_elo = float(self.ladder.estimates[candidate_id].elo)
-                cand_std = float(self.ladder.estimates[candidate_id].elo_std)
-
-                if self.ladder.best_player_id is None or cand_elo >= self.ladder.best_elo:
-                    self.ladder.best_elo = cand_elo
-                    self.ladder.best_player_id = candidate_id
-                    shutil.copy2(snap_pt, self.best_ckpt_path)
-
-                protected = {candidate_id}
-                if self.ladder.best_player_id is not None:
-                    protected.add(self.ladder.best_player_id)
-                self.ladder.prune_if_needed(protected_ids=protected)
-            else:
-                self.ladder.estimate_candidate(
-                    candidate_id,
-                    new_matches,
-                    update_last_candidate_elo=True,
-                    record_history=True,
-                )
-                self.ladder.evals_since_promotion += 1
-
-            champ_after = self.ladder.get_champion()
-            champ_rating = self.ladder.get_elo(champ_after.player_id) if champ_after is not None else cand_elo
-            best_rating = self.ladder.best_elo if math.isfinite(self.ladder.best_elo) else cand_elo
-
-            n_games = tot_wins + tot_draws + tot_losses
-            overall_wr = (tot_wins + 0.5 * tot_draws) / max(1, n_games)
-            avg_ep_len = tot_steps / max(1, n_games)
-            p1_wr = tot_p1_score / max(1, tot_p1_games)
-            elapsed = time.perf_counter() - t0
 
             # Log LightZero-compatible evaluator_iter/* & evaluator_step/* (vs bot:random)
             rn = max(1, random_res_accum["games"])
@@ -782,37 +1201,6 @@ class MiniZeroEloDaemon:
                         self.eval_tb.add_scalar(f"evaluator_step/behavior_{bk}", mean_val, envsteps)
             self.eval_tb.flush()
 
-            # Log LightZero-compatible elo_iter/* & elo_step/*
-            scalars = {
-                "rating": cand_elo,
-                "rating_std": cand_std if math.isfinite(cand_std) else 0.0,
-                "best_rating": best_rating,
-                "champion_rating": champ_rating,
-                "win_rate_overall": overall_wr,
-                "avg_episode_length": avg_ep_len,
-                "p1_win_rate": p1_wr,
-                "promoted": 1.0 if promoted else 0.0,
-                "checkpoint_rungs": float(len(self.ladder.active_checkpoint_rungs())),
-                "ladder_size": float(len(self.ladder.active_rungs())),
-                "games_played": float(n_games),
-                "eval_time_sec": elapsed,
-            }
-            if score_vs_champ is not None:
-                scalars["win_rate_vs_champion"] = score_vs_champ
-            if score_vs_anchor is not None:
-                scalars["win_rate_vs_anchor"] = score_vs_anchor
-            for bname, bwr in bot_win_rates.items():
-                scalars[f"win_rate_vs_bot_{bname}"] = bwr
-            for bk, bvals in sorted(elo_behavior_pools.items()):
-                if bvals:
-                    mean_val = float(sum(bvals) / len(bvals))
-                    if math.isfinite(mean_val):
-                        scalars[f"behavior_{bk}"] = mean_val
-            if tot_games_as_p1 > 0 and tot_games_as_p2 > 0:
-                wr_p1 = (tot_wins_as_p1 + 0.5 * tot_draws_as_p1) / tot_games_as_p1
-                wr_p2 = (tot_wins_as_p2 + 0.5 * tot_draws_as_p2) / tot_games_as_p2
-                scalars["behavior_p1_minus_p2_win_rate"] = float(wr_p1 - wr_p2)
-
             for k, v in scalars.items():
                 self.elo_tb.add_scalar(f"elo_iter/{k}", float(v), step)
                 self.elo_tb.add_scalar(f"elo_step/{k}", float(v), envsteps)
@@ -822,13 +1210,26 @@ class MiniZeroEloDaemon:
             self.eval_count += 1
             self._save_state()
 
-            print(
-                f"[EloLadder] iter={step} envsteps={envsteps} | Elo={cand_elo:+.1f} ± {cand_std:.1f} "
-                f"(best={best_rating:+.1f}) | vs_random={rand_ret:+.3f} | "
-                f"promoted={promoted} ({reason}) | {elapsed:.1f}s",
-                flush=True,
-            )
-            return {"elo": cand_elo, "elo_std": cand_std, "eval_random_return": rand_ret, "promoted": float(promoted)}
+            elapsed = time.perf_counter() - t0
+            if self.benchmark_pool is not None:
+                self_part = f" | SelfElo={self_elo:+.1f} (promoted={bool(promoted_flag)})" if self_elo is not None else ""
+                print(
+                    f"[BenchElo] iter={step} envsteps={envsteps} | Elo={primary_elo:+.1f} ± {primary_std:.1f} "
+                    f"(best={self.benchmark_best_elo:+.1f}){self_part} | vs_random={rand_ret:+.3f} | {elapsed:.1f}s",
+                    flush=True,
+                )
+            else:
+                best_r = self.ladder.best_elo if (self.ladder is not None and math.isfinite(self.ladder.best_elo)) else primary_elo
+                print(
+                    f"[EloLadder] iter={step} envsteps={envsteps} | Elo={primary_elo:+.1f} ± {primary_std:.1f} "
+                    f"(best={best_r:+.1f}) | vs_random={rand_ret:+.3f} | "
+                    f"promoted={bool(promoted_flag)} ({promo_reason}) | {elapsed:.1f}s",
+                    flush=True,
+                )
+            out = {"elo": primary_elo, "elo_std": primary_std, "eval_random_return": rand_ret, "promoted": promoted_flag}
+            if self_elo is not None:
+                out["self_elo"] = self_elo
+            return out
         finally:
             shutil.rmtree(snap_dir, ignore_errors=True)
 
@@ -856,9 +1257,17 @@ class MiniZeroEloDaemon:
 
         signal.signal(signal.SIGINT, _handle_sig)
         signal.signal(signal.SIGTERM, _handle_sig)
+        mode_parts = []
+        if self.benchmark_pool is not None:
+            mode_parts.append(f"benchmark={self.benchmark_pool.pool_path.name}({len(self.benchmark_pool.rungs)} rungs)")
+        if self.enable_self_play_elo:
+            mode_parts.append("self_play=ON")
+        else:
+            mode_parts.append("self_play=OFF")
         print(
             f"[EloLadder] Watching {self.run_dir} (cfg={self.cfg_path.name}, sims={self.simulations}, "
-            f"gpu={self.gpu_id}, min_step_gap={self.min_step_gap})",
+            f"gpu={self.gpu_id}, min_step_gap={self.min_step_gap}, games={self.games_per_opponent}, "
+            f"{', '.join(mode_parts)})",
             flush=True,
         )
         try:
@@ -874,28 +1283,40 @@ class MiniZeroEloDaemon:
         if self._cand_console is not None:
             self._cand_console.close()
             self._cand_console = None
-        if self._opp_console is not None:
-            self._opp_console.close()
-            self._opp_console = None
+        for player, _ in self._opp_consoles.values():
+            player.close()
+        self._opp_consoles.clear()
         self.learner_tb.close()
         self.eval_tb.close()
         self.elo_tb.close()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Live Bradley-Terry Elo ladder + TB mirror for MiniZero Galcon")
+    parser = argparse.ArgumentParser(description="Live Bradley-Terry Elo evaluator + TB mirror for MiniZero Galcon")
     parser.add_argument("--run-dir", required=True, type=Path)
     parser.add_argument("--cfg", type=Path, default=None, help="Path to .cfg (auto-detected inside run-dir if omitted)")
     parser.add_argument("--simulations", type=int, default=50)
     parser.add_argument("--gpu", type=int, default=-1, help="GPU ID or -1 for CPU-only")
+    parser.add_argument(
+        "--benchmark-pool",
+        type=str,
+        default="auto",
+        help="Path to frozen benchmark_pool.json, 'auto' (default: use standard pool if present), or 'none' to disable",
+    )
+    parser.add_argument(
+        "--enable-self-play-elo",
+        action="store_true",
+        default=False,
+        help="Also run mutable self-play ladder (logged under elo_iter/self_rating when benchmark pool is active; off by default)",
+    )
     parser.add_argument("--anchor-bots", type=str, default="random,expand,sparky,waffleopt")
-    parser.add_argument("--games-per-opponent", type=int, default=8)
+    parser.add_argument("--games-per-opponent", type=int, default=16)
     parser.add_argument("--opponents-per-eval", type=int, default=4)
     parser.add_argument("--max-ladder-size", type=int, default=10)
     parser.add_argument("--promotion-win-rate", type=float, default=0.55)
     parser.add_argument("--promotion-elo-margin", type=float, default=50.0)
     parser.add_argument("--prior-draws", type=float, default=0.1)
-    parser.add_argument("--min-step-gap", type=int, default=1500)
+    parser.add_argument("--min-step-gap", type=int, default=3000)
     parser.add_argument("--eval-random-games", type=int, default=16)
     parser.add_argument("--poll-interval", type=float, default=15.0)
     parser.add_argument("--once", action="store_true", help="Evaluate once and exit")
@@ -919,6 +1340,8 @@ def main() -> None:
         if cfg_path is None:
             raise FileNotFoundError(f"No .cfg file found in {run_dir}")
 
+    pool_path = resolve_benchmark_pool_arg(args.benchmark_pool, cfg_path=cfg_path)
+    enable_self_play = bool(args.enable_self_play_elo) or (pool_path is None)
     anchors = [b.strip() for b in args.anchor_bots.split(",") if b.strip()]
     daemon = MiniZeroEloDaemon(
         run_dir=run_dir,
@@ -935,6 +1358,8 @@ def main() -> None:
         min_step_gap=args.min_step_gap,
         eval_random_games=args.eval_random_games,
         poll_interval=args.poll_interval,
+        benchmark_pool_path=pool_path,
+        enable_self_play_elo=enable_self_play,
     )
     if args.mirror_only:
         try:
