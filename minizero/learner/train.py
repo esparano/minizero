@@ -51,18 +51,33 @@ class MinizeroDadaLoader:
             if len(self.data_list) > py.get_zero_replay_buffer():
                 self.data_list.pop(0)
 
+    @staticmethod
+    def _to_device(array, shape, device):
+        is_cuda = (isinstance(device, torch.device) and device.type == "cuda") or (isinstance(device, str) and device.startswith("cuda"))
+        if is_cuda:
+            # Copy directly to GPU without per-step pin_memory() (avoids WSL2 WDDM cudaHostAlloc overhead
+            # on 4+ MB policy batches while keeping the copy completed before the next in-place sample_data).
+            return torch.from_numpy(array).view(*shape).to(device)
+        return torch.from_numpy(array.copy()).view(*shape).to(device)
+
     def sample_data(self, device='cpu'):
         self.data_loader.sample_data(self.features, self.action_features, self.policy, self.value, self.reward, self.loss_scale, self.sampled_index)
-        features = torch.FloatTensor(self.features).view(py.get_batch_size(), py.get_nn_num_input_channels(), py.get_nn_input_channel_height(), py.get_nn_input_channel_width()).to(device)
-        action_features = None if self.action_features is None else torch.FloatTensor(self.action_features).view(py.get_batch_size(),
-                                                                                                                 -1,
-                                                                                                                 py.get_nn_num_action_feature_channels(),
-                                                                                                                 py.get_nn_hidden_channel_height(),
-                                                                                                                 py.get_nn_hidden_channel_width()).to(device)
-        policy = torch.FloatTensor(self.policy).view(py.get_batch_size(), -1, py.get_nn_action_size()).to(device)
-        value = torch.FloatTensor(self.value).view(py.get_batch_size(), -1, py.get_nn_discrete_value_size()).to(device)
-        reward = None if self.reward is None else torch.FloatTensor(self.reward).view(py.get_batch_size(), -1, py.get_nn_discrete_value_size()).to(device)
-        loss_scale = torch.FloatTensor(self.loss_scale / np.amax(self.loss_scale)).to(device)
+        bs = py.get_batch_size()
+        features = self._to_device(
+            self.features,
+            (bs, py.get_nn_num_input_channels(), py.get_nn_input_channel_height(), py.get_nn_input_channel_width()),
+            device,
+        )
+        action_features = None if self.action_features is None else self._to_device(
+            self.action_features,
+            (bs, -1, py.get_nn_num_action_feature_channels(), py.get_nn_hidden_channel_height(), py.get_nn_hidden_channel_width()),
+            device,
+        )
+        policy = self._to_device(self.policy, (bs, -1, py.get_nn_action_size()), device)
+        value = self._to_device(self.value, (bs, -1, py.get_nn_discrete_value_size()), device)
+        reward = None if self.reward is None else self._to_device(self.reward, (bs, -1, py.get_nn_discrete_value_size()), device)
+        scaled_loss = (self.loss_scale / np.amax(self.loss_scale)).astype(np.float32, copy=False)
+        loss_scale = self._to_device(scaled_loss, (bs,), device)
         sampled_index = self.sampled_index
 
         return features, action_features, policy, value, reward, loss_scale, sampled_index
@@ -147,7 +162,7 @@ def calculate_loss(network_output, label_policy, label_value, label_reward, loss
 
     # value
     if py.get_nn_discrete_value_size() == 1:
-        loss_value = (nn.functional.mse_loss(network_output["value"], label_value, reduction='none') * loss_scale).mean()
+        loss_value = (nn.functional.mse_loss(network_output["value"], label_value, reduction='none').squeeze(1) * loss_scale).mean()
     else:
         loss_value = -((label_value * nn.functional.log_softmax(network_output["value_logit"], dim=1)).sum(dim=1) * loss_scale).mean()
 
@@ -160,24 +175,44 @@ def calculate_loss(network_output, label_policy, label_value, label_reward, loss
 
 
 def add_training_info(training_info, key, value):
-    if key not in training_info:
-        training_info[key] = 0
-    training_info[key] += value
+    if isinstance(value, torch.Tensor):
+        val = value.detach().to(dtype=torch.float64)
+        if key not in training_info:
+            training_info[key] = val.clone()
+        else:
+            training_info[key] = training_info[key] + val
+    else:
+        if key not in training_info:
+            training_info[key] = 0.0
+        training_info[key] += value
+
+
+def materialize_training_info(training_info):
+    """Transfer all accumulated on-device metric tensors to Python floats in one batched sync."""
+    tensor_keys = [k for k, v in training_info.items() if isinstance(v, torch.Tensor)]
+    if not tensor_keys:
+        return dict(training_info)
+    values = torch.stack([training_info[k] for k in tensor_keys]).cpu().tolist()
+    result = dict(training_info)
+    for k, v in zip(tensor_keys, values):
+        result[k] = v
+    return result
 
 
 def calculate_accuracy(output, label, batch_size):
-    max_output = np.argmax(output.to('cpu').detach().numpy(), axis=1)
-    max_label = np.argmax(label.to('cpu').detach().numpy(), axis=1)
-    return (max_output == max_label).sum() / batch_size
+    with torch.no_grad():
+        max_output = output.detach().argmax(dim=1)
+        max_label = label.detach().argmax(dim=1)
+        return (max_output == max_label).to(dtype=torch.float64).sum() / float(batch_size)
 
 
 def calculate_policy_and_value_diagnostics(network_output, label_policy, label_value, is_scalar_value):
     with torch.no_grad():
-        log_probs = nn.functional.log_softmax(network_output["policy_logit"], dim=1)
+        log_probs = nn.functional.log_softmax(network_output["policy_logit"].detach(), dim=1)
         probs = log_probs.exp()
         policy_entropy = -(probs * log_probs).sum(dim=1).mean()
 
-        target_p = label_policy.clamp_min(0.0)
+        target_p = label_policy.detach().clamp_min(0.0)
         safe_target_log_p = torch.where(
             target_p > 0,
             torch.log(target_p.clamp_min(1e-12)),
@@ -187,25 +222,15 @@ def calculate_policy_and_value_diagnostics(network_output, label_policy, label_v
         policy_action0_prob = probs[:, 0].mean()
         target_action0_prob = target_p[:, 0].mean()
 
-        stat_tensors = [
-            policy_entropy.float(),
-            target_policy_entropy.float(),
-            policy_action0_prob.float(),
-            target_action0_prob.float(),
-        ]
+        result = {
+            "policy_entropy": policy_entropy.float(),
+            "target_policy_entropy": target_policy_entropy.float(),
+            "policy_action0_prob": policy_action0_prob.float(),
+            "target_action0_prob": target_action0_prob.float(),
+        }
         if is_scalar_value and "value" in network_output:
-            stat_tensors.append(network_output["value"].float().mean())
-            stat_tensors.append(label_value.float().mean())
-        stats = torch.stack(stat_tensors).cpu().tolist()
-    result = {
-        "policy_entropy": stats[0],
-        "target_policy_entropy": stats[1],
-        "policy_action0_prob": stats[2],
-        "target_action0_prob": stats[3],
-    }
-    if len(stats) == 6:
-        result["predicted_values"] = stats[4]
-        result["target_value"] = stats[5]
+            result["predicted_values"] = network_output["value"].detach().float().mean()
+            result["target_value"] = label_value.detach().float().mean()
     return result
 
 
@@ -230,11 +255,11 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
             loss_policy, loss_value, _ = calculate_loss(network_output, label_policy[:, 0], label_value[:, 0], None, loss_scale)
             loss = loss_policy + py.get_value_loss_scale() * loss_value
 
-            # record training info
-            add_training_info(training_info, 'loss_total', loss.item())
-            add_training_info(training_info, 'loss_policy', loss_policy.item())
+            # accumulate metrics as detached on-device scalars (synced once per display window)
+            add_training_info(training_info, 'loss_total', loss)
+            add_training_info(training_info, 'loss_policy', loss_policy)
             add_training_info(training_info, 'accuracy_policy', calculate_accuracy(network_output["policy_logit"], label_policy[:, 0], py.get_batch_size()))
-            add_training_info(training_info, 'loss_value', loss_value.item())
+            add_training_info(training_info, 'loss_value', loss_value)
             diag = calculate_policy_and_value_diagnostics(
                 network_output,
                 label_policy[:, 0],
@@ -245,11 +270,12 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
                 add_training_info(training_info, dk, dv)
         elif py.get_nn_type_name() == "muzero":
             network_output = model.network(features)
-            batch_values = network_output['value'].to('cpu').detach().numpy()
+            use_per = py.use_per()
+            batch_values = network_output['value'].to('cpu').detach().numpy() if use_per else None
             loss_step_policy, loss_step_value, loss_step_reward = calculate_loss(network_output, label_policy[:, 0], label_value[:, 0], None, loss_scale)
-            add_training_info(training_info, 'loss_policy_0', loss_step_policy.item())
+            add_training_info(training_info, 'loss_policy_0', loss_step_policy)
             add_training_info(training_info, 'accuracy_policy_0', calculate_accuracy(network_output["policy_logit"], label_policy[:, 0], py.get_batch_size()))
-            add_training_info(training_info, 'loss_value_0', loss_step_value.item())
+            add_training_info(training_info, 'loss_value_0', loss_step_value)
             diag = calculate_policy_and_value_diagnostics(
                 network_output,
                 label_policy[:, 0],
@@ -261,46 +287,49 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
             loss_policy = loss_step_policy
             loss_value = loss_step_value
             loss_reward = loss_step_reward
-            for i in range(py.get_muzero_unrolling_step()):
-                network_output = model.network(network_output["hidden_state"], action_features[:, i])
-                batch_values = np.concatenate((batch_values, network_output['value'].to('cpu').detach().numpy()), axis=0)
-                loss_step_policy, loss_step_value, loss_step_reward = calculate_loss(network_output, label_policy[:, i + 1], label_value[:, i + 1], label_reward[:, i], loss_scale)
-                add_training_info(training_info, f'loss_policy_{i + 1}', loss_step_policy.item() / py.get_muzero_unrolling_step())
-                add_training_info(training_info, f'accuracy_policy_{i + 1}', calculate_accuracy(network_output["policy_logit"], label_policy[:, i + 1], py.get_batch_size()))
-                add_training_info(training_info, f'loss_value_{i + 1}', loss_step_value.item() / py.get_muzero_unrolling_step())
+            unroll_steps = py.get_muzero_unrolling_step()
+            for u in range(unroll_steps):
+                network_output = model.network(network_output["hidden_state"], action_features[:, u])
+                if use_per:
+                    batch_values = np.concatenate((batch_values, network_output['value'].to('cpu').detach().numpy()), axis=0)
+                loss_step_policy, loss_step_value, loss_step_reward = calculate_loss(network_output, label_policy[:, u + 1], label_value[:, u + 1], label_reward[:, u], loss_scale)
+                add_training_info(training_info, f'loss_policy_{u + 1}', loss_step_policy / unroll_steps)
+                add_training_info(training_info, f'accuracy_policy_{u + 1}', calculate_accuracy(network_output["policy_logit"], label_policy[:, u + 1], py.get_batch_size()))
+                add_training_info(training_info, f'loss_value_{u + 1}', loss_step_value / unroll_steps)
                 if "reward_logit" in network_output:
-                    add_training_info(training_info, f'loss_reward_{i + 1}', loss_step_reward.item() / py.get_muzero_unrolling_step())
-                loss_policy += loss_step_policy / py.get_muzero_unrolling_step()
-                loss_value += loss_step_value / py.get_muzero_unrolling_step()
-                loss_reward += loss_step_reward / py.get_muzero_unrolling_step()
+                    add_training_info(training_info, f'loss_reward_{u + 1}', loss_step_reward / unroll_steps)
+                loss_policy += loss_step_policy / unroll_steps
+                loss_value += loss_step_value / unroll_steps
+                loss_reward += loss_step_reward / unroll_steps
                 network_output["hidden_state"].register_hook(lambda grad: grad / 2)
-            if py.use_per():
+            if use_per:
                 data_loader.update_priority(sampled_index, batch_values)
             loss = loss_policy + py.get_value_loss_scale() * loss_value + loss_reward
 
-            add_training_info(training_info, 'loss_policy', loss_policy.item())
-            add_training_info(training_info, 'loss_value', loss_value.item())
+            add_training_info(training_info, 'loss_policy', loss_policy)
+            add_training_info(training_info, 'loss_value', loss_value)
             if "reward_logit" in network_output:
-                add_training_info(training_info, 'loss_reward', loss_reward.item())
+                add_training_info(training_info, 'loss_reward', loss_reward)
 
         loss.backward()
         grad_clip = py.get_grad_clip_value()
         if grad_clip > 0.0:
-            total_grad_norm = float(torch.nn.utils.clip_grad_norm_(model.network.parameters(), grad_clip))
+            total_grad_norm = torch.nn.utils.clip_grad_norm_(model.network.parameters(), grad_clip)
         else:
             grads = [p.grad.detach() for p in model.network.parameters() if p.grad is not None]
-            total_grad_norm = float(torch.linalg.vector_norm(torch.stack([torch.linalg.vector_norm(g) for g in grads]))) if grads else 0.0
+            total_grad_norm = torch.linalg.vector_norm(torch.stack([torch.linalg.vector_norm(g) for g in grads])) if grads else 0.0
         add_training_info(training_info, 'total_grad_norm_before_clip', total_grad_norm)
         model.optimizer.step()
         model.scheduler.step()
 
         model.training_step += 1
         if model.training_step != 0 and model.training_step % py.get_training_display_step() == 0:
+            materialized_info = materialize_training_info(training_info)
             eprint("[{}] nn step {}, lr: {}.".format(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()), model.training_step, round(model.optimizer.param_groups[0]["lr"], 6)))
-            for loss_key in training_info:
-                eprint("\t{}: {}".format(loss_key, round(training_info[loss_key] / py.get_training_display_step(), 5)))
+            for loss_key in materialized_info:
+                eprint("\t{}: {}".format(loss_key, round(materialized_info[loss_key] / py.get_training_display_step(), 5)))
 
-            tb_writer.log_training_info(training_info, model.training_step, py.get_training_display_step())
+            tb_writer.log_training_info(materialized_info, model.training_step, py.get_training_display_step())
             tb_writer.flush()
             training_info = {}
 
