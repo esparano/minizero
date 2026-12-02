@@ -22,23 +22,54 @@ class MinizeroDadaLoader:
         self.data_loader = py.DataLoader(conf_file_name)
         self.data_loader.initialize()
         self.data_list = []
-
-        # allocate memory
-        self.sampled_index = np.zeros(py.get_batch_size() * 2, dtype=np.int32)
-        self.features = np.zeros(py.get_batch_size() * py.get_nn_num_input_channels() * py.get_nn_input_channel_height() * py.get_nn_input_channel_width(), dtype=np.float32)
-        self.loss_scale = np.zeros(py.get_batch_size(), dtype=np.float32)
         self.value_accumulator = np.ones(1) if py.get_nn_discrete_value_size() == 1 else np.arange(-int(py.get_nn_discrete_value_size() / 2), int(py.get_nn_discrete_value_size() / 2) + 1)
+
+        # Double-buffered host arrays allow the C++ DataLoader slave threads to fill slot (1 - s)
+        # asynchronously while the main thread transfers/trains on slot s (zero Python threads,
+        # avoiding CPython cyclic-GC races with PyTorch autograd during loss.backward()).
+        self._buffer_slots = [self._alloc_sample_buffers(), self._alloc_sample_buffers()]
+        self._empty_f32 = np.empty(0, dtype=np.float32)
+
+        # Expose slot 0 attributes for backwards compatibility.
+        slot0 = self._buffer_slots[0]
+        self.sampled_index = slot0["sampled_index"]
+        self.features = slot0["features"]
+        self.loss_scale = slot0["loss_scale"]
+        self.action_features = slot0["action_features"]
+        self.policy = slot0["policy"]
+        self.value = slot0["value"]
+        self.reward = slot0["reward"]
+
+    @staticmethod
+    def _alloc_sample_buffers():
+        bs = py.get_batch_size()
+        sampled_index = np.zeros(bs * 2, dtype=np.int32)
+        features = np.zeros(bs * py.get_nn_num_input_channels() * py.get_nn_input_channel_height() * py.get_nn_input_channel_width(), dtype=np.float32)
+        loss_scale = np.zeros(bs, dtype=np.float32)
         if py.get_nn_type_name() == "alphazero":
-            self.action_features = None
-            self.policy = np.zeros(py.get_batch_size() * py.get_nn_action_size(), dtype=np.float32)
-            self.value = np.zeros(py.get_batch_size() * py.get_nn_discrete_value_size(), dtype=np.float32)
-            self.reward = None
+            action_features = None
+            policy = np.zeros(bs * py.get_nn_action_size(), dtype=np.float32)
+            value = np.zeros(bs * py.get_nn_discrete_value_size(), dtype=np.float32)
+            reward = None
         else:
-            self.action_features = np.zeros(py.get_batch_size() * py.get_muzero_unrolling_step() * py.get_nn_num_action_feature_channels()
-                                            * py.get_nn_hidden_channel_height() * py.get_nn_hidden_channel_width(), dtype=np.float32)
-            self.policy = np.zeros(py.get_batch_size() * (py.get_muzero_unrolling_step() + 1) * py.get_nn_action_size(), dtype=np.float32)
-            self.value = np.zeros(py.get_batch_size() * (py.get_muzero_unrolling_step() + 1) * py.get_nn_discrete_value_size(), dtype=np.float32)
-            self.reward = np.zeros(py.get_batch_size() * py.get_muzero_unrolling_step() * py.get_nn_discrete_value_size(), dtype=np.float32)
+            action_features = np.zeros(bs * py.get_muzero_unrolling_step() * py.get_nn_num_action_feature_channels()
+                                       * py.get_nn_hidden_channel_height() * py.get_nn_hidden_channel_width(), dtype=np.float32)
+            policy = np.zeros(bs * (py.get_muzero_unrolling_step() + 1) * py.get_nn_action_size(), dtype=np.float32)
+            value = np.zeros(bs * (py.get_muzero_unrolling_step() + 1) * py.get_nn_discrete_value_size(), dtype=np.float32)
+            reward = np.zeros(bs * py.get_muzero_unrolling_step() * py.get_nn_discrete_value_size(), dtype=np.float32)
+        return {
+            "sampled_index": sampled_index,
+            "features": features,
+            "loss_scale": loss_scale,
+            "action_features": action_features,
+            "policy": policy,
+            "value": value,
+            "reward": reward,
+        }
+
+    def close(self):
+        if hasattr(self.data_loader, "finish_sample_data"):
+            self.data_loader.finish_sample_data()
 
     def load_data(self, training_dir, start_iter, end_iter):
         for i in range(start_iter, end_iter + 1):
@@ -59,27 +90,81 @@ class MinizeroDadaLoader:
             return torch.from_numpy(array).view(*shape).to(device)
         return torch.from_numpy(array.copy()).view(*shape).to(device)
 
-    def sample_data(self, device='cpu'):
-        self.data_loader.sample_data(self.features, self.action_features, self.policy, self.value, self.reward, self.loss_scale, self.sampled_index)
+    def _slot_args(self, slot_idx):
+        buf = self._buffer_slots[slot_idx]
+        return (
+            buf["features"],
+            self._empty_f32 if buf["action_features"] is None else buf["action_features"],
+            buf["policy"],
+            buf["value"],
+            self._empty_f32 if buf["reward"] is None else buf["reward"],
+            buf["loss_scale"],
+            buf["sampled_index"],
+        )
+
+    def _sample_raw(self, slot_idx):
+        self.data_loader.sample_data(*self._slot_args(slot_idx))
+        return self._buffer_slots[slot_idx]
+
+    def _start_sample_raw(self, slot_idx):
+        self.data_loader.start_sample_data(*self._slot_args(slot_idx))
+
+    def _pack_batch(self, buf, device):
         bs = py.get_batch_size()
         features = self._to_device(
-            self.features,
+            buf["features"],
             (bs, py.get_nn_num_input_channels(), py.get_nn_input_channel_height(), py.get_nn_input_channel_width()),
             device,
         )
-        action_features = None if self.action_features is None else self._to_device(
-            self.action_features,
+        action_features = None if buf["action_features"] is None else self._to_device(
+            buf["action_features"],
             (bs, -1, py.get_nn_num_action_feature_channels(), py.get_nn_hidden_channel_height(), py.get_nn_hidden_channel_width()),
             device,
         )
-        policy = self._to_device(self.policy, (bs, -1, py.get_nn_action_size()), device)
-        value = self._to_device(self.value, (bs, -1, py.get_nn_discrete_value_size()), device)
-        reward = None if self.reward is None else self._to_device(self.reward, (bs, -1, py.get_nn_discrete_value_size()), device)
-        scaled_loss = (self.loss_scale / np.amax(self.loss_scale)).astype(np.float32, copy=False)
+        policy = self._to_device(buf["policy"], (bs, -1, py.get_nn_action_size()), device)
+        value = self._to_device(buf["value"], (bs, -1, py.get_nn_discrete_value_size()), device)
+        reward = None if buf["reward"] is None else self._to_device(buf["reward"], (bs, -1, py.get_nn_discrete_value_size()), device)
+        scaled_loss = (buf["loss_scale"] / np.amax(buf["loss_scale"])).astype(np.float32, copy=False)
         loss_scale = self._to_device(scaled_loss, (bs,), device)
-        sampled_index = self.sampled_index
-
+        sampled_index = buf["sampled_index"].copy()
         return features, action_features, policy, value, reward, loss_scale, sampled_index
+
+    def sample_data(self, device='cpu'):
+        return self._pack_batch(self._sample_raw(0), device)
+
+    def iter_batches(self, num_steps, device='cpu', prefetch=True):
+        """Yield exactly num_steps sampled batches, optionally prefetching 1 batch ahead in C++.
+
+        Triggers C++ DataLoader slave threads via start_sample_data/finish_sample_data on
+        alternating host buffer slots without spawning any extra Python threads. Calls occur
+        strictly sequentially and exactly num_steps times so C++ PRNG progression is identical
+        to synchronous sampling. Must not be used with prioritized replay (PER) where step i+1
+        depends on step i's update_priority().
+        """
+        if num_steps <= 0:
+            return
+        can_async = hasattr(self.data_loader, "start_sample_data") and hasattr(self.data_loader, "finish_sample_data")
+        if not prefetch or not can_async or num_steps == 1:
+            for _ in range(num_steps):
+                yield self.sample_data(device)
+            return
+
+        slot = 0
+        self._start_sample_raw(slot)
+        pending = True
+        try:
+            for step in range(num_steps):
+                self.data_loader.finish_sample_data()
+                pending = False
+                buf = self._buffer_slots[slot]
+                if step + 1 < num_steps:
+                    slot = 1 - slot
+                    self._start_sample_raw(slot)
+                    pending = True
+                yield self._pack_batch(buf, device)
+        finally:
+            if pending:
+                self.data_loader.finish_sample_data()
 
     def update_priority(self, sampled_index, batch_values):
         batch_values = (batch_values * self.value_accumulator).sum(axis=1)
@@ -245,9 +330,13 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
     data_loader.load_data(training_dir, start_iter, end_iter)
 
     training_info = {}
-    for i in range(1, py.get_training_step() + 1):
+    use_prefetch = (not py.use_per()) and os.environ.get("MINIZERO_PREFETCH", "1") != "0"
+    for i, batch in enumerate(
+        data_loader.iter_batches(py.get_training_step(), model.device, prefetch=use_prefetch),
+        start=1,
+    ):
         model.optimizer.zero_grad()
-        features, action_features, label_policy, label_value, label_reward, loss_scale, sampled_index = data_loader.sample_data(model.device)
+        features, action_features, label_policy, label_value, label_reward, loss_scale, sampled_index = batch
 
         if py.get_nn_type_name() == "alphazero":
             network_output = model.network(features)
@@ -388,8 +477,10 @@ if __name__ == '__main__':
 
                 train(model, training_dir, data_loader, tb_writer, int(start_iter), int(end_iter))
             elif command_prefix == "quit":
+                data_loader.close()
                 tb_writer.close()
                 exit(0)
 
         except (KeyboardInterrupt, EOFError) as e:
+            data_loader.close()
             break

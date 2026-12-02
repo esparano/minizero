@@ -215,6 +215,7 @@ void DataLoader::initialize()
 
 void DataLoader::loadDataFromFile(const std::string& file_name)
 {
+    finishSampleData();
     std::ifstream fin(file_name, std::ifstream::in);
     for (std::string content; std::getline(fin, content);) { getSharedData()->env_strings_.push_back(content); }
 
@@ -224,16 +225,31 @@ void DataLoader::loadDataFromFile(const std::string& file_name)
     getSharedData()->replay_buffer_.game_priority_sum_ = std::accumulate(getSharedData()->replay_buffer_.game_priorities_.begin(), getSharedData()->replay_buffer_.game_priorities_.end(), 0.0f);
 }
 
-void DataLoader::sampleData()
+void DataLoader::startSampleData()
 {
+    finishSampleData();
     getSharedData()->is_loading_data_ = false;
     getSharedData()->batch_index_ = 0;
+    is_sampling_ = true;
     for (auto& t : slave_threads_) { t->start(); }
+}
+
+void DataLoader::finishSampleData()
+{
+    if (!is_sampling_) { return; }
     for (auto& t : slave_threads_) { t->finish(); }
+    is_sampling_ = false;
+}
+
+void DataLoader::sampleData()
+{
+    startSampleData();
+    finishSampleData();
 }
 
 void DataLoader::updatePriority(int* sampled_index, float* batch_values)
 {
+    finishSampleData();
     // TODO: use multiple threads
     for (int batch_index = 0; batch_index < config::learner_batch_size; ++batch_index) {
         int env_id = sampled_index[2 * batch_index];

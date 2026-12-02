@@ -1,12 +1,17 @@
-"""Unit tests verifying Fix #1 in minizero.learner.train:
+"""Unit tests verifying Fix #1 and Fix #1b in minizero.learner.train:
 - On-device detached float64 metric accumulation + single batched materialization
 - On-device argmax accuracy parity (including ties)
 - No autograd graph retention in training_info
 - Safe host-buffer isolation in MinizeroDadaLoader._to_device
+- Double-buffered 1-batch background prefetching (exact parity, exact call count,
+  zero concurrent C++ sample_data overlap, clean drain on early exit)
 """
 
 import sys
+import threading
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -16,6 +21,7 @@ MINIZERO_ROOT = Path(__file__).resolve().parent.parent
 if str(MINIZERO_ROOT) not in sys.path:
     sys.path.insert(0, str(MINIZERO_ROOT))
 
+import minizero.learner.train as train_mod
 from minizero.learner.train import (
     MinizeroDadaLoader,
     add_training_info,
@@ -138,3 +144,119 @@ def test_to_device_does_not_alias_reusable_numpy_buffer():
     expected = buf.copy().reshape(2, 3, 4)
     buf[:] = -999.0  # Simulate next in-place DataLoader.sample_data overwrite
     assert np.array_equal(t.numpy(), expected)
+
+
+class _MockCppDataLoader:
+    def __init__(self, delay_s=0.0):
+        self.delay_s = delay_s
+        self.calls = 0
+        self.active = 0
+        self.max_concurrent = 0
+        self.buffer_ptrs = []
+        self._lock = threading.Lock()
+        self._worker = None
+
+    def initialize(self):
+        pass
+
+    def _fill(self, features, action_features, policy, value, reward, loss_scale, sampled_index):
+        with self._lock:
+            self.active += 1
+            self.max_concurrent = max(self.max_concurrent, self.active)
+            step = self.calls
+            self.calls += 1
+            self.buffer_ptrs.append(features.__array_interface__["data"][0])
+        try:
+            if self.delay_s > 0:
+                time.sleep(self.delay_s)
+            features[:] = float(step + 1)
+            policy[:] = float(step + 1) / float(policy.size)
+            value[:] = float((step % 3) - 1)
+            loss_scale[:] = np.linspace(1.0, 2.0, loss_scale.size, dtype=np.float32) + float(step)
+            sampled_index[:] = np.arange(sampled_index.size, dtype=np.int32) + step * 100
+        finally:
+            with self._lock:
+                self.active -= 1
+
+    def start_sample_data(self, features, action_features, policy, value, reward, loss_scale, sampled_index):
+        self.finish_sample_data()
+        self._worker = threading.Thread(
+            target=self._fill,
+            args=(features, action_features, policy, value, reward, loss_scale, sampled_index),
+        )
+        self._worker.start()
+
+    def finish_sample_data(self):
+        if self._worker is not None:
+            self._worker.join()
+            self._worker = None
+
+    def sample_data(self, features, action_features, policy, value, reward, loss_scale, sampled_index):
+        self.start_sample_data(features, action_features, policy, value, reward, loss_scale, sampled_index)
+        self.finish_sample_data()
+
+
+def _make_fake_py(mock_loader):
+    return SimpleNamespace(
+        DataLoader=lambda _cfg: mock_loader,
+        get_batch_size=lambda: 4,
+        get_nn_num_input_channels=lambda: 2,
+        get_nn_input_channel_height=lambda: 3,
+        get_nn_input_channel_width=lambda: 3,
+        get_nn_action_size=lambda: 5,
+        get_nn_discrete_value_size=lambda: 1,
+        get_nn_type_name=lambda: "alphazero",
+    )
+
+
+def test_iter_batches_prefetch_exact_parity_and_call_count(monkeypatch):
+    sync_cpp = _MockCppDataLoader(delay_s=0.0)
+    monkeypatch.setattr(train_mod, "py", _make_fake_py(sync_cpp), raising=False)
+    sync_loader = MinizeroDadaLoader("dummy.cfg")
+    sync_batches = list(sync_loader.iter_batches(12, device="cpu", prefetch=False))
+    sync_loader.close()
+
+    pref_cpp = _MockCppDataLoader(delay_s=0.002)
+    monkeypatch.setattr(train_mod, "py", _make_fake_py(pref_cpp), raising=False)
+    pref_loader = MinizeroDadaLoader("dummy.cfg")
+    pref_batches = []
+    for batch in pref_loader.iter_batches(12, device="cpu", prefetch=True):
+        # Simulate consumer compute overlapping with background prefetch of next slot
+        time.sleep(0.002)
+        pref_batches.append(batch)
+    pref_loader.close()
+
+    assert sync_cpp.calls == 12
+    assert pref_cpp.calls == 12
+    assert pref_cpp.max_concurrent == 1
+    assert pref_cpp.active == 0
+    # Verify double-buffering actually alternated between two distinct host buffers
+    assert len(set(pref_cpp.buffer_ptrs)) == 2
+    for i in range(1, len(pref_cpp.buffer_ptrs)):
+        assert pref_cpp.buffer_ptrs[i] != pref_cpp.buffer_ptrs[i - 1]
+
+    assert len(pref_batches) == len(sync_batches) == 12
+    for sb, pb in zip(sync_batches, pref_batches):
+        for s_item, p_item in zip(sb, pb):
+            if s_item is None:
+                assert p_item is None
+            elif isinstance(s_item, torch.Tensor):
+                assert torch.equal(s_item, p_item)
+            else:
+                assert np.array_equal(s_item, p_item)
+
+
+def test_iter_batches_drains_prefetch_on_early_exit(monkeypatch):
+    pref_cpp = _MockCppDataLoader(delay_s=0.01)
+    monkeypatch.setattr(train_mod, "py", _make_fake_py(pref_cpp), raising=False)
+    pref_loader = MinizeroDadaLoader("dummy.cfg")
+    try:
+        gen = pref_loader.iter_batches(10, device="cpu", prefetch=True)
+        _ = next(gen)
+        _ = next(gen)
+        gen.close()
+        # Worker must be completely drained before returning so load_data() cannot race
+        assert pref_cpp.active == 0
+    finally:
+        pref_loader.close()
+
