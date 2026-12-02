@@ -338,7 +338,7 @@ void Console::calculatePolicyValue(std::vector<float>& policy, float& value, uti
         int index = muzero_network->pushBackInitialData(actor_->getEnvironment().getFeatures());
         std::shared_ptr<NetworkOutput> network_output = muzero_network->initialInference()[index];
         std::shared_ptr<minizero::network::MuZeroNetworkOutput> zero_output = std::static_pointer_cast<minizero::network::MuZeroNetworkOutput>(network_output);
-        policy = zero_output->policy_;
+        policy.assign(zero_output->policy_.begin(), zero_output->policy_.end());
         value = zero_output->value_;
     } else {
         assert(false); // should not be here

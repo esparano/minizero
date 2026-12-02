@@ -13,37 +13,52 @@
 
 namespace minizero::network {
 
+struct MuZeroBatchBuffers {
+    torch::Tensor policy;
+    torch::Tensor policy_logits;
+    torch::Tensor hidden_state;
+};
+
 class MuZeroNetworkOutput : public NetworkOutput {
 public:
     float value_;
     float reward_;
-    std::vector<float> policy_;
-    std::vector<float> policy_logits_;
-    std::vector<float> hidden_state_;
+    FloatView policy_;
+    FloatView policy_logits_;
+    FloatView hidden_state_;
+    std::shared_ptr<MuZeroBatchBuffers> batch_buffers_;
 
     MuZeroNetworkOutput(int policy_size, int hidden_state_size)
     {
         value_ = 0.0f;
         reward_ = 0.0f;
-        policy_.resize(policy_size, 0.0f);
-        policy_logits_.resize(policy_size, 0.0f);
-        hidden_state_.resize(hidden_state_size, 0.0f);
+        owned_policy_.resize(policy_size, 0.0f);
+        owned_policy_logits_.resize(policy_size, 0.0f);
+        owned_hidden_state_.resize(hidden_state_size, 0.0f);
+        policy_ = FloatView(owned_policy_);
+        policy_logits_ = FloatView(owned_policy_logits_);
+        hidden_state_ = FloatView(owned_hidden_state_);
     }
 
     MuZeroNetworkOutput(float value,
                         float reward,
-                        const float* policy_ptr,
-                        const float* policy_logits_ptr,
-                        int policy_size,
-                        const float* hidden_state_ptr,
-                        int hidden_state_size)
+                        FloatView policy,
+                        FloatView policy_logits,
+                        FloatView hidden_state,
+                        std::shared_ptr<MuZeroBatchBuffers> batch_buffers)
         : value_(value),
           reward_(reward),
-          policy_(policy_ptr, policy_ptr + policy_size),
-          policy_logits_(policy_logits_ptr, policy_logits_ptr + policy_size),
-          hidden_state_(hidden_state_ptr, hidden_state_ptr + hidden_state_size)
+          policy_(policy),
+          policy_logits_(policy_logits),
+          hidden_state_(hidden_state),
+          batch_buffers_(std::move(batch_buffers))
     {
     }
+
+private:
+    std::vector<float> owned_policy_;
+    std::vector<float> owned_policy_logits_;
+    std::vector<float> owned_hidden_state_;
 };
 
 class MuZeroNetwork : public Network {
@@ -139,7 +154,7 @@ public:
         return index;
     }
 
-    virtual std::vector<std::shared_ptr<NetworkOutput>> initialInference()
+    virtual std::vector<std::shared_ptr<NetworkOutput>> initialInference(bool need_policy = true, bool need_logits = true)
     {
         assert(initial_input_batch_size_ > 0);
         c10::InferenceMode guard;
@@ -161,13 +176,13 @@ public:
             parts.insert(parts.end(), initial_overflow_inputs_.begin(), initial_overflow_inputs_.end());
             batch_input = torch::cat(parts).to(getDevice());
         }
-        auto outputs = forward("initial_inference", {batch_input}, initial_input_batch_size_);
+        auto outputs = forward("initial_inference", {batch_input}, initial_input_batch_size_, need_policy, need_logits);
         initial_overflow_inputs_.clear();
         initial_input_batch_size_ = 0;
         return outputs;
     }
 
-    virtual std::vector<std::shared_ptr<NetworkOutput>> recurrentInference()
+    virtual std::vector<std::shared_ptr<NetworkOutput>> recurrentInference(bool need_policy = true, bool need_logits = true)
     {
         assert(recurrent_input_batch_size_ > 0);
         c10::InferenceMode guard;
@@ -204,7 +219,7 @@ public:
             a_parts.insert(a_parts.end(), recurrent_overflow_actions_.begin(), recurrent_overflow_actions_.end());
             act_input = torch::cat(a_parts).to(getDevice());
         }
-        auto outputs = forward("recurrent_inference", {feat_input, act_input}, recurrent_input_batch_size_);
+        auto outputs = forward("recurrent_inference", {feat_input, act_input}, recurrent_input_batch_size_, need_policy, need_logits);
         recurrent_overflow_features_.clear();
         recurrent_overflow_actions_.clear();
         recurrent_input_batch_size_ = 0;
@@ -216,33 +231,42 @@ public:
     inline int getRecurrentInputBatchSize() const { return recurrent_input_batch_size_; }
 
 protected:
-    virtual std::vector<std::shared_ptr<NetworkOutput>> forward(const std::string& method, const std::vector<torch::jit::IValue>& inputs, int batch_size)
+    virtual std::vector<std::shared_ptr<NetworkOutput>> forward(const std::string& method,
+                                                                const std::vector<torch::jit::IValue>& inputs,
+                                                                int batch_size,
+                                                                bool need_policy = true,
+                                                                bool need_logits = true)
     {
         assert(network_.find_method(method));
         c10::InferenceMode guard;
 
         auto forward_result = network_.get_method(method)(inputs).toGenericDict();
-        auto policy_output = forward_result.at("policy").toTensor().to(at::kCPU).contiguous();
-        auto policy_logits_output = forward_result.at("policy_logit").toTensor().to(at::kCPU).contiguous();
+        auto buffers = std::make_shared<MuZeroBatchBuffers>();
+        if (need_policy) {
+            buffers->policy = forward_result.at("policy").toTensor().to(at::kCPU).contiguous();
+            assert(buffers->policy.numel() == batch_size * getActionSize());
+        }
+        if (need_logits) {
+            buffers->policy_logits = forward_result.at("policy_logit").toTensor().to(at::kCPU).contiguous();
+            assert(buffers->policy_logits.numel() == batch_size * getActionSize());
+        }
         auto value_output = forward_result.at("value").toTensor().to(at::kCPU).contiguous();
         const bool has_reward = forward_result.contains("reward");
         auto reward_output = (has_reward ? forward_result.at("reward").toTensor().to(at::kCPU).contiguous() : torch::zeros(0));
-        auto hidden_state_output = forward_result.at("hidden_state").toTensor().to(at::kCPU).contiguous();
-        assert(policy_output.numel() == batch_size * getActionSize());
-        assert(policy_logits_output.numel() == batch_size * getActionSize());
+        buffers->hidden_state = forward_result.at("hidden_state").toTensor().to(at::kCPU).contiguous();
         assert((getNetworkTypeName() != "muzero_atari" && value_output.numel() == batch_size) || (getNetworkTypeName() == "muzero_atari" && value_output.numel() == batch_size * getDiscreteValueSize()));
         assert(!has_reward || (has_reward && reward_output.numel() == batch_size * getDiscreteValueSize()));
-        assert(hidden_state_output.numel() == batch_size * getNumHiddenChannels() * getHiddenChannelHeight() * getHiddenChannelWidth());
+        assert(buffers->hidden_state.numel() == batch_size * getNumHiddenChannels() * getHiddenChannelHeight() * getHiddenChannelWidth());
 
         const int policy_size = getActionSize();
         const int hidden_state_size = getNumHiddenChannels() * getHiddenChannelHeight() * getHiddenChannelWidth();
         const int discrete_value_size = getDiscreteValueSize();
         const bool is_atari = (getNetworkTypeName() == "muzero_atari");
-        const float* policy_ptr = policy_output.data_ptr<float>();
-        const float* logits_ptr = policy_logits_output.data_ptr<float>();
+        const float* policy_ptr = need_policy ? buffers->policy.data_ptr<float>() : nullptr;
+        const float* logits_ptr = need_logits ? buffers->policy_logits.data_ptr<float>() : nullptr;
         const float* value_ptr = value_output.data_ptr<float>();
         const float* reward_ptr = has_reward ? reward_output.data_ptr<float>() : nullptr;
-        const float* hidden_ptr = hidden_state_output.data_ptr<float>();
+        const float* hidden_ptr = buffers->hidden_state.data_ptr<float>();
         std::vector<std::shared_ptr<NetworkOutput>> network_outputs;
         network_outputs.reserve(batch_size);
         for (int i = 0; i < batch_size; ++i) {
@@ -266,14 +290,14 @@ protected:
             } else {
                 val = value_ptr[i];
             }
-            network_outputs.emplace_back(std::make_shared<MuZeroNetworkOutput>(
-                val,
-                rew,
-                policy_ptr + static_cast<size_t>(i) * static_cast<size_t>(policy_size),
-                logits_ptr + static_cast<size_t>(i) * static_cast<size_t>(policy_size),
-                policy_size,
-                hidden_ptr + static_cast<size_t>(i) * static_cast<size_t>(hidden_state_size),
-                hidden_state_size));
+            FloatView policy_view = need_policy
+                                        ? FloatView(policy_ptr + static_cast<size_t>(i) * static_cast<size_t>(policy_size), static_cast<size_t>(policy_size))
+                                        : FloatView();
+            FloatView logits_view = need_logits
+                                        ? FloatView(logits_ptr + static_cast<size_t>(i) * static_cast<size_t>(policy_size), static_cast<size_t>(policy_size))
+                                        : FloatView();
+            FloatView hidden_view(hidden_ptr + static_cast<size_t>(i) * static_cast<size_t>(hidden_state_size), static_cast<size_t>(hidden_state_size));
+            network_outputs.emplace_back(std::make_shared<MuZeroNetworkOutput>(val, rew, policy_view, logits_view, hidden_view, buffers));
         }
 
         return network_outputs;

@@ -56,7 +56,7 @@ protected:
     virtual void addNoiseToNodeChildren(MCTSNode* node);
     virtual std::vector<MCTSNode*> selection() { return (config::actor_use_gumbel ? gumbel_zero_.selection(getMCTS()) : getMCTS()->select()); }
 
-    std::vector<MCTS::ActionCandidate> sampleActionCandidates(const std::vector<float>& raw_logits, const std::vector<Action>* candidate_actions, env::Player fallback_turn, bool is_root, const std::vector<float>* precomputed_pi = nullptr) const;
+    std::vector<MCTS::ActionCandidate> sampleActionCandidates(network::FloatView raw_logits, const std::vector<Action>* candidate_actions, env::Player fallback_turn, bool is_root, network::FloatView precomputed_pi = network::FloatView()) const;
     std::vector<MCTS::ActionCandidate> calculateAlphaZeroActionPolicy(const Environment& env_transition, const std::shared_ptr<network::AlphaZeroNetworkOutput>& alphazero_output, const utils::Rotation& rotation, bool is_root = false);
     std::vector<MCTS::ActionCandidate> calculateMuZeroActionPolicy(MCTSNode* leaf_node, const std::shared_ptr<network::MuZeroNetworkOutput>& muzero_output);
     virtual Environment getEnvironmentTransition(const std::vector<MCTSNode*>& node_path);

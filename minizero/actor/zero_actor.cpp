@@ -91,7 +91,7 @@ void ZeroActor::afterNNEvaluation(const std::shared_ptr<NetworkOutput>& network_
         std::shared_ptr<MuZeroNetworkOutput> muzero_output = std::static_pointer_cast<MuZeroNetworkOutput>(network_output);
         getMCTS()->expand(leaf_node, calculateMuZeroActionPolicy(leaf_node, muzero_output));
         getMCTS()->backup(node_path, muzero_output->value_, muzero_output->reward_);
-        leaf_node->setHiddenStateDataIndex(getMCTS()->getTreeHiddenStateData().store(HiddenStateData(muzero_output->hidden_state_)));
+        leaf_node->setHiddenStateDataIndex(getMCTS()->getTreeHiddenStateData().store(HiddenStateData(muzero_output->hidden_state_.data(), muzero_output->hidden_state_.size())));
     } else {
         assert(false);
     }
@@ -147,8 +147,16 @@ void ZeroActor::step()
         }
         for (auto node : mcts_search_data_.node_path_) { node->addVirtualLoss(); }
     }
-    auto network_output = alphazero_network_ ? alphazero_network_->forward()
-                                             : (num_simulation == 0 ? muzero_network_->initialInference() : muzero_network_->recurrentInference());
+    std::vector<std::shared_ptr<NetworkOutput>> network_output;
+    if (alphazero_network_) {
+        network_output = alphazero_network_->forward(/*need_policy=*/!config::actor_use_sampled_actions);
+    } else if (num_simulation == 0) {
+        network_output = muzero_network_->initialInference(/*need_policy=*/!config::actor_use_sampled_actions, /*need_logits=*/true);
+    } else {
+        const bool need_policy = !config::actor_use_sampled_actions || config::actor_sampled_with_replacement;
+        const bool need_logits = !config::actor_use_sampled_actions || !config::actor_sampled_with_replacement;
+        network_output = muzero_network_->recurrentInference(need_policy, need_logits);
+    }
     for (auto& query : batch_queries) {
         nn_evaluation_batch_id_ = std::get<0>(query);
         feature_rotation_ = std::get<1>(query);
@@ -215,12 +223,12 @@ void ZeroActor::addNoiseToNodeChildren(MCTSNode* node)
     }
 }
 
-std::vector<MCTS::ActionCandidate> ZeroActor::sampleActionCandidates(const std::vector<float>& raw_logits, const std::vector<Action>* candidate_actions, env::Player fallback_turn, bool is_root, const std::vector<float>* precomputed_pi /*= nullptr*/) const
+std::vector<MCTS::ActionCandidate> ZeroActor::sampleActionCandidates(network::FloatView raw_logits, const std::vector<Action>* candidate_actions, env::Player fallback_turn, bool is_root, network::FloatView precomputed_pi /*= network::FloatView()*/) const
 {
-    const size_t num_candidates = raw_logits.size();
+    const size_t num_candidates = !raw_logits.empty() ? raw_logits.size() : precomputed_pi.size();
     assert(num_candidates > 0);
     assert(!candidate_actions || candidate_actions->size() == num_candidates);
-    assert(!precomputed_pi || precomputed_pi->size() == num_candidates);
+    assert(precomputed_pi.empty() || precomputed_pi.size() == num_candidates);
     auto make_action = [&](size_t idx) -> Action {
         return candidate_actions ? (*candidate_actions)[idx] : Action(static_cast<int>(idx), fallback_turn);
     };
@@ -232,8 +240,8 @@ std::vector<MCTS::ActionCandidate> ZeroActor::sampleActionCandidates(const std::
 
     // Fast path for unmasked interior MuZero nodes with replacement: reuse precomputed softmax pi directly
     // (beta == pi so IS correction is 1.0 and empirical prior is simply count / num_samples).
-    if (config::actor_sampled_with_replacement && !use_root_temp && precomputed_pi != nullptr) {
-        std::discrete_distribution<size_t> dist(precomputed_pi->begin(), precomputed_pi->end());
+    if (config::actor_sampled_with_replacement && !use_root_temp && !precomputed_pi.empty()) {
+        std::discrete_distribution<size_t> dist(precomputed_pi.begin(), precomputed_pi.end());
         std::vector<size_t> drawn(static_cast<size_t>(num_samples));
         for (int s = 0; s < num_samples; ++s) { drawn[static_cast<size_t>(s)] = dist(utils::Random::generator_); }
         std::sort(drawn.begin(), drawn.end());
@@ -253,6 +261,8 @@ std::vector<MCTS::ActionCandidate> ZeroActor::sampleActionCandidates(const std::
         });
         return action_candidates;
     }
+
+    assert(raw_logits.size() == num_candidates);
 
     float max_logit = -std::numeric_limits<float>::infinity();
     for (size_t i = 0; i < num_candidates; ++i) { max_logit = std::max(max_logit, raw_logits[i]); }
@@ -418,7 +428,7 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateMuZeroActionPolicy(MCTSNo
         return sampleActionCandidates(raw_logits, &legal_actions, turn, /*is_root=*/true);
     }
 
-    return sampleActionCandidates(muzero_output->policy_logits_, nullptr, turn, /*is_root=*/false, &muzero_output->policy_);
+    return sampleActionCandidates(muzero_output->policy_logits_, nullptr, turn, /*is_root=*/false, muzero_output->policy_);
 }
 
 Environment ZeroActor::getEnvironmentTransition(const std::vector<MCTSNode*>& node_path)

@@ -68,6 +68,8 @@ class HiddenStateData {
 public:
     HiddenStateData(const std::vector<float>& hidden_state)
         : hidden_state_(hidden_state) {}
+    HiddenStateData(const float* data, size_t size)
+        : hidden_state_(data, data + size) {}
     std::vector<float> hidden_state_;
 };
 typedef TreeData<HiddenStateData> TreeHiddenStateData;

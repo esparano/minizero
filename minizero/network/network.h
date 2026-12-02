@@ -7,6 +7,25 @@
 
 namespace minizero::network {
 
+// Lightweight non-owning view into a contiguous float buffer (backed by a shared batch tensor).
+class FloatView {
+public:
+    FloatView() : ptr_(nullptr), size_(0) {}
+    FloatView(const float* ptr, size_t size) : ptr_(ptr), size_(size) {}
+    FloatView(const std::vector<float>& vec) : ptr_(vec.data()), size_(vec.size()) {}
+
+    inline const float& operator[](size_t i) const { return ptr_[i]; }
+    inline size_t size() const { return size_; }
+    inline bool empty() const { return size_ == 0; }
+    inline const float* data() const { return ptr_; }
+    inline const float* begin() const { return ptr_; }
+    inline const float* end() const { return ptr_ + size_; }
+
+private:
+    const float* ptr_;
+    size_t size_;
+};
+
 class NetworkOutput {
 public:
     virtual ~NetworkOutput() = default;

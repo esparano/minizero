@@ -8,29 +8,46 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace minizero::network {
 
+struct AlphaZeroBatchBuffers {
+    torch::Tensor policy;
+    torch::Tensor policy_logits;
+};
+
 class AlphaZeroNetworkOutput : public NetworkOutput {
 public:
     float value_;
-    std::vector<float> policy_;
-    std::vector<float> policy_logits_;
+    FloatView policy_;
+    FloatView policy_logits_;
+    std::shared_ptr<AlphaZeroBatchBuffers> batch_buffers_;
 
     AlphaZeroNetworkOutput(int policy_size)
     {
         value_ = 0.0f;
-        policy_.resize(policy_size, 0.0f);
-        policy_logits_.resize(policy_size, 0.0f);
+        owned_policy_.resize(policy_size, 0.0f);
+        owned_policy_logits_.resize(policy_size, 0.0f);
+        policy_ = FloatView(owned_policy_);
+        policy_logits_ = FloatView(owned_policy_logits_);
     }
 
-    AlphaZeroNetworkOutput(float value, const float* policy_ptr, const float* policy_logits_ptr, int policy_size)
+    AlphaZeroNetworkOutput(float value,
+                           FloatView policy,
+                           FloatView policy_logits,
+                           std::shared_ptr<AlphaZeroBatchBuffers> batch_buffers)
         : value_(value),
-          policy_(policy_ptr, policy_ptr + policy_size),
-          policy_logits_(policy_logits_ptr, policy_logits_ptr + policy_size)
+          policy_(policy),
+          policy_logits_(policy_logits),
+          batch_buffers_(std::move(batch_buffers))
     {
     }
+
+private:
+    std::vector<float> owned_policy_;
+    std::vector<float> owned_policy_logits_;
 };
 
 class AlphaZeroNetwork : public Network {
@@ -84,7 +101,7 @@ public:
         return index;
     }
 
-    virtual std::vector<std::shared_ptr<NetworkOutput>> forward()
+    virtual std::vector<std::shared_ptr<NetworkOutput>> forward(bool need_policy = true)
     {
         assert(batch_size_ > 0);
         c10::InferenceMode guard;
@@ -108,17 +125,20 @@ public:
         }
         auto forward_result = network_.forward(std::vector<torch::jit::IValue>{batch_input}).toGenericDict();
 
-        auto policy_output = forward_result.at("policy").toTensor().to(at::kCPU).contiguous();
-        auto policy_logits_output = forward_result.at("policy_logit").toTensor().to(at::kCPU).contiguous();
+        auto buffers = std::make_shared<AlphaZeroBatchBuffers>();
+        if (need_policy) {
+            buffers->policy = forward_result.at("policy").toTensor().to(at::kCPU).contiguous();
+            assert(buffers->policy.numel() == batch_size_ * getActionSize());
+        }
+        buffers->policy_logits = forward_result.at("policy_logit").toTensor().to(at::kCPU).contiguous();
         auto value_output = forward_result.at("value").toTensor().to(at::kCPU).contiguous();
-        assert(policy_output.numel() == batch_size_ * getActionSize());
-        assert(policy_logits_output.numel() == batch_size_ * getActionSize());
+        assert(buffers->policy_logits.numel() == batch_size_ * getActionSize());
         assert(value_output.numel() == batch_size_ * getDiscreteValueSize());
 
         const int policy_size = getActionSize();
         const int discrete_value_size = getDiscreteValueSize();
-        const float* policy_ptr = policy_output.data_ptr<float>();
-        const float* logits_ptr = policy_logits_output.data_ptr<float>();
+        const float* policy_ptr = need_policy ? buffers->policy.data_ptr<float>() : nullptr;
+        const float* logits_ptr = buffers->policy_logits.data_ptr<float>();
         const float* value_ptr = value_output.data_ptr<float>();
         std::vector<std::shared_ptr<NetworkOutput>> network_outputs;
         network_outputs.reserve(batch_size_);
@@ -134,11 +154,11 @@ public:
                                       [&start_value](const float& sum, const float& value) { return sum + value * start_value++; });
                 val = utils::invertValue(val);
             }
-            network_outputs.emplace_back(std::make_shared<AlphaZeroNetworkOutput>(
-                val,
-                policy_ptr + static_cast<size_t>(i) * static_cast<size_t>(policy_size),
-                logits_ptr + static_cast<size_t>(i) * static_cast<size_t>(policy_size),
-                policy_size));
+            FloatView policy_view = need_policy
+                                        ? FloatView(policy_ptr + static_cast<size_t>(i) * static_cast<size_t>(policy_size), static_cast<size_t>(policy_size))
+                                        : FloatView();
+            FloatView logits_view(logits_ptr + static_cast<size_t>(i) * static_cast<size_t>(policy_size), static_cast<size_t>(policy_size));
+            network_outputs.emplace_back(std::make_shared<AlphaZeroNetworkOutput>(val, policy_view, logits_view, buffers));
         }
 
         clear();

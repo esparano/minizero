@@ -106,13 +106,17 @@ void SlaveThread::doGPUJob()
     std::shared_ptr<Network>& network = getSharedData()->networks_[id_];
     if (network->getNetworkTypeName() == "alphazero") {
         std::shared_ptr<AlphaZeroNetwork> az_network = std::static_pointer_cast<AlphaZeroNetwork>(network);
-        if (az_network->getBatchSize() > 0) { getSharedData()->network_outputs_[id_] = az_network->forward(); }
+        const bool need_policy = !config::actor_use_sampled_actions;
+        if (az_network->getBatchSize() > 0) { getSharedData()->network_outputs_[id_] = az_network->forward(need_policy); }
     } else if (network->getNetworkTypeName() == "muzero" || network->getNetworkTypeName() == "muzero_atari") {
         std::shared_ptr<MuZeroNetwork> muzero_network = std::static_pointer_cast<MuZeroNetwork>(network);
         if (muzero_network->getInitialInputBatchSize() > 0) {
-            getSharedData()->network_outputs_[id_] = std::static_pointer_cast<MuZeroNetwork>(network)->initialInference();
+            const bool need_policy = !config::actor_use_sampled_actions;
+            getSharedData()->network_outputs_[id_] = muzero_network->initialInference(need_policy, /*need_logits=*/true);
         } else if (muzero_network->getRecurrentInputBatchSize() > 0) {
-            getSharedData()->network_outputs_[id_] = std::static_pointer_cast<MuZeroNetwork>(network)->recurrentInference();
+            const bool need_policy = !config::actor_use_sampled_actions || config::actor_sampled_with_replacement;
+            const bool need_logits = !config::actor_use_sampled_actions || !config::actor_sampled_with_replacement;
+            getSharedData()->network_outputs_[id_] = muzero_network->recurrentInference(need_policy, need_logits);
         }
     }
 }
