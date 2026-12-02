@@ -184,3 +184,84 @@ def test_train_skips_analysis_by_default_and_honors_opt_in(tmp_path, monkeypatch
     train_mod.train(_FakeModel(), str(run_dir), _FakeDataLoader(), _FakeTB(), start_iter=1, end_iter=1)
     assert (run_dir / "analysis").is_dir()
     assert list((run_dir / "analysis").glob("*.png"))
+
+
+def test_elo_daemon_closes_console_workers_between_opponents_and_after_eval(tmp_path, monkeypatch):
+    """Verify Elo daemon keeps at most 1 opponent console alive and closes all workers after eval."""
+    if str(MINIZERO_ROOT) not in sys.path:
+        sys.path.insert(0, str(MINIZERO_ROOT))
+    from tools import elo_ladder_galcon as elo_mod
+
+    created = []
+
+    class _FakeConsole:
+        def __init__(self, model_pt, cfg_path, sims, gpu_id=-1):
+            self.model_pt = str(model_pt)
+            self.cfg_path = str(cfg_path)
+            self.sims = sims
+            self.closed = False
+            created.append(self)
+
+        def load_model(self, model_pt):
+            self.model_pt = str(model_pt)
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(elo_mod, "MiniZeroConsolePlayer", _FakeConsole)
+
+    daemon = object.__new__(elo_mod.MiniZeroEloDaemon)
+    daemon.simulations = 50
+    daemon.gpu_id = -1
+    daemon.cfg_path = tmp_path / "cand.cfg"
+    daemon._cand_console = None
+    daemon._opp_consoles = {}
+
+    cfg_a = tmp_path / "ref_a.cfg"
+    cfg_b = tmp_path / "ref_b.cfg"
+    pt_a = tmp_path / "ref_a.pt"
+    pt_b = tmp_path / "ref_b.pt"
+    cand_pt = tmp_path / "weight_iter_3000.pt"
+    for p in (daemon.cfg_path, cfg_a, cfg_b, pt_a, pt_b, cand_pt):
+        p.write_bytes(b"stub")
+
+    # Spawn candidate + first opponent
+    _, c0 = daemon._get_player("cand", cand_pt)
+    _, o0 = daemon._get_player("opp", pt_a, cfg_path=cfg_a, simulations=50)
+    assert not c0.closed and not o0.closed
+    assert len(daemon._opp_consoles) == 1
+
+    # Switching to a different opponent cfg closes the previous opponent immediately
+    _, o1 = daemon._get_player("opp", pt_b, cfg_path=cfg_b, simulations=50)
+    assert o0.closed
+    assert not o1.closed
+    assert len(daemon._opp_consoles) == 1
+
+    # _close_consoles() (invoked in evaluate_checkpoint finally) closes both candidate & opponent
+    daemon._close_consoles()
+    assert c0.closed and o1.closed
+    assert daemon._cand_console is None
+    assert daemon._opp_consoles == {}
+
+    # Also verify evaluate_checkpoint() closes consoles even if evaluation raises mid-run
+    daemon.benchmark_pool = None
+    daemon.enable_self_play_elo = False
+    daemon.eval_random_games = 2
+    daemon.base_seed = 1
+    daemon.eval_count = 0
+    daemon.env = None
+    daemon._behavior_tracker = None
+
+    def _boom(*args, **kwargs):
+        daemon._get_player("opp", pt_a, cfg_path=cfg_a, simulations=50)
+        raise RuntimeError("simulated eval failure")
+
+    monkeypatch.setattr(elo_mod, "play_paired_match", _boom)
+    try:
+        daemon.evaluate_checkpoint(3000, cand_pt, envsteps=1000)
+        assert False, "expected RuntimeError"
+    except RuntimeError:
+        pass
+    assert daemon._cand_console is None
+    assert daemon._opp_consoles == {}
+    assert all(p.closed for p in created)

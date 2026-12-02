@@ -732,6 +732,11 @@ class MiniZeroEloDaemon:
             key = (str(cfg), sims)
             entry = self._opp_consoles.get(key)
             if entry is None:
+                # Only one opponent is played at a time; close any previous opponent
+                # console worker before spawning a new (cfg, sims) process.
+                for prev_player, _ in self._opp_consoles.values():
+                    prev_player.close()
+                self._opp_consoles.clear()
                 player = MiniZeroConsolePlayer(model_pt, cfg, sims, gpu_id=self.gpu_id)
                 self._opp_consoles[key] = (player, str(model_pt))
                 return "console", player
@@ -744,6 +749,14 @@ class MiniZeroEloDaemon:
                     player = MiniZeroConsolePlayer(model_pt, cfg, sims, gpu_id=self.gpu_id)
                 self._opp_consoles[key] = (player, str(model_pt))
             return "console", player
+
+    def _close_consoles(self) -> None:
+        if self._cand_console is not None:
+            self._cand_console.close()
+            self._cand_console = None
+        for player, _ in self._opp_consoles.values():
+            player.close()
+        self._opp_consoles.clear()
 
     def _play_benchmark_rung(
         self,
@@ -1231,6 +1244,7 @@ class MiniZeroEloDaemon:
                 out["self_elo"] = self_elo
             return out
         finally:
+            self._close_consoles()
             shutil.rmtree(snap_dir, ignore_errors=True)
 
     def step_once(self) -> Optional[Dict[str, float]]:
@@ -1280,12 +1294,7 @@ class MiniZeroEloDaemon:
             self.close()
 
     def close(self) -> None:
-        if self._cand_console is not None:
-            self._cand_console.close()
-            self._cand_console = None
-        for player, _ in self._opp_consoles.values():
-            player.close()
-        self._opp_consoles.clear()
+        self._close_consoles()
         self.learner_tb.close()
         self.eval_tb.close()
         self.elo_tb.close()
