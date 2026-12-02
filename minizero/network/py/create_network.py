@@ -18,7 +18,8 @@ def create_network(game_name="tietactoe",
                    network_type_name="alphazero",
                    norm_type="BN",
                    policy_head_type="flat",
-                   policy_head_embed_dim=32):
+                   policy_head_embed_dim=32,
+                   block_type="resnet"):
 
     network = None
     if network_type_name == "alphazero":
@@ -35,7 +36,8 @@ def create_network(game_name="tietactoe",
                                    discrete_value_size,
                                    norm_type=norm_type,
                                    policy_head_type=policy_head_type,
-                                   policy_head_embed_dim=policy_head_embed_dim)
+                                   policy_head_embed_dim=policy_head_embed_dim,
+                                   block_type=block_type)
     elif network_type_name == "muzero":
         if "atari" in game_name:
             network = MuZeroAtariNetwork(game_name,
@@ -65,7 +67,8 @@ def create_network(game_name="tietactoe",
                                     discrete_value_size,
                                     norm_type=norm_type,
                                     policy_head_type=policy_head_type,
-                                    policy_head_embed_dim=policy_head_embed_dim)
+                                    policy_head_embed_dim=policy_head_embed_dim,
+                                    block_type=block_type)
     else:
         assert False
 

@@ -198,7 +198,8 @@ class Model:
                                       py.get_nn_type_name(),
                                       norm_type=py.get_nn_norm_type(),
                                       policy_head_type=py.get_nn_policy_head_type(),
-                                      policy_head_embed_dim=py.get_nn_policy_head_embed_dim())
+                                      policy_head_embed_dim=py.get_nn_policy_head_embed_dim(),
+                                      block_type=py.get_nn_block_type() if hasattr(py, "get_nn_block_type") else "resnet")
         self.network.to(self.device)
         use_fused = (self.device.type == "cuda")
         if py.get_optimizer().lower() == "adam":

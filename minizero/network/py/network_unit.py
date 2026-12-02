@@ -40,6 +40,91 @@ class ResidualBlock(nn.Module):
         return x
 
 
+class GlobalPoolResidualBlock(nn.Module):
+    """KataGo-style residual block with spatially-equivariant global mean+max pooling bias.
+
+    Extracts compact global board context (total ships/production via mean, peak planet/threat
+    via max) mid-block and adds a learned channel bias back to all spatial cells. Because mean
+    and amax over (H, W) are strictly D4-invariant, this preserves exact 8-fold D4 equivariance.
+    """
+
+    def __init__(self, num_channels: int, norm_type: str = "LN"):
+        super(GlobalPoolResidualBlock, self).__init__()
+        g_channels = max(16, num_channels // 2)
+        self.conv1 = nn.Conv2d(num_channels, num_channels, kernel_size=3, padding=1)
+        self.bn1 = make_spatial_norm(norm_type, num_channels)
+        self.gp_conv = nn.Conv2d(num_channels, g_channels, kernel_size=1)
+        self.gp_norm = make_spatial_norm(norm_type, g_channels)
+        self.gp_fc = nn.Linear(2 * g_channels, num_channels)
+        self.conv2 = nn.Conv2d(num_channels, num_channels, kernel_size=3, padding=1)
+        self.bn2 = make_spatial_norm(norm_type, num_channels)
+
+        # Zero-init global bias projection so the block starts as a clean ResNet block.
+        nn.init.zeros_(self.gp_fc.weight)
+        nn.init.zeros_(self.gp_fc.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        residual = x
+        h = F.relu(self.bn1(self.conv1(x)))
+        g = F.relu(self.gp_norm(self.gp_conv(h)))
+        g_mean = g.mean(dim=(-2, -1))
+        g_max = g.amax(dim=(-2, -1))
+        g_bias = self.gp_fc(torch.cat([g_mean, g_max], dim=1)).unsqueeze(-1).unsqueeze(-1)
+        h = F.relu(h + g_bias)
+        h = self.bn2(self.conv2(h))
+        return F.relu(residual + h)
+
+
+class SEResidualBlock(nn.Module):
+    """LC0-style Squeeze-and-Excitation residual block with global mean+max scale & bias gating.
+
+    Preserves exact 8-fold D4 equivariance and initializes to identity gating (scale=1, bias=0).
+    """
+
+    def __init__(self, num_channels: int, norm_type: str = "LN"):
+        super(SEResidualBlock, self).__init__()
+        se_hidden = max(16, num_channels // 2)
+        self.conv1 = nn.Conv2d(num_channels, num_channels, kernel_size=3, padding=1)
+        self.bn1 = make_spatial_norm(norm_type, num_channels)
+        self.conv2 = nn.Conv2d(num_channels, num_channels, kernel_size=3, padding=1)
+        self.bn2 = make_spatial_norm(norm_type, num_channels)
+        self.se_fc1 = nn.Linear(2 * num_channels, se_hidden)
+        self.se_fc2 = nn.Linear(se_hidden, 2 * num_channels)
+
+        nn.init.zeros_(self.se_fc2.weight)
+        nn.init.zeros_(self.se_fc2.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        residual = x
+        h = F.relu(self.bn1(self.conv1(x)))
+        h = self.bn2(self.conv2(h))
+        g_mean = h.mean(dim=(-2, -1))
+        g_max = h.amax(dim=(-2, -1))
+        se = self.se_fc2(F.relu(self.se_fc1(torch.cat([g_mean, g_max], dim=1))))
+        scale_logit, bias = se.chunk(2, dim=1)
+        # 2 * sigmoid(0) = 1.0 -> exact identity scaling at init
+        scale = 2.0 * torch.sigmoid(scale_logit).unsqueeze(-1).unsqueeze(-1)
+        h = h * scale + bias.unsqueeze(-1).unsqueeze(-1)
+        return F.relu(residual + h)
+
+
+def make_residual_blocks(num_blocks: int, num_channels: int, norm_type: str = "BN", block_type: str = "resnet") -> nn.ModuleList:
+    bt = block_type.lower()
+    if bt == "resnet":
+        return nn.ModuleList([ResidualBlock(num_channels, norm_type=norm_type) for _ in range(num_blocks)])
+    if bt == "global_pool":
+        # KataGo-style cadence: place GlobalPool on every 2nd block (and last block if num_blocks == 1)
+        return nn.ModuleList([
+            GlobalPoolResidualBlock(num_channels, norm_type=norm_type)
+            if (i % 2 == 1 or num_blocks == 1)
+            else ResidualBlock(num_channels, norm_type=norm_type)
+            for i in range(num_blocks)
+        ])
+    if bt == "se":
+        return nn.ModuleList([SEResidualBlock(num_channels, norm_type=norm_type) for _ in range(num_blocks)])
+    raise ValueError(f"Unsupported block_type: {block_type!r} (expected resnet, global_pool, or se)")
+
+
 class PolicyNetwork(nn.Module):
     def __init__(self, num_channels: int, channel_height: int, channel_width: int, action_size: int, norm_type: str = "BN"):
         super(PolicyNetwork, self).__init__()

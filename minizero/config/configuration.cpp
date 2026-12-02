@@ -79,6 +79,7 @@ int nn_num_hidden_channels = 256;
 int nn_num_value_hidden_channels = 256;
 std::string nn_type_name = "alphazero";
 std::string nn_norm_type = "BN";
+std::string nn_block_type = "resnet";
 std::string nn_policy_head_type = "flat";
 int nn_policy_head_embed_dim = 32;
 
@@ -196,6 +197,7 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("nn_num_value_hidden_channels", nn_num_value_hidden_channels, "hyperparameter for the model; the size of the hidden channels in the value network", "Network"); // ref: AGZ
     cl.addParameter("nn_type_name", nn_type_name, "the type of training algorithm and network: alphazero/muzero", "Network");
     cl.addParameter("nn_norm_type", nn_norm_type, "spatial normalization type: BN, LN, or GN", "Network");
+    cl.addParameter("nn_block_type", nn_block_type, "residual block architecture: resnet, global_pool, or se", "Network");
     cl.addParameter("nn_policy_head_type", nn_policy_head_type, "policy head architecture: flat or factored_spatial", "Network");
     cl.addParameter("nn_policy_head_embed_dim", nn_policy_head_embed_dim, "embedding dim for factored_spatial policy head", "Network");
 

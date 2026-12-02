@@ -4,18 +4,18 @@ import torch.nn.functional as F
 from .network_unit import (
     FactoredSpatialPolicyNetwork,
     PolicyNetwork,
-    ResidualBlock,
     ValueNetwork,
+    make_residual_blocks,
     make_spatial_norm,
 )
 
 
 class MuZeroRepresentationNetwork(nn.Module):
-    def __init__(self, num_input_channels, num_output_channels, num_blocks, norm_type="BN"):
+    def __init__(self, num_input_channels, num_output_channels, num_blocks, norm_type="BN", block_type="resnet"):
         super(MuZeroRepresentationNetwork, self).__init__()
         self.conv = nn.Conv2d(num_input_channels, num_output_channels, kernel_size=3, padding=1)
         self.bn = make_spatial_norm(norm_type, num_output_channels)
-        self.residual_blocks = nn.ModuleList([ResidualBlock(num_output_channels, norm_type=norm_type) for _ in range(num_blocks)])
+        self.residual_blocks = make_residual_blocks(num_blocks, num_output_channels, norm_type=norm_type, block_type=block_type)
 
     def forward(self, state):
         x = self.conv(state)
@@ -27,11 +27,11 @@ class MuZeroRepresentationNetwork(nn.Module):
 
 
 class MuZeroDynamicsNetwork(nn.Module):
-    def __init__(self, num_channels, num_action_feature_channels, num_blocks, norm_type="BN"):
+    def __init__(self, num_channels, num_action_feature_channels, num_blocks, norm_type="BN", block_type="resnet"):
         super(MuZeroDynamicsNetwork, self).__init__()
         self.conv = nn.Conv2d(num_channels + num_action_feature_channels, num_channels, kernel_size=3, padding=1)
         self.bn = make_spatial_norm(norm_type, num_channels)
-        self.residual_blocks = nn.ModuleList([ResidualBlock(num_channels, norm_type=norm_type) for _ in range(num_blocks)])
+        self.residual_blocks = make_residual_blocks(num_blocks, num_channels, norm_type=norm_type, block_type=block_type)
 
     def forward(self, hidden_state, action_plane):
         x = torch.cat((hidden_state, action_plane), dim=1)
@@ -105,7 +105,8 @@ class MuZeroNetwork(nn.Module):
                  discrete_value_size,
                  norm_type="BN",
                  policy_head_type="flat",
-                 policy_head_embed_dim=32):
+                 policy_head_embed_dim=32,
+                 block_type="resnet"):
         super(MuZeroNetwork, self).__init__()
         self.game_name = game_name
         self.num_input_channels = num_input_channels
@@ -122,6 +123,7 @@ class MuZeroNetwork(nn.Module):
         self.norm_type = norm_type
         self.policy_head_type = policy_head_type
         self.policy_head_embed_dim = policy_head_embed_dim
+        self.block_type = block_type
 
         # Galcon features are current-player-relative with 2 trailing turn planes (is_p1, is_p2).
         # Keeping latent hidden_state current-player-relative and carrying the +/-1 turn sign via
@@ -129,8 +131,8 @@ class MuZeroNetwork(nn.Module):
         self.use_turn_sign = game_name.startswith("galcon") and num_input_channels > 2
         trunk_in_channels = num_input_channels - 2 if self.use_turn_sign else num_input_channels
 
-        self.representation_network = MuZeroRepresentationNetwork(trunk_in_channels, num_hidden_channels, num_blocks, norm_type=norm_type)
-        self.dynamics_network = MuZeroDynamicsNetwork(num_hidden_channels, num_action_feature_channels, num_blocks, norm_type=norm_type)
+        self.representation_network = MuZeroRepresentationNetwork(trunk_in_channels, num_hidden_channels, num_blocks, norm_type=norm_type, block_type=block_type)
+        self.dynamics_network = MuZeroDynamicsNetwork(num_hidden_channels, num_action_feature_channels, num_blocks, norm_type=norm_type, block_type=block_type)
         self.prediction_network = MuZeroPredictionNetwork(
             num_hidden_channels,
             hidden_channel_height,

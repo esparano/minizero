@@ -81,6 +81,7 @@ extern int nn_num_hidden_channels;
 extern int nn_num_value_hidden_channels;
 extern std::string nn_type_name;
 extern std::string nn_norm_type;
+extern std::string nn_block_type;
 extern std::string nn_policy_head_type;
 extern int nn_policy_head_embed_dim;
 

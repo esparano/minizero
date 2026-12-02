@@ -1575,3 +1575,106 @@ def test_sampled_muzero_e2e_and_variants():
         eval_env.reset_seed(7)
         raw_mv = raw_player.pick_action(eval_env)
         assert raw_mv in set(eval_env.legal_actions())
+
+
+@pytest.mark.parametrize("block_type", ["global_pool", "se"])
+@pytest.mark.parametrize("network_type", ["alphazero", "muzero"])
+def test_global_pool_and_se_blocks_d4_equivariance_and_torchscript(block_type: str, network_type: str):
+    """Verify GlobalPool and SE residual blocks are D4-equivariant, P1/P2-symmetric, and TorchScript-exportable."""
+    from minizero.network.py.create_network import create_network
+    from minizero.network.py.network_unit import GlobalPoolResidualBlock, SEResidualBlock
+
+    torch.manual_seed(1234)
+    # 1. Exact 8-fold D4 equivariance of the block itself (with D4-symmetrized 3x3 kernels and active GP/SE weights)
+    blk = GlobalPoolResidualBlock(32, norm_type="LN") if block_type == "global_pool" else SEResidualBlock(32, norm_type="LN")
+    with torch.no_grad():
+        for name, param in blk.named_parameters():
+            if param.ndim == 4 and param.shape[-2:] == (3, 3):
+                # Average kernel over all 8 D4 symmetries so 3x3 conv is D4-equivariant
+                sym = sum(
+                    (torch.flip(torch.rot90(param, k=k, dims=(-2, -1)), dims=(-1,)) if fl else torch.rot90(param, k=k, dims=(-2, -1)))
+                    for k in range(4)
+                    for fl in (False, True)
+                ) / 8.0
+                param.copy_(sym)
+            elif any(k in name for k in ("gp_fc", "se_fc2")):
+                param.normal_(0.0, 0.25)
+    blk.eval()
+    h = torch.randn(2, 32, 8, 8)
+    with torch.no_grad():
+        y0 = blk(h)
+        for k in range(4):
+            for fl in (False, True):
+                ht = torch.rot90(h, k=k, dims=(-2, -1))
+                yt_exp = torch.rot90(y0, k=k, dims=(-2, -1))
+                if fl:
+                    ht = torch.flip(ht, dims=(-1,))
+                    yt_exp = torch.flip(yt_exp, dims=(-1,))
+                torch.testing.assert_close(blk(ht), yt_exp, atol=1e-5, rtol=1e-5)
+
+    # 2. Full network TorchScript export/reload parity & exact P1/P2 turn-sign symmetry
+    net = create_network(
+        game_name="galcon",
+        num_input_channels=58,
+        input_channel_height=8,
+        input_channel_width=8,
+        num_hidden_channels=32,
+        hidden_channel_height=8,
+        hidden_channel_width=8,
+        num_action_feature_channels=2,
+        num_blocks=4,
+        action_size=4097,
+        num_value_hidden_channels=64,
+        discrete_value_size=1,
+        network_type_name=network_type,
+        norm_type="LN",
+        policy_head_type="factored_spatial",
+        policy_head_embed_dim=32,
+        block_type=block_type,
+    )
+    with torch.no_grad():
+        for name, param in net.named_parameters():
+            if any(k in name for k in ("gp_fc", "se_fc2", "dst_proj", "src_bias_proj", "dst_bias_proj", "rel_dist_bias", "pass_fc2")):
+                param.normal_(0.0, 0.2)
+    net.eval()
+
+    scripted = torch.jit.script(net)
+    with tempfile.TemporaryDirectory(prefix=f"mz_galcon_{block_type}_") as td:
+        pt_path = Path(td) / "net.pt"
+        scripted.save(str(pt_path))
+        loaded = torch.jit.load(str(pt_path), map_location="cpu")
+        loaded.eval()
+
+        x_p1 = torch.randn(2, 58, 8, 8)
+        x_p1[:, 56] = 1.0
+        x_p1[:, 57] = 0.0
+        x_p2 = x_p1.clone()
+        x_p2[:, 56] = 0.0
+        x_p2[:, 57] = 1.0
+
+        with torch.no_grad():
+            if network_type == "alphazero":
+                out_eager = net(x_p1)
+                out_jit = loaded(x_p1)
+                out_p2 = loaded(x_p2)
+                torch.testing.assert_close(out_eager["policy_logit"], out_jit["policy_logit"], atol=1e-5, rtol=1e-5)
+                torch.testing.assert_close(out_eager["value"], out_jit["value"], atol=1e-5, rtol=1e-5)
+                # Exact P1/P2 shared-trunk symmetry: same policy, negated P1-frame value
+                torch.testing.assert_close(out_p2["policy_logit"], out_jit["policy_logit"], atol=1e-5, rtol=1e-5)
+                torch.testing.assert_close(out_p2["value"], -out_jit["value"], atol=1e-5, rtol=1e-5)
+            else:
+                out_eager = net.initial_inference(x_p1)
+                out_jit = loaded.initial_inference(x_p1)
+                out_p2 = loaded.initial_inference(x_p2)
+                torch.testing.assert_close(out_eager["policy_logit"], out_jit["policy_logit"], atol=1e-5, rtol=1e-5)
+                torch.testing.assert_close(out_eager["value"], out_jit["value"], atol=1e-5, rtol=1e-5)
+                torch.testing.assert_close(out_p2["policy_logit"], out_jit["policy_logit"], atol=1e-5, rtol=1e-5)
+                torch.testing.assert_close(out_p2["value"], -out_jit["value"], atol=1e-5, rtol=1e-5)
+                act_plane = torch.zeros(2, 2, 8, 8)
+                act_plane[:, 0, 1, 2] = 1.0
+                act_plane[:, 1, 5, 6] = 1.0
+                rec_eager = net.recurrent_inference(out_eager["hidden_state"], act_plane)
+                rec_jit = loaded.recurrent_inference(out_jit["hidden_state"], act_plane)
+                torch.testing.assert_close(rec_eager["policy_logit"], rec_jit["policy_logit"], atol=1e-5, rtol=1e-5)
+                torch.testing.assert_close(rec_eager["value"], rec_jit["value"], atol=1e-5, rtol=1e-5)
+

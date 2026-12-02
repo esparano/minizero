@@ -130,6 +130,7 @@ PYBIND11_MODULE(minizero_py, m)
     m.def("get_nn_discrete_value_size", []() { return kEnvInstance->getDiscreteValueSize(); });
     m.def("get_nn_type_name", []() { return config::nn_type_name; });
     m.def("get_nn_norm_type", []() { return config::nn_norm_type; });
+    m.def("get_nn_block_type", []() { return config::nn_block_type; });
     m.def("get_nn_policy_head_type", []() { return config::nn_policy_head_type; });
     m.def("get_nn_policy_head_embed_dim", []() { return config::nn_policy_head_embed_dim; });
     m.def("get_grad_clip_value", []() { return config::learner_grad_clip_value; });
@@ -264,7 +265,7 @@ PYBIND11_MODULE(minizero_py, m)
             return out;
         })
 #endif
-        ;
+        ; // NOLINT(whitespace/semicolon)
 
     py::class_<learner::DataLoader>(m, "DataLoader")
         .def(py::init<std::string>())

@@ -5,8 +5,8 @@ from .network_unit import (
     DiscreteValueNetwork,
     FactoredSpatialPolicyNetwork,
     PolicyNetwork,
-    ResidualBlock,
     ValueNetwork,
+    make_residual_blocks,
     make_spatial_norm,
 )
 
@@ -26,7 +26,8 @@ class AlphaZeroNetwork(nn.Module):
                  discrete_value_size,
                  norm_type="BN",
                  policy_head_type="flat",
-                 policy_head_embed_dim=32):
+                 policy_head_embed_dim=32,
+                 block_type="resnet"):
         super(AlphaZeroNetwork, self).__init__()
         self.game_name = game_name
         self.num_input_channels = num_input_channels
@@ -42,6 +43,7 @@ class AlphaZeroNetwork(nn.Module):
         self.norm_type = norm_type
         self.policy_head_type = policy_head_type
         self.policy_head_embed_dim = policy_head_embed_dim
+        self.block_type = block_type
 
         # Galcon features are current-player-relative with 2 trailing turn planes (is_p1, is_p2).
         # Feeding only the relative planes into the trunk gives exact P1/P2 symmetry sharing while
@@ -51,7 +53,7 @@ class AlphaZeroNetwork(nn.Module):
 
         self.conv = nn.Conv2d(trunk_in_channels, num_hidden_channels, kernel_size=3, padding=1)
         self.bn = make_spatial_norm(norm_type, num_hidden_channels)
-        self.residual_blocks = nn.ModuleList([ResidualBlock(num_hidden_channels, norm_type=norm_type) for _ in range(num_blocks)])
+        self.residual_blocks = make_residual_blocks(num_blocks, num_hidden_channels, norm_type=norm_type, block_type=block_type)
 
         if policy_head_type == "factored_spatial":
             policy_head_ch = min(32, max(16, num_hidden_channels))
