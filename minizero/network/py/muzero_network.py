@@ -1,15 +1,21 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from .network_unit import ResidualBlock, PolicyNetwork, ValueNetwork
+from .network_unit import (
+    FactoredSpatialPolicyNetwork,
+    PolicyNetwork,
+    ResidualBlock,
+    ValueNetwork,
+    make_spatial_norm,
+)
 
 
 class MuZeroRepresentationNetwork(nn.Module):
-    def __init__(self, num_input_channels, num_output_channels, num_blocks):
+    def __init__(self, num_input_channels, num_output_channels, num_blocks, norm_type="BN"):
         super(MuZeroRepresentationNetwork, self).__init__()
         self.conv = nn.Conv2d(num_input_channels, num_output_channels, kernel_size=3, padding=1)
-        self.bn = nn.BatchNorm2d(num_output_channels)
-        self.residual_blocks = nn.ModuleList([ResidualBlock(num_output_channels) for _ in range(num_blocks)])
+        self.bn = make_spatial_norm(norm_type, num_output_channels)
+        self.residual_blocks = nn.ModuleList([ResidualBlock(num_output_channels, norm_type=norm_type) for _ in range(num_blocks)])
 
     def forward(self, state):
         x = self.conv(state)
@@ -21,11 +27,11 @@ class MuZeroRepresentationNetwork(nn.Module):
 
 
 class MuZeroDynamicsNetwork(nn.Module):
-    def __init__(self, num_channels, num_action_feature_channels, num_blocks):
+    def __init__(self, num_channels, num_action_feature_channels, num_blocks, norm_type="BN"):
         super(MuZeroDynamicsNetwork, self).__init__()
         self.conv = nn.Conv2d(num_channels + num_action_feature_channels, num_channels, kernel_size=3, padding=1)
-        self.bn = nn.BatchNorm2d(num_channels)
-        self.residual_blocks = nn.ModuleList([ResidualBlock(num_channels) for _ in range(num_blocks)])
+        self.bn = make_spatial_norm(norm_type, num_channels)
+        self.residual_blocks = nn.ModuleList([ResidualBlock(num_channels, norm_type=norm_type) for _ in range(num_blocks)])
 
     def forward(self, hidden_state, action_plane):
         x = torch.cat((hidden_state, action_plane), dim=1)
@@ -38,10 +44,44 @@ class MuZeroDynamicsNetwork(nn.Module):
 
 
 class MuZeroPredictionNetwork(nn.Module):
-    def __init__(self, num_channels, channel_height, channel_width, action_size, num_value_hidden_channels):
+    def __init__(
+        self,
+        num_channels,
+        channel_height,
+        channel_width,
+        action_size,
+        num_value_hidden_channels,
+        norm_type="BN",
+        policy_head_type="flat",
+        policy_head_embed_dim=32,
+    ):
         super(MuZeroPredictionNetwork, self).__init__()
-        self.policy = PolicyNetwork(num_channels, channel_height, channel_width, action_size)
-        self.value = ValueNetwork(num_channels, channel_height, channel_width, num_value_hidden_channels)
+        if policy_head_type == "factored_spatial":
+            policy_head_ch = min(32, max(16, num_channels))
+            self.policy = FactoredSpatialPolicyNetwork(
+                num_channels,
+                channel_height,
+                channel_width,
+                action_size,
+                embed_dim=policy_head_embed_dim,
+                policy_head_channels=policy_head_ch,
+                pass_hidden_channels=max(64, 2 * policy_head_ch),
+                norm_type=norm_type,
+            )
+            value_head_ch = min(8, num_channels)
+        elif policy_head_type == "flat":
+            self.policy = PolicyNetwork(num_channels, channel_height, channel_width, action_size, norm_type=norm_type)
+            value_head_ch = 1
+        else:
+            raise ValueError(f"Unsupported policy_head_type: {policy_head_type!r}")
+        self.value = ValueNetwork(
+            num_channels,
+            channel_height,
+            channel_width,
+            num_value_hidden_channels,
+            norm_type=norm_type,
+            value_head_channels=value_head_ch,
+        )
 
     def forward(self, hidden_state):
         policy_logit = self.policy(hidden_state)
@@ -62,7 +102,10 @@ class MuZeroNetwork(nn.Module):
                  num_blocks,
                  action_size,
                  num_value_hidden_channels,
-                 discrete_value_size):
+                 discrete_value_size,
+                 norm_type="BN",
+                 policy_head_type="flat",
+                 policy_head_embed_dim=32):
         super(MuZeroNetwork, self).__init__()
         self.game_name = game_name
         self.num_input_channels = num_input_channels
@@ -76,10 +119,28 @@ class MuZeroNetwork(nn.Module):
         self.action_size = action_size
         self.num_value_hidden_channels = num_value_hidden_channels
         self.discrete_value_size = discrete_value_size
+        self.norm_type = norm_type
+        self.policy_head_type = policy_head_type
+        self.policy_head_embed_dim = policy_head_embed_dim
 
-        self.representation_network = MuZeroRepresentationNetwork(num_input_channels, num_hidden_channels, num_blocks)
-        self.dynamics_network = MuZeroDynamicsNetwork(num_hidden_channels, num_action_feature_channels, num_blocks)
-        self.prediction_network = MuZeroPredictionNetwork(num_hidden_channels, hidden_channel_height, hidden_channel_width, action_size, num_value_hidden_channels)
+        # Galcon features are current-player-relative with 2 trailing turn planes (is_p1, is_p2).
+        # Keeping latent hidden_state current-player-relative and carrying the +/-1 turn sign via
+        # sign-packing preserves exact P1/P2 weight sharing and D4 equivariance across all unroll depths.
+        self.use_turn_sign = game_name.startswith("galcon") and num_input_channels > 2
+        trunk_in_channels = num_input_channels - 2 if self.use_turn_sign else num_input_channels
+
+        self.representation_network = MuZeroRepresentationNetwork(trunk_in_channels, num_hidden_channels, num_blocks, norm_type=norm_type)
+        self.dynamics_network = MuZeroDynamicsNetwork(num_hidden_channels, num_action_feature_channels, num_blocks, norm_type=norm_type)
+        self.prediction_network = MuZeroPredictionNetwork(
+            num_hidden_channels,
+            hidden_channel_height,
+            hidden_channel_width,
+            action_size,
+            num_value_hidden_channels,
+            norm_type=norm_type,
+            policy_head_type=policy_head_type,
+            policy_head_embed_dim=policy_head_embed_dim,
+        )
 
     @torch.jit.export
     def get_type_name(self):
@@ -136,6 +197,15 @@ class MuZeroNetwork(nn.Module):
     @torch.jit.export
     def initial_inference(self, state):
         # representation + prediction
+        if self.use_turn_sign:
+            turn_sign = state[:, -2:-1, 0, 0] - state[:, -1:, 0, 0]
+            core_h = self.representation_network(state[:, :-2])
+            core_h = self.scale_hidden_state(core_h)
+            policy_logit, value = self.prediction_network(core_h)
+            value = value * turn_sign
+            policy = torch.softmax(policy_logit, dim=1)
+            hidden_state = (core_h + 1e-3) * turn_sign.unsqueeze(-1).unsqueeze(-1)
+            return {"policy_logit": policy_logit, "policy": policy, "value": value, "hidden_state": hidden_state}
         hidden_state = self.representation_network(state)
         hidden_state = self.scale_hidden_state(hidden_state)
         policy_logit, value = self.prediction_network(hidden_state)
@@ -145,6 +215,18 @@ class MuZeroNetwork(nn.Module):
     @torch.jit.export
     def recurrent_inference(self, hidden_state, action_plane):
         # dynamics + prediction
+        if self.use_turn_sign:
+            mean_h = hidden_state.mean(dim=[1, 2, 3], keepdim=True)
+            prev_sign = torch.where(mean_h >= 0.0, torch.ones_like(mean_h), -torch.ones_like(mean_h))
+            prev_core_h = hidden_state * prev_sign - 1e-3
+            next_core_h = self.dynamics_network(prev_core_h, action_plane)
+            next_core_h = self.scale_hidden_state(next_core_h)
+            cur_sign = -prev_sign
+            policy_logit, value = self.prediction_network(next_core_h)
+            value = value * cur_sign.view(-1, 1)
+            policy = torch.softmax(policy_logit, dim=1)
+            next_hidden_state = (next_core_h + 1e-3) * cur_sign
+            return {"policy_logit": policy_logit, "policy": policy, "value": value, "hidden_state": next_hidden_state}
         next_hidden_state = self.dynamics_network(hidden_state, action_plane)
         next_hidden_state = self.scale_hidden_state(next_hidden_state)
         policy_logit, value = self.prediction_network(next_hidden_state)

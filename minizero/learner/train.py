@@ -362,7 +362,9 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
             batch_values = network_output['value'].to('cpu').detach().numpy() if use_per else None
             loss_step_policy, loss_step_value, loss_step_reward = calculate_loss(network_output, label_policy[:, 0], label_value[:, 0], None, loss_scale)
             add_training_info(training_info, 'loss_policy_0', loss_step_policy)
-            add_training_info(training_info, 'accuracy_policy_0', calculate_accuracy(network_output["policy_logit"], label_policy[:, 0], py.get_batch_size()))
+            acc_policy_0 = calculate_accuracy(network_output["policy_logit"], label_policy[:, 0], py.get_batch_size())
+            add_training_info(training_info, 'accuracy_policy_0', acc_policy_0)
+            add_training_info(training_info, 'accuracy_policy', acc_policy_0)
             add_training_info(training_info, 'loss_value_0', loss_step_value)
             diag = calculate_policy_and_value_diagnostics(
                 network_output,
@@ -394,6 +396,7 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
                 data_loader.update_priority(sampled_index, batch_values)
             loss = loss_policy + py.get_value_loss_scale() * loss_value + loss_reward
 
+            add_training_info(training_info, 'loss_total', loss)
             add_training_info(training_info, 'loss_policy', loss_policy)
             add_training_info(training_info, 'loss_value', loss_value)
             if "reward_logit" in network_output:

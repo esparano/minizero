@@ -27,6 +27,7 @@ from galcon_bot_arena.sim.fast_sim_cpp import EnvCppSimHandle
 from galcon_bot_arena.sim.rules import g2_planet_radius
 from galcon_bot_arena.sim.sim import Planet as ArenaPlanet
 from minizero.network.py.alphazero_network import AlphaZeroNetwork
+from minizero.network.py.muzero_network import MuZeroNetwork
 from minizero.network.py.network_unit import FactoredSpatialPolicyNetwork
 
 LANDING_BUCKETS_7 = (
@@ -1194,3 +1195,377 @@ def test_galcon_discounted_value_targets():
                     f"gamma={gamma}, env_id={env_id}, pos={pos}: got {value[i, 0]}, expected {expected}"
                 )
             assert len(seen_pos) >= 15
+
+
+@pytest.mark.parametrize("norm_type", ["LN", "GN"])
+def test_muzero_network_d4_turn_sign_grad_and_torchscript(norm_type: str):
+    """Verify MuZeroNetwork D4 equivariance, multi-step P1/P2 antisymmetry, grad flow, and TorchScript parity."""
+    torch.manual_seed(0)
+    net = MuZeroNetwork(
+        game_name="galcon_6p_8x8",
+        num_input_channels=58,
+        input_channel_height=8,
+        input_channel_width=8,
+        num_hidden_channels=16,
+        hidden_channel_height=8,
+        hidden_channel_width=8,
+        num_action_feature_channels=2,
+        num_blocks=2,
+        action_size=4097,
+        num_value_hidden_channels=32,
+        discrete_value_size=1,
+        norm_type=norm_type,
+        policy_head_type="factored_spatial",
+        policy_head_embed_dim=16,
+    ).eval()
+
+    # Randomize zero-initialized policy head weights so all factored spatial terms are active
+    with torch.no_grad():
+        for p in net.prediction_network.policy.parameters():
+            p.normal_(0.0, 0.2)
+
+    rel_state = torch.randn(3, 56, 8, 8)
+    p1_plane = torch.ones(3, 1, 8, 8)
+    p2_plane = torch.zeros(3, 1, 8, 8)
+    state_p1 = torch.cat([rel_state, p1_plane, p2_plane], dim=1)
+    state_p2 = torch.cat([rel_state, p2_plane, p1_plane], dim=1)
+    act_plane_1 = torch.zeros(3, 2, 8, 8)
+    act_plane_1[:, 0, 1, 2] = 1.0
+    act_plane_1[:, 1, 5, 6] = 1.0
+    act_plane_2 = torch.zeros(3, 2, 8, 8)
+    act_plane_2[:, 0, 6, 3] = 1.0
+    act_plane_2[:, 1, 0, 4] = 1.0
+
+    # 1. Exact P1/P2 symmetry sharing & value antisymmetry across initial + 2 recurrent unroll steps
+    with torch.no_grad():
+        o0_p1 = net.initial_inference(state_p1)
+        o0_p2 = net.initial_inference(state_p2)
+        torch.testing.assert_close(o0_p1["policy_logit"], o0_p2["policy_logit"], atol=1e-6, rtol=0.0)
+        torch.testing.assert_close(o0_p1["value"], -o0_p2["value"], atol=1e-6, rtol=0.0)
+
+        o1_p1 = net.recurrent_inference(o0_p1["hidden_state"], act_plane_1)
+        o1_p2 = net.recurrent_inference(o0_p2["hidden_state"], act_plane_1)
+        torch.testing.assert_close(o1_p1["policy_logit"], o1_p2["policy_logit"], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(o1_p1["value"], -o1_p2["value"], atol=1e-5, rtol=1e-5)
+
+        o2_p1 = net.recurrent_inference(o1_p1["hidden_state"], act_plane_2)
+        o2_p2 = net.recurrent_inference(o1_p2["hidden_state"], act_plane_2)
+        torch.testing.assert_close(o2_p1["policy_logit"], o2_p2["policy_logit"], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(o2_p1["value"], -o2_p2["value"], atol=1e-5, rtol=1e-5)
+
+    # 2. Exact 8-fold D4 equivariance of scale_hidden_state + prediction_network.policy
+    # (3x3 Conv2d trunks learn D4 equivariance via DataLoader augmentation; the spatial head & scaling are exact)
+    env = mz_py.Environment()
+    base_h = net.scale_hidden_state(torch.randn(3, 16, 8, 8))
+    with torch.no_grad():
+        base_logits = net.prediction_network.policy(base_h)
+    for rot in range(8):
+        inv = REVERSED_ROT[rot]
+        src_pos = torch.tensor([env.rotate_position(p, inv) for p in range(64)], dtype=torch.long)
+        act_perm = torch.tensor([env.rotate_action(a, inv) for a in range(4097)], dtype=torch.long)
+        h_rot = base_h.reshape(3, 16, 64).index_select(2, src_pos).reshape(3, 16, 8, 8)
+        with torch.no_grad():
+            h_rot_scaled = net.scale_hidden_state(h_rot)
+            rot_logits = net.prediction_network.policy(h_rot_scaled)
+        torch.testing.assert_close(h_rot_scaled, h_rot, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(rot_logits, base_logits.index_select(1, act_perm), atol=1e-4, rtol=1e-4)
+
+    # 3. Verify clean gradient flow through sign-packed hidden states across unroll steps
+    net.train()
+    net.zero_grad()
+    g0 = net(state_p2)
+    g1 = net(g0["hidden_state"], act_plane_1)
+    g2 = net(g1["hidden_state"], act_plane_2)
+    loss = g2["policy_logit"].pow(2).mean() + g2["value"].pow(2).mean()
+    loss.backward()
+    for name, mod in (
+        ("representation", net.representation_network),
+        ("dynamics", net.dynamics_network),
+        ("prediction", net.prediction_network),
+    ):
+        grads = [p.grad for p in mod.parameters() if p.grad is not None]
+        assert grads, f"No gradients reached {name}_network"
+        assert any(float(g.abs().sum()) > 0.0 for g in grads), f"Zero gradients in {name}_network"
+        assert all(torch.isfinite(g).all() for g in grads), f"Non-finite gradients in {name}_network"
+
+    # 4. TorchScript export + load parity (CPU)
+    net.eval()
+    scripted = torch.jit.script(net)
+    with tempfile.TemporaryDirectory() as td:
+        pt_path = os.path.join(td, "galcon_mz_test.pt")
+        scripted.save(pt_path)
+        loaded = torch.jit.load(pt_path, map_location="cpu")
+        loaded.eval()
+        assert loaded.get_type_name() == "muzero"
+        assert loaded.get_game_name() == "galcon_6p_8x8"
+        assert loaded.get_num_input_channels() == 58
+        assert loaded.get_num_action_feature_channels() == 2
+        assert loaded.get_action_size() == 4097
+        with torch.no_grad():
+            eager0 = net.initial_inference(state_p2)
+            jit0 = loaded.initial_inference(state_p2)
+            jit0_fwd = loaded(state_p2)
+            eager1 = net.recurrent_inference(eager0["hidden_state"], act_plane_1)
+            jit1 = loaded.recurrent_inference(jit0["hidden_state"], act_plane_1)
+            jit1_fwd = loaded(jit0["hidden_state"], act_plane_1)
+        for k in ("policy_logit", "policy", "value", "hidden_state"):
+            torch.testing.assert_close(jit0[k], eager0[k], atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(jit0_fwd[k], eager0[k], atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(jit1[k], eager1[k], atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(jit1_fwd[k], eager1[k], atol=1e-5, rtol=1e-5)
+
+
+def test_sampled_muzero_e2e_and_variants():
+    """Verify Sampled Gumbel MuZero (with & without replacement) and Classic Sampled MuZero PUCT end-to-end."""
+    import re
+
+    exe = MINIZERO_ROOT / "build" / "galcon" / "minizero_galcon"
+    assert exe.is_file()
+
+    sampled_mz_cfg = MINIZERO_ROOT / "cfg" / "galcon_sampled_gmz_matched.cfg"
+    assert mz_py.load_config_file(str(sampled_mz_cfg))
+    assert mz_py.get_nn_type_name() == "muzero"
+    assert mz_py.use_gumbel() is True
+    assert mz_py.use_sampled_actions() is True
+    assert mz_py.get_sampled_action_size() == 8
+    assert mz_py.sampled_with_replacement() is True
+    assert math.isclose(mz_py.get_sampled_root_temperature(), 1.25, rel_tol=1e-6)
+
+    env_vars = os.environ.copy()
+    env_vars["CUDA_VISIBLE_DEVICES"] = ""
+    env_vars["OMP_NUM_THREADS"] = "1"
+    env_vars["MKL_NUM_THREADS"] = "1"
+    env_vars["PYTHONPATH"] = str(MINIZERO_ROOT)
+
+    policy_re = re.compile(r"P\[([^\]]+)\]")
+
+    def _run_sp_and_check_sgf(cfg_path: Path, pt_path: Path, extra_conf: str, max_k: int) -> list[str]:
+        conf_str = f"nn_file_name={pt_path}" + (f":{extra_conf}" if extra_conf else "")
+        sp_proc = subprocess.Popen(
+            [str(exe), "-mode", "sp", "-conf_file", str(cfg_path), "-conf_str", conf_str],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env_vars,
+            bufsize=1,
+        )
+        sgf_lines: list[str] = []
+        try:
+            assert sp_proc.stdin is not None and sp_proc.stdout is not None
+            sp_proc.stdin.write("start\n")
+            sp_proc.stdin.flush()
+            deadline = time.monotonic() + 30.0
+            while len(sgf_lines) < 2 and time.monotonic() < deadline:
+                line = sp_proc.stdout.readline()
+                if not line:
+                    break
+                if line.startswith("SelfPlay ") and "(;GM[galcon" in line:
+                    sgf = line[line.index("(;GM[galcon"):]
+                    if sgf.rstrip().endswith("#"):
+                        sgf = sgf.rstrip()[:-1].rstrip()
+                    sgf_lines.append(sgf)
+            sp_proc.stdin.write("stop\n")
+            sp_proc.stdin.flush()
+            sp_proc.stdin.close()
+            sp_proc.terminate()
+            sp_proc.wait(timeout=10)
+        finally:
+            if sp_proc.poll() is None:
+                sp_proc.kill()
+                sp_proc.wait()
+
+        assert len(sgf_lines) >= 2, f"Expected >=2 SGFs for conf={extra_conf!r}"
+        total_moves = 0
+        for sgf in sgf_lines:
+            assert "SD[" in sgf and "RE[" in sgf
+            p_tags = policy_re.findall(sgf)
+            assert len(p_tags) > 0
+            for p_str in p_tags:
+                entries = [e for e in p_str.split(",") if e]
+                assert 1 <= len(entries) <= max_k, f"Expected 1..{max_k} sampled entries, got {len(entries)} in {p_str}"
+                for entry in entries:
+                    aid_s, w_s = entry.split(":")
+                    aid = int(aid_s)
+                    w = float(w_s)
+                    assert 0 <= aid < 4097
+                    assert math.isfinite(w) and w > 0.0
+                total_moves += 1
+        assert total_moves >= 4
+        return sgf_lines
+
+    with tempfile.TemporaryDirectory(prefix="mz_galcon_sampled_mz_test_") as td:
+        td_path = Path(td)
+        (td_path / "model").mkdir()
+        (td_path / "sgf").mkdir()
+        (td_path / "op.log").write_text("")
+        (td_path / "Training.log").write_text("")
+        cfg_file = td_path / "galcon_sampled_mz.cfg"
+
+        unroll_steps = 3
+        conf_str = (
+            f"zero_training_directory={td_path}:"
+            "zero_num_threads=2:zero_num_parallel_games=2:"
+            "zero_num_games_per_iteration=2:zero_replay_buffer=2:"
+            "actor_num_simulation=8:actor_gumbel_sample_size=4:"
+            "actor_use_sampled_actions=true:actor_sampled_action_size=4:"
+            "actor_sampled_with_replacement=true:actor_sampled_root_temperature=1.25:"
+            f"learner_batch_size=8:learner_muzero_unrolling_step={unroll_steps}:"
+            "learner_training_step=2:learner_training_display_step=2:"
+            "learner_num_thread=1:"
+            "nn_type_name=muzero:nn_num_blocks=2:nn_num_hidden_channels=16:nn_num_value_hidden_channels=32:"
+            "env_galcon_max_episode_steps=16"
+        )
+        subprocess.run(
+            [str(exe), "-gen", str(cfg_file), "-conf_file", str(sampled_mz_cfg), "-conf_str", conf_str],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        # 1. Initialize CPU MuZero model
+        subprocess.run(
+            [sys.executable, str(MINIZERO_ROOT / "minizero/learner/train.py"), "galcon", str(td_path), str(cfg_file)],
+            input='train "" -1 -1\nquit\n',
+            text=True,
+            capture_output=True,
+            env=env_vars,
+            check=True,
+            timeout=60,
+        )
+        pt0 = td_path / "model" / "weight_iter_0.pt"
+        assert pt0.is_file()
+
+        # 2. Sampled Gumbel MuZero (with replacement, K=4, tau_root=1.25)
+        sgf_lines = _run_sp_and_check_sgf(cfg_file, pt0, "", max_k=4)
+        (td_path / "sgf" / "1.sgf").write_text("\n".join(sgf_lines) + "\n")
+
+        # 3. Sampled Gumbel MuZero (without replacement, K=4)
+        _run_sp_and_check_sgf(cfg_file, pt0, "actor_sampled_with_replacement=false", max_k=4)
+
+        # 4. Classic Sampled MuZero PUCT (Hubert et al. 2021, K=4)
+        _run_sp_and_check_sgf(
+            cfg_file,
+            pt0,
+            "actor_use_gumbel=false:actor_use_gumbel_noise=false:"
+            "actor_use_dirichlet_noise=true:actor_select_action_by_count=false:"
+            "actor_select_action_by_softmax_count=true",
+            max_k=4,
+        )
+
+        # 5. Edge case: K=1 in console mode
+        res_k1 = subprocess.run(
+            [
+                str(exe),
+                "-mode",
+                "console",
+                "-conf_file",
+                str(cfg_file),
+                "-conf_str",
+                f"nn_file_name={pt0}:actor_sampled_action_size=1:actor_gumbel_sample_size=2:actor_num_simulation=4",
+            ],
+            input="set_seed 42\ngenmove B\nquit\n",
+            text=True,
+            capture_output=True,
+            env=env_vars,
+            check=True,
+            timeout=30,
+        )
+        assert "= " in res_k1.stdout, res_k1.stderr
+
+        # 6. Verify C++ DataLoader samples unrolled MuZero batches cleanly
+        assert mz_py.load_config_file(str(cfg_file))
+        dl = mz_py.DataLoader(str(cfg_file))
+        dl.initialize()
+        dl.load_data_from_file(str(td_path / "sgf" / "1.sgf"))
+
+        bs = mz_py.get_batch_size()
+        features = np.zeros(bs * 58 * 8 * 8, dtype=np.float32)
+        action_features = np.zeros(bs * unroll_steps * 2 * 8 * 8, dtype=np.float32)
+        policy = np.zeros(bs * (unroll_steps + 1) * 4097, dtype=np.float32)
+        value = np.zeros(bs * (unroll_steps + 1) * 1, dtype=np.float32)
+        reward = np.zeros(bs * unroll_steps * 1, dtype=np.float32)
+        loss_scale = np.zeros(bs, dtype=np.float32)
+        sampled_index = np.zeros(bs * 2, dtype=np.int32)
+
+        dl.sample_data(features, action_features, policy, value, reward, loss_scale, sampled_index)
+        assert np.all(np.isfinite(features))
+        assert np.all(np.isfinite(action_features))
+        pol_3d = policy.reshape(bs, unroll_steps + 1, 4097)
+        assert np.all(np.isfinite(pol_3d))
+        np.testing.assert_allclose(pol_3d.sum(axis=2), np.ones((bs, unroll_steps + 1), dtype=np.float32), atol=1e-4)
+        assert np.all(np.isfinite(value))
+        assert np.all(reward == 0.0)
+
+        # 7. Run unrolled MuZero AdamW training steps & verify metrics + checkpoint eval
+        res_train = subprocess.run(
+            [sys.executable, str(MINIZERO_ROOT / "minizero/learner/train.py"), "galcon", str(td_path), str(cfg_file)],
+            input='train "weight_iter_0.pkl" 1 1\nquit\n',
+            text=True,
+            capture_output=True,
+            env=env_vars,
+            check=True,
+            timeout=60,
+        )
+        assert "Optimization_Done 2" in res_train.stdout, res_train.stderr
+        pt2 = td_path / "model" / "weight_iter_2.pt"
+        assert pt2.is_file()
+        assert "nan" not in res_train.stderr.lower(), res_train.stderr
+        for expected_key in (
+            "loss_total:",
+            "loss_policy:",
+            "loss_value:",
+            "accuracy_policy:",
+            "policy_entropy:",
+            "total_grad_norm_before_clip:",
+        ):
+            assert expected_key in res_train.stderr, f"Missing {expected_key} in op.log stderr:\n{res_train.stderr}"
+
+        from tools.eval_galcon_bots import MiniZeroConsolePlayer, MiniZeroPolicyPlayer
+
+        player = MiniZeroConsolePlayer(pt2, cfg_file, simulations=4, gpu_id=-1)
+        try:
+            player.reset_seed(7)
+            mv = player.genmove(1)
+            assert 0 <= mv < 4097
+        finally:
+            player.close()
+
+        # Verify MiniZeroConsolePlayer respects actor_use_gumbel=false (Classic Sampled MuZero PUCT)
+        puct_cfg_file = td_path / "galcon_sampled_mz_puct.cfg"
+        puct_cfg_file.write_text(
+            cfg_file.read_text(encoding="utf-8").replace("actor_use_gumbel=true", "actor_use_gumbel=false"),
+            encoding="utf-8",
+        )
+        puct_player = MiniZeroConsolePlayer(pt2, puct_cfg_file, simulations=4, gpu_id=-1)
+        try:
+            assert "actor_use_gumbel=" not in " ".join(str(a) for a in puct_player.proc.args)
+            puct_player.reset_seed(7)
+            puct_mv = puct_player.genmove(1)
+            assert 0 <= puct_mv < 4097
+        finally:
+            puct_player.close()
+
+        # Verify scalar value loss does not broadcast (B, 1) * (B,) into (B, B) under non-uniform PER weights
+        import minizero.learner.train as mz_train
+
+        mz_train.py = mz_py
+        assert mz_py.load_config_file(str(cfg_file))
+        net_out = {
+            "policy_logit": torch.zeros(2, 4097),
+            "value": torch.tensor([[1.0], [0.0]]),
+        }
+        lbl_pol = torch.zeros(2, 4097)
+        lbl_pol[:, 0] = 1.0
+        lbl_val = torch.tensor([[0.0], [0.0]])
+        per_weights = torch.tensor([1.0, 0.25])
+        _, val_loss, _ = mz_train.calculate_loss(net_out, lbl_pol, lbl_val, None, per_weights)
+        # Sample 0 has sq_err=1.0 * 1.0 = 1.0; sample 1 has sq_err=0.0 * 0.25 = 0.0 -> mean = 0.5
+        # (With the old (B,1)*(B,) broadcast bug this returned 0.3125 instead of 0.5)
+        assert math.isclose(float(val_loss.item()), 0.5, rel_tol=1e-6)
+
+        raw_player = MiniZeroPolicyPlayer(pt2, gpu_id=-1)
+        eval_env = mz_py.Environment()
+        eval_env.reset_seed(7)
+        raw_mv = raw_player.pick_action(eval_env)
+        assert raw_mv in set(eval_env.legal_actions())

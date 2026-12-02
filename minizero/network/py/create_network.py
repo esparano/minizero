@@ -62,7 +62,10 @@ def create_network(game_name="tietactoe",
                                     num_blocks,
                                     action_size,
                                     num_value_hidden_channels,
-                                    discrete_value_size)
+                                    discrete_value_size,
+                                    norm_type=norm_type,
+                                    policy_head_type=policy_head_type,
+                                    policy_head_embed_dim=policy_head_embed_dim)
     else:
         assert False
 

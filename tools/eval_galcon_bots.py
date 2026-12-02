@@ -115,7 +115,7 @@ def _bot_pick_action(bot, bot_name: str, env: mz_py.Environment, player: int, rn
 
 
 class MiniZeroConsolePlayer:
-    """Persistent C++ LibTorch Gumbel AlphaZero console worker."""
+    """Persistent C++ LibTorch MiniZero console worker."""
 
     def __init__(self, model_pt: Path, cfg_path: Path, simulations: int, gpu_id: int = 0) -> None:
         exe = MINIZERO_ROOT / "build" / "galcon" / "minizero_galcon"
@@ -127,7 +127,7 @@ class MiniZeroConsolePlayer:
         conf_str = (
             f"nn_file_name={model_pt}:"
             f"actor_num_simulation={simulations}:"
-            f"actor_use_gumbel=true:actor_use_gumbel_noise=false:"
+            f"actor_use_gumbel_noise=false:"
             f"actor_use_dirichlet_noise=false:"
             f"actor_select_action_by_count=true:actor_select_action_by_softmax_count=false:"
             f"actor_resign_threshold=-1.0:program_quiet=true"
