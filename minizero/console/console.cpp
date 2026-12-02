@@ -52,7 +52,10 @@ void Console::initialize()
         network_ = createNetwork(config::nn_file_name, gpu_id);
     }
     if (!actor_) {
-        uint64_t tree_node_size = static_cast<uint64_t>(config::actor_num_simulation + 1) * network_->getActionSize();
+        uint64_t max_branch = (config::actor_use_sampled_actions && config::actor_sampled_action_size > 0)
+                                  ? std::min<uint64_t>(network_->getActionSize(), static_cast<uint64_t>(config::actor_sampled_action_size))
+                                  : static_cast<uint64_t>(network_->getActionSize());
+        uint64_t tree_node_size = static_cast<uint64_t>(config::actor_num_simulation + 1) * max_branch;
         actor_ = actor::createActor(tree_node_size, network_);
     }
     actor_->setNetwork(network_);

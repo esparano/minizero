@@ -947,3 +947,183 @@ def test_elo_ladder_and_tb_mirror():
             tags = set(ea.Tags().get("scalars", []))
             missing = required - tags
             assert not missing, f"Missing TB tags in log/{sub}: {missing} (got {tags})"
+
+
+def test_sampled_alphazero_e2e_and_variants():
+    """Verify Sampled Gumbel AlphaZero (with & without replacement) and Classic Sampled PUCT."""
+    import re
+
+    exe = MINIZERO_ROOT / "build" / "galcon" / "minizero_galcon"
+    assert exe.is_file()
+
+    sampled_cfg = MINIZERO_ROOT / "cfg" / "galcon_sampled_gaz_matched.cfg"
+    assert mz_py.load_config_file(str(sampled_cfg))
+    assert mz_py.use_gumbel() is True
+    assert mz_py.use_sampled_actions() is True
+    assert mz_py.get_sampled_action_size() == 8
+    assert mz_py.sampled_with_replacement() is True
+    assert math.isclose(mz_py.get_sampled_root_temperature(), 1.25, rel_tol=1e-6)
+
+    env_vars = os.environ.copy()
+    env_vars["CUDA_VISIBLE_DEVICES"] = ""
+    env_vars["OMP_NUM_THREADS"] = "1"
+    env_vars["MKL_NUM_THREADS"] = "1"
+    env_vars["PYTHONPATH"] = str(MINIZERO_ROOT)
+
+    policy_re = re.compile(r"P\[([^\]]+)\]")
+
+    def _run_sp_and_check_sgf(cfg_path: Path, pt_path: Path, extra_conf: str, max_k: int) -> list[str]:
+        conf_str = f"nn_file_name={pt_path}" + (f":{extra_conf}" if extra_conf else "")
+        sp_proc = subprocess.Popen(
+            [str(exe), "-mode", "sp", "-conf_file", str(cfg_path), "-conf_str", conf_str],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env_vars,
+            bufsize=1,
+        )
+        sgf_lines: list[str] = []
+        try:
+            assert sp_proc.stdin is not None and sp_proc.stdout is not None
+            sp_proc.stdin.write("start\n")
+            sp_proc.stdin.flush()
+            deadline = time.monotonic() + 30.0
+            while len(sgf_lines) < 2 and time.monotonic() < deadline:
+                line = sp_proc.stdout.readline()
+                if not line:
+                    break
+                if line.startswith("SelfPlay ") and "(;GM[galcon" in line:
+                    sgf = line[line.index("(;GM[galcon"):]
+                    if sgf.rstrip().endswith("#"):
+                        sgf = sgf.rstrip()[:-1].rstrip()
+                    sgf_lines.append(sgf)
+            sp_proc.stdin.write("stop\n")
+            sp_proc.stdin.flush()
+            sp_proc.stdin.close()
+            sp_proc.terminate()
+            sp_proc.wait(timeout=10)
+        finally:
+            if sp_proc.poll() is None:
+                sp_proc.kill()
+                sp_proc.wait()
+
+        assert len(sgf_lines) >= 2, f"Expected >=2 SGFs for conf={extra_conf!r}"
+        total_moves = 0
+        for sgf in sgf_lines:
+            p_tags = policy_re.findall(sgf)
+            assert len(p_tags) > 0
+            for p_str in p_tags:
+                entries = [e for e in p_str.split(",") if e]
+                assert 1 <= len(entries) <= max_k, f"Expected 1..{max_k} sampled entries, got {len(entries)} in {p_str}"
+                for entry in entries:
+                    aid_s, w_s = entry.split(":")
+                    aid = int(aid_s)
+                    w = float(w_s)
+                    assert 0 <= aid < 4097
+                    assert math.isfinite(w) and w > 0.0
+                total_moves += 1
+        assert total_moves >= 4
+        return sgf_lines
+
+    with tempfile.TemporaryDirectory(prefix="mz_galcon_sampled_test_") as td:
+        td_path = Path(td)
+        (td_path / "model").mkdir()
+        (td_path / "sgf").mkdir()
+        (td_path / "op.log").write_text("")
+        (td_path / "Training.log").write_text("")
+        cfg_file = td_path / "galcon_sampled.cfg"
+
+        conf_str = (
+            f"zero_training_directory={td_path}:"
+            "zero_num_threads=2:zero_num_parallel_games=2:"
+            "zero_num_games_per_iteration=2:zero_replay_buffer=2:"
+            "actor_num_simulation=8:actor_gumbel_sample_size=4:"
+            "actor_use_sampled_actions=true:actor_sampled_action_size=4:"
+            "actor_sampled_with_replacement=true:actor_sampled_root_temperature=1.25:"
+            "learner_batch_size=8:learner_training_step=2:learner_training_display_step=2:"
+            "learner_num_thread=1:"
+            "nn_num_blocks=2:nn_num_hidden_channels=16:nn_num_value_hidden_channels=32:"
+            "env_galcon_max_episode_steps=16"
+        )
+        subprocess.run(
+            [str(exe), "-gen", str(cfg_file), "-conf_file", str(sampled_cfg), "-conf_str", conf_str],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        # 1. Initialize CPU model
+        subprocess.run(
+            [sys.executable, str(MINIZERO_ROOT / "minizero/learner/train.py"), "galcon", str(td_path), str(cfg_file)],
+            input='train "" -1 -1\nquit\n',
+            text=True,
+            capture_output=True,
+            env=env_vars,
+            check=True,
+            timeout=60,
+        )
+        pt0 = td_path / "model" / "weight_iter_0.pt"
+        assert pt0.is_file()
+
+        # 2. Sampled Gumbel (with replacement, K=4, tau_root=1.25)
+        sgf_lines = _run_sp_and_check_sgf(cfg_file, pt0, "", max_k=4)
+        (td_path / "sgf" / "1.sgf").write_text("\n".join(sgf_lines) + "\n")
+
+        # 3. Sampled Gumbel (without replacement, K=4)
+        _run_sp_and_check_sgf(cfg_file, pt0, "actor_sampled_with_replacement=false", max_k=4)
+
+        # 4. Classic Sampled PUCT (Hubert et al. 2021, K=4)
+        _run_sp_and_check_sgf(
+            cfg_file,
+            pt0,
+            "actor_use_gumbel=false:actor_use_gumbel_noise=false:"
+            "actor_use_dirichlet_noise=true:actor_select_action_by_count=false:"
+            "actor_select_action_by_softmax_count=true",
+            max_k=4,
+        )
+
+        # 5. Edge case: K=1 (single drawn action per node)
+        res_k1 = subprocess.run(
+            [
+                str(exe),
+                "-mode",
+                "console",
+                "-conf_file",
+                str(cfg_file),
+                "-conf_str",
+                f"nn_file_name={pt0}:actor_sampled_action_size=1:actor_gumbel_sample_size=2:actor_num_simulation=4",
+            ],
+            input="set_seed 42\ngenmove B\nquit\n",
+            text=True,
+            capture_output=True,
+            env=env_vars,
+            check=True,
+            timeout=30,
+        )
+        assert "= " in res_k1.stdout, res_k1.stderr
+
+        # 6. Train on sampled SGFs & verify finite loss and console eval
+        res_train = subprocess.run(
+            [sys.executable, str(MINIZERO_ROOT / "minizero/learner/train.py"), "galcon", str(td_path), str(cfg_file)],
+            input='train "weight_iter_0.pkl" 1 1\nquit\n',
+            text=True,
+            capture_output=True,
+            env=env_vars,
+            check=True,
+            timeout=60,
+        )
+        assert "Optimization_Done 2" in res_train.stdout, res_train.stderr
+        pt2 = td_path / "model" / "weight_iter_2.pt"
+        assert pt2.is_file()
+        assert "nan" not in res_train.stderr.lower(), res_train.stderr
+
+        from tools.eval_galcon_bots import MiniZeroConsolePlayer
+
+        player = MiniZeroConsolePlayer(pt2, cfg_file, simulations=4, gpu_id=-1)
+        try:
+            player.reset_seed(7)
+            mv = player.genmove(1)
+            assert 0 <= mv < 4097
+        finally:
+            player.close()

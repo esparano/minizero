@@ -100,6 +100,10 @@ PYBIND11_MODULE(minizero_py, m)
         return success;
     });
     m.def("use_gumbel", []() { return config::actor_use_gumbel; });
+    m.def("use_sampled_actions", []() { return config::actor_use_sampled_actions; });
+    m.def("get_sampled_action_size", []() { return config::actor_sampled_action_size; });
+    m.def("sampled_with_replacement", []() { return config::actor_sampled_with_replacement; });
+    m.def("get_sampled_root_temperature", []() { return config::actor_sampled_root_temperature; });
     m.def("get_zero_replay_buffer", []() { return config::zero_replay_buffer; });
     m.def("use_per", []() { return config::learner_use_per; });
     m.def("get_training_step", []() { return config::learner_training_step; });

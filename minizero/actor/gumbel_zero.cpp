@@ -29,7 +29,9 @@ std::string GumbelZero::getMCTSPolicy(const std::shared_ptr<MCTS>& mcts) const
         }
     }
     value_pi = (mcts->getRootNode()->getChild(0)->getAction().getPlayer() == env::charToPlayer(config::actor_mcts_value_flipping_player) ? -value_pi : value_pi);
-    float non_visited_node_value = 1.0 / (1 + config::actor_num_simulation) * (value_pi + (config::actor_num_simulation / pi_sum) * q_sum);
+    float non_visited_node_value = (pi_sum > 0.0f)
+                                       ? 1.0f / (1 + config::actor_num_simulation) * (value_pi + (config::actor_num_simulation / pi_sum) * q_sum)
+                                       : value_pi;
 
     // calculate completed Q-values
     std::unordered_map<int, float> new_logits;
@@ -95,8 +97,8 @@ void GumbelZero::sequentialHalving(const std::shared_ptr<MCTS>& mcts)
         for (int i = 0; i < mcts->getRootNode()->getNumChildren(); ++i) { candidates_.push_back(mcts->getRootNode()->getChild(i)); }
         sort(candidates_.begin(), candidates_.end(), [](const MCTSNode* lhs, const MCTSNode* rhs) { return lhs->getPolicyLogit() > rhs->getPolicyLogit(); });
         if (static_cast<int>(candidates_.size()) > config::actor_gumbel_sample_size) { candidates_.resize(config::actor_gumbel_sample_size); }
-        sample_size_ = config::actor_gumbel_sample_size;
-        simulation_budget_ = std::max(1.0, std::floor(config::actor_num_simulation / (std::log2(config::actor_gumbel_sample_size) * sample_size_)));
+        sample_size_ = std::max(1, config::actor_gumbel_sample_size);
+        simulation_budget_ = std::max(1.0, std::floor(config::actor_num_simulation / (std::log2(std::max(2, config::actor_gumbel_sample_size)) * sample_size_)));
     } else {
         bool all_candidates_reach_budget = true;
         for (auto node : candidates_) {
@@ -106,7 +108,7 @@ void GumbelZero::sequentialHalving(const std::shared_ptr<MCTS>& mcts)
         }
 
         if (all_candidates_reach_budget) {
-            int next_budget = std::floor(config::actor_num_simulation / (std::log2(config::actor_gumbel_sample_size) * sample_size_ / 2));
+            int next_budget = std::floor(config::actor_num_simulation / (std::log2(std::max(2, config::actor_gumbel_sample_size)) * sample_size_ / 2));
             if (next_budget > 0 && sample_size_ > 2) {
                 sample_size_ /= 2;
                 assert(sample_size_ > 0);

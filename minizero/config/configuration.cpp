@@ -31,6 +31,10 @@ bool actor_use_gumbel_noise = false;
 int actor_gumbel_sample_size = 16;
 float actor_gumbel_sigma_visit_c = 50;
 float actor_gumbel_sigma_scale_c = 1;
+bool actor_use_sampled_actions = false;
+int actor_sampled_action_size = 8;
+bool actor_sampled_with_replacement = true;
+float actor_sampled_root_temperature = 1.0f;
 float actor_resign_threshold = -0.9f;
 
 // zero parameters
@@ -143,6 +147,10 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("actor_gumbel_sample_size", actor_gumbel_sample_size, "hyperparameter for Gumbel Zero; the number of sampled actions", "Actor");                           // ref: GZ, Sec. 3
     cl.addParameter("actor_gumbel_sigma_visit_c", actor_gumbel_sigma_visit_c, "hyperparameter for the monotonically increasing transformation sigma in Gumbel Zero", "Actor"); // ref: GZ, Sec. 3.4
     cl.addParameter("actor_gumbel_sigma_scale_c", actor_gumbel_sigma_scale_c, "hyperparameter for the monotonically increasing transformation sigma in Gumbel Zero", "Actor"); // ref: GZ, Sec. 3.4
+    cl.addParameter("actor_use_sampled_actions", actor_use_sampled_actions, "true for enabling Sampled MCTS (Sampled AlphaZero / Sampled MuZero: expand at most K sampled actions per node)", "Actor");
+    cl.addParameter("actor_sampled_action_size", actor_sampled_action_size, "number of action draws K per expanded node when actor_use_sampled_actions is true", "Actor");
+    cl.addParameter("actor_sampled_with_replacement", actor_sampled_with_replacement, "true for Hubert et al. i.i.d. draws with replacement and empirical/IS prior; false for without-replacement Gumbel-Top-K", "Actor");
+    cl.addParameter("actor_sampled_root_temperature", actor_sampled_root_temperature, "root proposal temperature for sampled actions when exploration noise is enabled (uses exact IS correction)", "Actor");
     cl.addParameter("actor_resign_threshold", actor_resign_threshold, "the threshold determining when to resign in the actor", "Actor");                                       // ref: AG, Sec. Methods
 
     // zero parameters
