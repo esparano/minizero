@@ -1014,6 +1014,16 @@ uint32_t GalconEnvLoader::getMapSeed() const
     return static_cast<uint32_t>(std::stoul(sd));
 }
 
+std::vector<float> GalconEnvLoader::getValue(const int pos) const
+{
+    const float ret = getReturn();
+    const float discount = config::actor_mcts_reward_discount;
+    if (discount >= 1.0f || ret == 0.0f) { return {ret}; }
+    const int steps_to_end = std::max(0, static_cast<int>(action_pairs_.size()) - pos);
+    const double scale = std::pow(static_cast<double>(discount), steps_to_end);
+    return {static_cast<float>(static_cast<double>(ret) * scale)};
+}
+
 std::vector<float> GalconEnvLoader::getFeatures(const int pos, utils::Rotation rotation) const
 {
     GalconEnv env;

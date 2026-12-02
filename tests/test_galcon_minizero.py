@@ -1127,3 +1127,70 @@ def test_sampled_alphazero_e2e_and_variants():
             assert 0 <= mv < 4097
         finally:
             player.close()
+
+
+def test_galcon_discounted_value_targets():
+    """Verify GalconEnvLoader::getValue discounts terminal RE by gamma^(T - pos)."""
+    base_cfg = MINIZERO_ROOT / "cfg" / "galcon_gaz_matched.cfg"
+    base_text = base_cfg.read_text(encoding="utf-8")
+
+    # Build 3 synthetic 20-ply PASS games with RE=+1, RE=-1, and RE=0
+    T = 20
+    moves = "".join(f";{'B' if i % 2 == 0 else 'W'}[0]P[0:1]V[0]R[0]" for i in range(T))
+    outcomes = [1.0, -1.0, 0.0]
+    sgf_lines = [
+        f"(;GM[galcon_6p_8x8]RE[{ret:.6f}]OBS[]SD[{1000 + idx}]SZ[8]DLEN[0-{T - 1}]{moves})"
+        for idx, ret in enumerate(outcomes)
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="mz_galcon_discount_test_") as td:
+        td_path = Path(td)
+        sgf_file = td_path / "1.sgf"
+        sgf_file.write_text("\n".join(sgf_lines) + "\n", encoding="utf-8")
+
+        for gamma in (1.0, 0.995, 0.990):
+            cfg_lines = []
+            for ln in base_text.splitlines():
+                if ln.startswith("actor_mcts_reward_discount="):
+                    cfg_lines.append(f"actor_mcts_reward_discount={gamma}")
+                elif ln.startswith("learner_batch_size="):
+                    cfg_lines.append("learner_batch_size=128")
+                elif ln.startswith("learner_num_thread="):
+                    cfg_lines.append("learner_num_thread=1")
+                elif ln.startswith("zero_replay_buffer="):
+                    cfg_lines.append("zero_replay_buffer=2")
+                elif ln.startswith("zero_num_games_per_iteration="):
+                    cfg_lines.append("zero_num_games_per_iteration=10")
+                else:
+                    cfg_lines.append(ln)
+            cfg_path = td_path / f"galcon_g{int(round(gamma * 1000))}.cfg"
+            cfg_path.write_text("\n".join(cfg_lines) + "\n", encoding="utf-8")
+
+            assert mz_py.load_config_file(str(cfg_path))
+            dl = mz_py.DataLoader(str(cfg_path))
+            dl.initialize()
+            dl.load_data_from_file(str(sgf_file))
+
+            bs = 128
+            features = np.zeros((bs, 58, 8, 8), dtype=np.float32)
+            action_features = np.zeros((bs, 1), dtype=np.float32)
+            policy = np.zeros((bs, 4097), dtype=np.float32)
+            value = np.zeros((bs, 1), dtype=np.float32)
+            reward = np.zeros((bs, 1), dtype=np.float32)
+            loss_scale = np.zeros((bs,), dtype=np.float32)
+            sampled_index = np.zeros((2 * bs,), dtype=np.int32)
+
+            dl.sample_data(features, action_features, policy, value, reward, loss_scale, sampled_index)
+
+            seen_pos = set()
+            for i in range(bs):
+                env_id = int(sampled_index[2 * i])
+                pos = int(sampled_index[2 * i + 1])
+                assert 0 <= env_id < len(outcomes)
+                assert 0 <= pos < T
+                seen_pos.add(pos)
+                expected = outcomes[env_id] * (gamma ** (T - pos))
+                assert math.isclose(float(value[i, 0]), expected, rel_tol=1e-5, abs_tol=1e-6), (
+                    f"gamma={gamma}, env_id={env_id}, pos={pos}: got {value[i, 0]}, expected {expected}"
+                )
+            assert len(seen_pos) >= 15

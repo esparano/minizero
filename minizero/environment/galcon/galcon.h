@@ -140,7 +140,12 @@ public:
     void loadFromEnvironment(const GalconEnv& env, const std::vector<std::vector<std::pair<std::string, std::string>>>& action_info_history = {}) override;
     std::vector<float> getFeatures(const int pos, utils::Rotation rotation = utils::Rotation::kRotationNone) const override;
     std::vector<float> getActionFeatures(const int pos, utils::Rotation rotation = utils::Rotation::kRotationNone) const override;
-    inline std::vector<float> getValue(const int pos) const override { return {getReturn()}; }
+    std::vector<float> getValue(const int pos) const override;
+    inline std::vector<float> getReward(const int pos) const override
+    {
+        (void)pos;
+        return {0.0f};
+    }
     inline std::string name() const override { return kGalconName + "_" + std::to_string(config::env_galcon_num_planets) + "p_" + std::to_string(GalconEnv::computeGridWidth()) + "x" + std::to_string(GalconEnv::computeGridHeight()); }
     int getPolicySize() const override;
     int getRotatePosition(int position, utils::Rotation rotation) const override;
