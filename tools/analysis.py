@@ -1,9 +1,12 @@
 #!/usr/bin/env python
 
+import os
+import matplotlib
+if not os.environ.get("MPLBACKEND"):
+    matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.ticker as ticker
 import argparse
-import os
 import sys
 import time
 import re
@@ -127,21 +130,26 @@ def graph_print(tmp, iter):
                     myDict[f"[Iteration] {index}"] = []
                 myDict[f"[Iteration] {index}"].append(counter)
     plt.rcParams.update({'font.size': 30})
-    plt.figure(figsize=(25, 20))
-    for index in range(len(tmp)):
-        bool_print = True
-        width = 4
-        plt.plot([x * nn_step[index] for x in myDict[f"[Iteration] {index}"]], myDict[f"[SelfPlay Avg. Game Returns] {index}"], label=tmp[index], linewidth=width)
-    if bool_print:
-        plt.title(f'[SelfPlay Avg. Game Returns] graph', fontsize=30)
-        plt.legend(loc='upper center', bbox_to_anchor=(0.5, -0.05), ncol=1)
-        plt.xlabel('nn steps', fontsize=30)
-        plt.ylabel('Return', fontsize=30)
-        plt.grid()
-        plt.tight_layout()
-        plt.show()
-        plt.savefig("compare_graph")
-        eprint("compare_graph")
+    fig = plt.figure(figsize=(25, 20))
+    try:
+        bool_print = False
+        for index in range(len(tmp)):
+            bool_print = True
+            width = 4
+            plt.plot([x * nn_step[index] for x in myDict[f"[Iteration] {index}"]], myDict[f"[SelfPlay Avg. Game Returns] {index}"], label=tmp[index], linewidth=width)
+        if bool_print:
+            plt.title(f'[SelfPlay Avg. Game Returns] graph', fontsize=30)
+            plt.legend(loc='upper center', bbox_to_anchor=(0.5, -0.05), ncol=1)
+            plt.xlabel('nn steps', fontsize=30)
+            plt.ylabel('Return', fontsize=30)
+            plt.grid()
+            plt.tight_layout()
+            if matplotlib.get_backend().lower() != "agg":
+                plt.show()
+            fig.savefig("compare_graph")
+            eprint("compare_graph")
+    finally:
+        plt.close(fig)
 
 
 def format_y_axis_labels(value, pos):
@@ -154,13 +162,8 @@ def format_y_axis_labels(value, pos):
 
 def analysis_(dir, path, iter, all: bool = False, name: bool = False):
     # read log
-    op_log = open(os.path.join(dir, "op.log"), 'r')
-    Training_log = open(os.path.join(dir, "Training.log"), 'r')
-    lines = []
-    lines.append(op_log.readlines())
-    lines.append(Training_log.readlines())
-    op_log.close()
-    Training_log.close()
+    with open(os.path.join(dir, "op.log"), 'r') as op_log, open(os.path.join(dir, "Training.log"), 'r') as Training_log:
+        lines = [op_log.readlines(), Training_log.readlines()]
     # plt target
     myDict, learner_training_display_step, learner_training_step = get_myDict(lines, iter)
     sp_items = list(set([re.search(r'\[SelfPlay (?:Min\.|Max\.|Avg\.) (.*?)\]', key).group(1).replace("Game ", "")
@@ -172,58 +175,75 @@ def analysis_(dir, path, iter, all: bool = False, name: bool = False):
     if counter_subplot == 0 or len(myDict["Time"]) == 0:
         return
     plt.rcParams.update({'font.size': 30})
-    fig, axs = plt.subplots(1, counter_subplot, figsize=(25 * counter_subplot, 20))
-    counter_fig = 0
-    for item in sorted(Fig_list):
-        fig_one = plt.figure(figsize=(25, 20))
-        ax1 = fig_one.add_subplot(111)
-        ax2 = ax1.twiny()
-        width = 4
-        legend_fontsize = 30
-        bool_print = False
-        for key in sorted(myDict.keys()):
-            if re.search(r'SelfPlay (?:Min\.|Max\.|Avg\.) ' + item, key.replace("Game ", "")):
-                bool_print = True
-                step_interval = learner_training_step
-                legend_fontsize = min(legend_fontsize, 30 if len(key) <= 30 else 20)
-                linecolor = 'red' if "Avg." in key else None
-                ax1.plot([x * step_interval for x in myDict["[Iteration]"][-len(myDict[key]):]], myDict[key], label=f'{key}', linewidth=width, color=linecolor)
-                axs[counter_fig].plot([x * step_interval for x in myDict["[Iteration]"][-len(myDict[key]):]], myDict[key], label=f'{key}', linewidth=width, color=linecolor)
-                ax1.yaxis.set_major_formatter(ticker.FuncFormatter(format_y_axis_labels))
-            elif "SelfPlay" not in key and item in key:
-                bool_print = True
-                step_interval = learner_training_step if "Time" in item else learner_training_display_step
-                legend_fontsize = min(legend_fontsize, 30 if len(key) <= 30 else 20)
-                ax1.plot([(x + 1) * step_interval for x in list(range(len(myDict[key])))], myDict[key], label=f'{key}', linewidth=width)
-                axs[counter_fig].plot([(x + 1) * step_interval for x in list(range(len(myDict[key])))], myDict[key], label=f'{key}', linewidth=width)
-        if bool_print:
-            plt.title(f'{item} of {dir}', fontsize=30)
-            axs[counter_fig].set_title(f'{item} of {dir}')
-            ax1.legend(loc='upper center', bbox_to_anchor=(0.5, -0.05), ncol=3, fontsize=legend_fontsize)
-            axs[counter_fig].legend(loc='upper center', bbox_to_anchor=(0.5, -0.05), ncol=3, fontsize=legend_fontsize)
-            ax1.set_xlabel('nn steps', fontsize=30)
-            ax2.set_xlabel('iterations', fontsize=30)
-            ax2.set_xlim([ax1.get_xlim()[0] / learner_training_step, ax1.get_xlim()[1] / learner_training_step])
-            axs_twiny = axs[counter_fig].twiny()
-            axs_twiny.set_xlabel('iterations', fontsize=30)
-            axs_twiny.set_xlim([ax1.get_xlim()[0] / learner_training_step, ax1.get_xlim()[1] / learner_training_step])
-            ax1.set_ylabel(f'{item}', fontsize=30)
-            axs[counter_fig].set(xlabel='nn steps', ylabel=f'{item}')
-            ax1.grid()
-            axs[counter_fig].grid()
-            plt.tight_layout()
-            dir = os.path.dirname(dir + "/")
-            fig_file = os.path.join(path, f'{dir.split("/")[-1]}_{re.sub(r"[^A-Za-z0-9]+", "_", item).strip("_")}.png')
-            plt.savefig(fig_file)
-            if name:
-                eprint(fig_file)
-            plt.cla()
-            counter_fig += 1
+    fig = None
+    axs = None
     if all:
-        fig.tight_layout()
-        fig.savefig(os.path.join(f'{path}', f'{str(dir.split("/")[-1])}.png'))
-        eprint(os.path.join(f'{path}', f'{str(dir.split("/")[-1])}.png'))
-    plt.close('all')
+        fig, raw_axs = plt.subplots(1, counter_subplot, figsize=(25 * counter_subplot, 20))
+        axs = [raw_axs] if counter_subplot == 1 else raw_axs
+    dir_norm = os.path.dirname(dir + "/")
+    dir_name = dir_norm.split("/")[-1]
+    counter_fig = 0
+    try:
+        for item in sorted(Fig_list):
+            fig_one = plt.figure(figsize=(25, 20))
+            try:
+                ax1 = fig_one.add_subplot(111)
+                ax2 = ax1.twiny()
+                width = 4
+                legend_fontsize = 30
+                bool_print = False
+                for key in sorted(myDict.keys()):
+                    if re.search(r'SelfPlay (?:Min\.|Max\.|Avg\.) ' + item, key.replace("Game ", "")):
+                        bool_print = True
+                        step_interval = learner_training_step
+                        legend_fontsize = min(legend_fontsize, 30 if len(key) <= 30 else 20)
+                        linecolor = 'red' if "Avg." in key else None
+                        xs = [x * step_interval for x in myDict["[Iteration]"][-len(myDict[key]):]]
+                        ax1.plot(xs, myDict[key], label=f'{key}', linewidth=width, color=linecolor)
+                        if all:
+                            axs[counter_fig].plot(xs, myDict[key], label=f'{key}', linewidth=width, color=linecolor)
+                        ax1.yaxis.set_major_formatter(ticker.FuncFormatter(format_y_axis_labels))
+                    elif "SelfPlay" not in key and item in key:
+                        bool_print = True
+                        step_interval = learner_training_step if "Time" in item else learner_training_display_step
+                        legend_fontsize = min(legend_fontsize, 30 if len(key) <= 30 else 20)
+                        xs = [(x + 1) * step_interval for x in range(len(myDict[key]))]
+                        ax1.plot(xs, myDict[key], label=f'{key}', linewidth=width)
+                        if all:
+                            axs[counter_fig].plot(xs, myDict[key], label=f'{key}', linewidth=width)
+                if bool_print:
+                    ax1.set_title(f'{item} of {dir_norm}', fontsize=30)
+                    ax1.legend(loc='upper center', bbox_to_anchor=(0.5, -0.05), ncol=3, fontsize=legend_fontsize)
+                    ax1.set_xlabel('nn steps', fontsize=30)
+                    ax2.set_xlabel('iterations', fontsize=30)
+                    ax2.set_xlim([ax1.get_xlim()[0] / learner_training_step, ax1.get_xlim()[1] / learner_training_step])
+                    ax1.set_ylabel(f'{item}', fontsize=30)
+                    ax1.grid()
+                    if all:
+                        axs[counter_fig].set_title(f'{item} of {dir_norm}')
+                        axs[counter_fig].legend(loc='upper center', bbox_to_anchor=(0.5, -0.05), ncol=3, fontsize=legend_fontsize)
+                        axs_twiny = axs[counter_fig].twiny()
+                        axs_twiny.set_xlabel('iterations', fontsize=30)
+                        axs_twiny.set_xlim([ax1.get_xlim()[0] / learner_training_step, ax1.get_xlim()[1] / learner_training_step])
+                        axs[counter_fig].set(xlabel='nn steps', ylabel=f'{item}')
+                        axs[counter_fig].grid()
+                    fig_one.tight_layout()
+                    fig_file = os.path.join(path, f'{dir_name}_{re.sub(r"[^A-Za-z0-9]+", "_", item).strip("_")}.png')
+                    fig_one.savefig(fig_file)
+                    if name:
+                        eprint(fig_file)
+                    counter_fig += 1
+            finally:
+                plt.close(fig_one)
+        if all and fig is not None:
+            fig.tight_layout()
+            out_all = os.path.join(path, f'{dir_name}.png')
+            fig.savefig(out_all)
+            eprint(out_all)
+    finally:
+        if fig is not None:
+            plt.close(fig)
+        plt.close('all')
 
 
 if __name__ == '__main__':

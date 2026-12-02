@@ -60,6 +60,9 @@ public:
     {
         assert(tree_node_size >= 0);
     }
+    virtual ~Tree() = default;
+    Tree(const Tree&) = delete;
+    Tree& operator=(const Tree&) = delete;
 
     inline void reset()
     {

@@ -9,7 +9,6 @@ import torch.optim as optim
 import numpy as np
 from pathlib import Path
 from minizero.network.py.create_network import create_network
-from tools.analysis import analysis
 from tools.galcon_behavior_metrics import compute_sgf_action0_rate
 from tools.tensorboard_logger import TensorBoardLogger
 
@@ -342,7 +341,10 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
     tb_writer.flush()
     print("Optimization_Done", model.training_step, flush=True)
     eprint("Optimization_Done", model.training_step)
-    analysis(training_dir, "analysis")
+    if os.environ.get("MINIZERO_RUN_ANALYSIS", "0").lower() in ("1", "true", "yes", "on"):
+        os.environ.setdefault("MPLBACKEND", "Agg")
+        from tools.analysis import analysis
+        analysis(training_dir, "analysis")
 
 
 if __name__ == '__main__':

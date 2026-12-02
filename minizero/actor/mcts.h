@@ -85,6 +85,11 @@ public:
 
     MCTS(uint64_t tree_node_size)
         : Tree(tree_node_size) {}
+    ~MCTS() override
+    {
+        delete[] static_cast<MCTSNode*>(nodes_);
+        nodes_ = nullptr;
+    }
 
     void reset() override;
     virtual bool isResign(const MCTSNode* selected_node) const;
