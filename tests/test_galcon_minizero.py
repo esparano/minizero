@@ -520,7 +520,13 @@ def test_end_to_end_selfplay_dataloader_and_training_step():
         assert np.all(np.isfinite(pol_2d))
         assert np.all(np.isfinite(value))
         np.testing.assert_allclose(pol_2d.sum(axis=1), np.ones(bs, dtype=np.float32), atol=1e-4)
-        assert set(np.unique(value).tolist()).issubset({-1.0, 0.0, 1.0})
+        # With mainlined actor_mcts_reward_discount=0.995 and max_episode_steps=40,
+        # terminal returns (±1.0) discount to ±(0.995 ** steps_to_end) (or 0.0 for draws).
+        assert np.all(np.abs(value) <= 1.0 + 1e-6)
+        nz = np.abs(value[value != 0.0])
+        assert nz.size > 0 and np.all(nz >= (0.995 ** 40) - 1e-4)
+        exponents = np.log(nz) / np.log(0.995)
+        np.testing.assert_allclose(exponents, np.round(exponents), atol=1e-3)
 
         # 4. Run 5 real PyTorch AdamW training steps & verify weight_iter_5.pt is saved
         res_train = subprocess.run(
