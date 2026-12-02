@@ -32,6 +32,7 @@ void ZeroLogger::createLog()
 
 void ZeroLogger::addLog(const std::string& log_str, std::fstream& log_file)
 {
+    boost::lock_guard<boost::mutex> lock(log_mutex_);
     log_file << TimeSystem::getTimeString("[Y/m/d_H:i:s.f] ") << log_str << std::endl;
     std::cerr << TimeSystem::getTimeString("[Y/m/d_H:i:s.f] ") << log_str << std::endl;
 }
@@ -104,9 +105,22 @@ ZeroSelfPlayData::ZeroSelfPlayData(std::string input_data)
 
 bool ZeroWorkerSharedData::getSelfPlayData(ZeroSelfPlayData& sp_data)
 {
-    if (sp_data_queue_.empty()) { return false; }
-
     boost::lock_guard<boost::mutex> lock(mutex_);
+    if (sp_data_queue_.empty()) { return false; }
+    sp_data = sp_data_queue_.front();
+    sp_data_queue_.pop();
+    return true;
+}
+
+bool ZeroWorkerSharedData::waitForSelfPlayData(ZeroSelfPlayData& sp_data, uint64_t& last_event_seq, int timeout_ms)
+{
+    boost::unique_lock<boost::mutex> lock(mutex_);
+    if (sp_data_queue_.empty() && worker_event_seq_ == last_event_seq) {
+        cv_.timed_wait(lock, boost::posix_time::milliseconds(timeout_ms), [&] {
+            return !sp_data_queue_.empty() || worker_event_seq_ != last_event_seq;
+        });
+    }
+    last_event_seq = worker_event_seq_;
     if (sp_data_queue_.empty()) { return false; }
     sp_data = sp_data_queue_.front();
     sp_data_queue_.pop();
@@ -125,6 +139,42 @@ int ZeroWorkerSharedData::getModelIetration()
     return model_iteration_;
 }
 
+void ZeroWorkerSharedData::setOptimizationPhase(bool active)
+{
+    {
+        boost::lock_guard<boost::mutex> lock(mutex_);
+        is_optimization_phase_ = active;
+        ++worker_event_seq_;
+    }
+    cv_.notify_all();
+}
+
+void ZeroWorkerSharedData::notifyEvent()
+{
+    {
+        boost::lock_guard<boost::mutex> lock(mutex_);
+        ++worker_event_seq_;
+    }
+    cv_.notify_all();
+}
+
+uint64_t ZeroWorkerSharedData::getEventSeq()
+{
+    boost::lock_guard<boost::mutex> lock(mutex_);
+    return worker_event_seq_;
+}
+
+void ZeroWorkerSharedData::waitOptimizationEvent(uint64_t& last_event_seq, int timeout_ms)
+{
+    boost::unique_lock<boost::mutex> lock(mutex_);
+    if (is_optimization_phase_ && worker_event_seq_ == last_event_seq) {
+        cv_.timed_wait(lock, boost::posix_time::milliseconds(timeout_ms), [&] {
+            return !is_optimization_phase_ || worker_event_seq_ != last_event_seq;
+        });
+    }
+    last_event_seq = worker_event_seq_;
+}
+
 void ZeroWorkerHandler::handleReceivedMessage(const std::string& message)
 {
     std::vector<std::string> args;
@@ -133,31 +183,34 @@ void ZeroWorkerHandler::handleReceivedMessage(const std::string& message)
     if (args[0] == "Info") {
         name_ = args[1];
         type_ = args[2];
-        boost::lock_guard<boost::mutex> lock(shared_data_.worker_mutex_);
-        shared_data_.logger_.addWorkerLog("[Worker Connection] " + getName() + " " + getType());
-        if (type_ == "sp") {
-            std::string job_command = "";
-            job_command += "Job_SelfPlay ";
-            job_command += config::zero_training_directory + " ";
-            job_command += "nn_file_name=" + config::zero_training_directory + "/model/weight_iter_" + std::to_string(shared_data_.getModelIetration()) + ".pt";
-            job_command += ":program_auto_seed=false:program_seed=" + std::to_string(utils::Random::randInt());
-            write(job_command);
-            syncConfig();
-        } else if (type_ == "op") {
-            if (shared_data_.num_op_worker_ >= 1) {
-                shared_data_.logger_.addWorkerLog("[Worker Error] Receive multiple op workers");
+        {
+            boost::lock_guard<boost::mutex> lock(shared_data_.worker_mutex_);
+            shared_data_.logger_.addWorkerLog("[Worker Connection] " + getName() + " " + getType());
+            if (type_ == "sp") {
+                std::string job_command = "";
+                job_command += "Job_SelfPlay ";
+                job_command += config::zero_training_directory + " ";
+                job_command += "nn_file_name=" + config::zero_training_directory + "/model/weight_iter_" + std::to_string(shared_data_.getModelIetration()) + ".pt";
+                job_command += ":program_auto_seed=false:program_seed=" + std::to_string(utils::Random::randInt());
+                write(job_command);
+                syncConfig();
+            } else if (type_ == "op") {
+                if (shared_data_.num_op_worker_ >= 1) {
+                    shared_data_.logger_.addWorkerLog("[Worker Error] Receive multiple op workers");
+                    shared_data_.logger_.addWorkerLog("[Worker Disconnection] " + getName() + " " + getType());
+                    ConnectionHandler::close();
+                } else {
+                    ++shared_data_.num_op_worker_;
+                    write("Job_Optimization " + config::zero_training_directory);
+                    syncConfig();
+                }
+            } else {
                 shared_data_.logger_.addWorkerLog("[Worker Disconnection] " + getName() + " " + getType());
                 ConnectionHandler::close();
-            } else {
-                ++shared_data_.num_op_worker_;
-                write("Job_Optimization " + config::zero_training_directory);
-                syncConfig();
             }
-        } else {
-            shared_data_.logger_.addWorkerLog("[Worker Disconnection] " + getName() + " " + getType());
-            ConnectionHandler::close();
+            is_idle_ = true;
         }
-        is_idle_ = true;
+        shared_data_.notifyEvent();
     } else if (args[0] == "SelfPlay") {
         if (message.find("SelfPlay", message.find("SelfPlay", 0) + 1) != std::string::npos || message.back() != '#') {
             shared_data_.logger_.addWorkerLog("[Worker Error] Receive broken self-play games");
@@ -165,17 +218,24 @@ void ZeroWorkerHandler::handleReceivedMessage(const std::string& message)
         }
 
         ZeroSelfPlayData sp_data(message); // create data before lock for efficiency
-        boost::lock_guard<boost::mutex> lock(shared_data_.mutex_);
-        shared_data_.sp_data_queue_.push(sp_data);
+        {
+            boost::lock_guard<boost::mutex> lock(shared_data_.mutex_);
+            shared_data_.sp_data_queue_.push(sp_data);
 
-        // print number of games if the queue already received many games in buffer
-        if (shared_data_.sp_data_queue_.size() % std::max(1, static_cast<int>(config::zero_num_games_per_iteration * 0.25)) == 0) {
-            shared_data_.logger_.addTrainingLog("[SelfPlay Game Buffer] " + std::to_string(shared_data_.sp_data_queue_.size()) + " games");
+            // print number of games if the queue already received many games in buffer
+            if (shared_data_.sp_data_queue_.size() % std::max(1, static_cast<int>(config::zero_num_games_per_iteration * 0.25)) == 0) {
+                shared_data_.logger_.addTrainingLog("[SelfPlay Game Buffer] " + std::to_string(shared_data_.sp_data_queue_.size()) + " games");
+            }
         }
+        shared_data_.cv_.notify_all();
     } else if (args[0] == "Optimization_Done") {
-        boost::lock_guard<boost::mutex> lock(shared_data_.mutex_);
-        shared_data_.model_iteration_ = stoi(args[1]);
-        shared_data_.is_optimization_phase_ = false;
+        {
+            boost::lock_guard<boost::mutex> lock(shared_data_.mutex_);
+            shared_data_.model_iteration_ = stoi(args[1]);
+            shared_data_.is_optimization_phase_ = false;
+            ++shared_data_.worker_event_seq_;
+        }
+        shared_data_.cv_.notify_all();
     } else if (args[0] == "Log") {
         shared_data_.logger_.addWorkerLog("[Log] " + getName() + " " + getType() + ": " + message.substr(message.find(" ") + 1));
     } else {
@@ -195,10 +255,13 @@ void ZeroWorkerHandler::close()
 {
     if (isClosed()) { return; }
 
-    boost::lock_guard<boost::mutex> lock(shared_data_.worker_mutex_);
-    shared_data_.logger_.addWorkerLog("[Worker Disconnection] " + getName() + " " + getType());
-    ConnectionHandler::close();
-    if (getType() == "op") { --shared_data_.num_op_worker_; }
+    {
+        boost::lock_guard<boost::mutex> lock(shared_data_.worker_mutex_);
+        shared_data_.logger_.addWorkerLog("[Worker Disconnection] " + getName() + " " + getType());
+        ConnectionHandler::close();
+        if (getType() == "op") { --shared_data_.num_op_worker_; }
+    }
+    shared_data_.notifyEvent();
 }
 
 void ZeroWorkerHandler::syncConfig()
@@ -213,10 +276,29 @@ void ZeroServer::run()
     startAccept();
     std::cerr << TimeSystem::getTimeString("[Y/m/d_H:i:s.f] ") << "Server initialize over." << std::endl;
 
+    const bool overlap = config::zero_server_overlap_sp_op && config::zero_server_accept_different_model_games;
     for (config::zero_current_iteration = config::zero_start_iteration; config::zero_current_iteration <= config::zero_end_iteration; ++config::zero_current_iteration) {
-        syncConfig();
-        selfPlay();
-        optimization();
+        const bool is_last_iter = (config::zero_current_iteration == config::zero_end_iteration);
+        syncConfig("sp");
+        selfPlay(!overlap || is_last_iter);
+        if (overlap) {
+            // Strict <=1-iteration lag cap: finish previous iteration's OP before starting this iteration's OP.
+            // If previous OP is still running when SP finishes, pause SP so stale games cannot queue past 1 iter.
+            if (op_in_flight_) {
+                pollOptimizationState();
+                if (op_in_flight_) {
+                    stopJob("sp");
+                    waitForOptimization();
+                }
+            }
+            startOptimization(config::zero_current_iteration);
+            if (is_last_iter) {
+                waitForOptimization();
+            }
+        } else {
+            syncConfig("op");
+            optimization();
+        }
     }
 
     close();
@@ -234,10 +316,12 @@ void ZeroServer::initialize()
     nn_file_name = nn_file_name.substr(0, nn_file_name.find("."));
     shared_data_.num_op_worker_ = 0;
     shared_data_.model_iteration_ = stoi(nn_file_name);
+    last_broadcast_model_iter_ = shared_data_.model_iteration_;
+    op_in_flight_ = false;
     shared_data_.updated_conf_str_ = getUpdatedConfig();
 }
 
-void ZeroServer::selfPlay()
+void ZeroServer::selfPlay(bool stop_after)
 {
     // setup
     std::string self_play_file_name = config::zero_training_directory + "/sgf/" + std::to_string(config::zero_current_iteration) + ".sgf";
@@ -248,13 +332,14 @@ void ZeroServer::selfPlay()
     std::vector<int> game_lengths;
     std::vector<float> game_returns;
     int num_collect_game = 0, total_data_length = 0;
+    uint64_t last_event_seq = shared_data_.getEventSeq();
     while (num_collect_game < config::zero_num_games_per_iteration) {
+        if (op_in_flight_) { pollOptimizationState(); }
         broadcastSelfPlayJob();
 
-        // read one selfplay game
+        // wait for one self-play game or worker/optimization event (no 100ms polling latency)
         ZeroSelfPlayData sp_data;
-        if (!shared_data_.getSelfPlayData(sp_data)) {
-            boost::this_thread::sleep(boost::posix_time::milliseconds(100));
+        if (!shared_data_.waitForSelfPlayData(sp_data, last_event_seq, 50)) {
             continue;
         } else if (!config::zero_server_accept_different_model_games && sp_data.game_record_.find("weight_iter_" + std::to_string(shared_data_.getModelIetration())) == std::string::npos) {
             // discard previous self-play games
@@ -286,7 +371,7 @@ void ZeroServer::selfPlay()
         }
     }
 
-    stopJob("sp");
+    if (stop_after) { stopJob("sp"); }
     if (config::zero_num_games_per_iteration > 0) { shared_data_.logger_.getSelfPlayFileStream().close(); }
     shared_data_.logger_.addTrainingLog("[SelfPlay] Finished.");
     if (!game_lengths.empty()) {
@@ -318,48 +403,103 @@ void ZeroServer::selfPlay()
 
 void ZeroServer::broadcastSelfPlayJob()
 {
+    int model_iter = shared_data_.getModelIetration();
     boost::lock_guard<boost::mutex> lock(worker_mutex_);
     for (auto& worker : connections_) {
         if (!worker->isIdle() || worker->getType() != "sp") { continue; }
         worker->setIdle(false);
-        worker->write("load_model " + config::zero_training_directory + "/model/weight_iter_" + std::to_string(shared_data_.getModelIetration()) + ".pt");
+        worker->write("load_model " + config::zero_training_directory + "/model/weight_iter_" + std::to_string(model_iter) + ".pt");
         worker->write("reset_actors");
         worker->write("start");
     }
 }
 
-void ZeroServer::optimization()
+void ZeroServer::broadcastModelUpdate(int model_iteration)
+{
+    std::string load_cmd = "load_model " + config::zero_training_directory + "/model/weight_iter_" + std::to_string(model_iteration) + ".pt";
+    boost::lock_guard<boost::mutex> lock(worker_mutex_);
+    for (auto& worker : connections_) {
+        if (worker->isIdle() || worker->getType() != "sp") { continue; }
+        worker->write(load_cmd);
+    }
+}
+
+void ZeroServer::startOptimization(int iteration)
 {
     shared_data_.logger_.addTrainingLog("[Optimization] Start.");
 
-    std::string job_command = "train ";
-    job_command += "weight_iter_" + std::to_string(shared_data_.getModelIetration()) + ".pkl";
-    job_command += " " + std::to_string(std::max(1, config::zero_current_iteration - config::zero_replay_buffer + 1));
-    job_command += " " + std::to_string(config::zero_current_iteration);
+    pending_op_conf_str_ = getUpdatedConfig(iteration);
+    pending_op_command_ = "train ";
+    pending_op_command_ += "weight_iter_" + std::to_string(shared_data_.getModelIetration()) + ".pkl";
+    pending_op_command_ += " " + std::to_string(std::max(1, iteration - config::zero_replay_buffer + 1));
+    pending_op_command_ += " " + std::to_string(iteration);
 
-    shared_data_.is_optimization_phase_ = true;
-    while (shared_data_.isOptimizationPahse()) {
-        boost::lock_guard<boost::mutex> lock(worker_mutex_);
-        for (auto worker : connections_) {
-            if (!worker->isIdle() || worker->getType() != "op") { continue; }
-            worker->setIdle(false);
-            worker->write(job_command);
+    op_in_flight_ = true;
+    shared_data_.setOptimizationPhase(true);
+    dispatchPendingOptimization();
+}
+
+void ZeroServer::dispatchPendingOptimization()
+{
+    if (!op_in_flight_ || !shared_data_.isOptimizationPahse()) { return; }
+    boost::lock_guard<boost::mutex> lock(worker_mutex_);
+    for (auto worker : connections_) {
+        if (!worker->isIdle() || worker->getType() != "op") { continue; }
+        worker->setIdle(false);
+        if (!pending_op_conf_str_.empty()) {
+            worker->write("update_config " + pending_op_conf_str_);
         }
+        worker->write(pending_op_command_);
     }
-    stopJob("op");
+}
 
-    shared_data_.logger_.addTrainingLog("[Optimization] Finished.");
+void ZeroServer::pollOptimizationState()
+{
+    if (!op_in_flight_) { return; }
+    if (!shared_data_.isOptimizationPahse()) {
+        stopJob("op");
+        op_in_flight_ = false;
+        shared_data_.logger_.addTrainingLog("[Optimization] Finished.");
+        int new_model_iter = shared_data_.getModelIetration();
+        if (new_model_iter > last_broadcast_model_iter_) {
+            broadcastModelUpdate(new_model_iter);
+            last_broadcast_model_iter_ = new_model_iter;
+        }
+    } else {
+        dispatchPendingOptimization();
+    }
+}
+
+void ZeroServer::waitForOptimization()
+{
+    uint64_t last_event_seq = shared_data_.getEventSeq();
+    while (op_in_flight_) {
+        pollOptimizationState();
+        if (!op_in_flight_) { break; }
+        shared_data_.waitOptimizationEvent(last_event_seq, 100);
+    }
+}
+
+void ZeroServer::optimization()
+{
+    startOptimization(config::zero_current_iteration);
+    waitForOptimization();
 }
 
 std::string ZeroServer::getUpdatedConfig()
 {
-    std::string job_command = "zero_current_iteration=" + std::to_string(config::zero_current_iteration) + ":";
+    return getUpdatedConfig(config::zero_current_iteration);
+}
+
+std::string ZeroServer::getUpdatedConfig(int iteration)
+{
+    std::string job_command = "zero_current_iteration=" + std::to_string(iteration) + ":";
     if (config::learner_use_per && config::learner_per_beta_anneal) {
-        float per_beta = std::min(config::learner_per_init_beta + (config::zero_current_iteration * 1.0f / config::zero_end_iteration) * (1.0f - config::learner_per_init_beta), 1.0f);
+        float per_beta = std::min(config::learner_per_init_beta + (iteration * 1.0f / config::zero_end_iteration) * (1.0f - config::learner_per_init_beta), 1.0f);
         job_command += "learner_per_init_beta=" + std::to_string(per_beta) + ":";
     }
     if (config::actor_select_action_softmax_temperature_decay) {
-        float training_progress = config::zero_current_iteration * 1.0f / config::zero_end_iteration;
+        float training_progress = iteration * 1.0f / config::zero_end_iteration;
         float temperature = (training_progress < 0.5 ? 1.0f : (training_progress < 0.75 ? 0.5f : 0.25f));
         job_command += "actor_select_action_softmax_temperature=" + std::to_string(temperature) + ":";
     }
@@ -367,12 +507,15 @@ std::string ZeroServer::getUpdatedConfig()
     return job_command;
 }
 
-void ZeroServer::syncConfig()
+void ZeroServer::syncConfig(const std::string& target_type)
 {
     shared_data_.updated_conf_str_ = getUpdatedConfig();
 
     boost::lock_guard<boost::mutex> lock(worker_mutex_);
-    for (auto worker : connections_) { worker->syncConfig(); }
+    for (auto worker : connections_) {
+        if (!target_type.empty() && worker->getType() != target_type) { continue; }
+        worker->syncConfig();
+    }
 }
 
 void ZeroServer::stopJob(const std::string& job_type)

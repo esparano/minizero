@@ -233,8 +233,16 @@ class Model:
                     'network': base_net.state_dict(),
                     'optimizer': self.optimizer.state_dict(),
                     'scheduler': self.scheduler.state_dict()}
-        torch.save(snapshot, f"{training_dir}/model/weight_iter_{self.training_step}.pkl")
-        torch.jit.script(base_net).save(f"{training_dir}/model/weight_iter_{self.training_step}.pt")
+        pid = os.getpid()
+        pkl_path = f"{training_dir}/model/weight_iter_{self.training_step}.pkl"
+        pkl_tmp = f"{pkl_path}.tmp.{pid}"
+        torch.save(snapshot, pkl_tmp)
+        os.replace(pkl_tmp, pkl_path)
+
+        pt_path = f"{training_dir}/model/weight_iter_{self.training_step}.pt"
+        pt_tmp = f"{pt_path}.tmp.{pid}"
+        torch.jit.script(base_net).save(pt_tmp)
+        os.replace(pt_tmp, pt_path)
 
 
 def calculate_loss(network_output, label_policy, label_value, label_reward, loss_scale):

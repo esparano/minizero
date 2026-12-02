@@ -106,6 +106,7 @@ def parse_training_log(path: Path) -> List[Dict[str, float]]:
         return []
     iters: List[Dict[str, float]] = []
     cur: Optional[Dict[str, float]] = None
+    open_op_iter: Optional[Dict[str, float]] = None
     cum_envsteps = 0.0
     cum_episodes = 0.0
     for raw in path.read_text(errors="ignore").splitlines():
@@ -132,9 +133,14 @@ def parse_training_log(path: Path) -> List[Dict[str, float]]:
                 continue
             if _OP_START_RE.search(raw) and "_op_t0" not in cur:
                 cur["_op_t0"] = ts
+                open_op_iter = cur
                 continue
             if _OP_END_RE.search(raw):
-                cur["_op_t1"] = ts
+                target = open_op_iter if open_op_iter is not None else cur
+                target["_op_t1"] = ts
+                if target is not cur:
+                    _finalize_training_iter(target)
+                open_op_iter = None
                 continue
         mg = _SP_GAMES_RE.search(raw)
         if mg:

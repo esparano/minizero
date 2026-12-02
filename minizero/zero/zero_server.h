@@ -5,6 +5,7 @@
 #include "time_system.h"
 #include <boost/date_time/posix_time/posix_time.hpp>
 #include <boost/thread.hpp>
+#include <cstdint>
 #include <ctime>
 #include <fstream>
 #include <iomanip>
@@ -55,6 +56,7 @@ private:
     std::fstream worker_log_;
     std::fstream training_log_;
     std::fstream self_play_game_;
+    boost::mutex log_mutex_;
     int pending_selfplay_metrics_iteration_ = -1;
     std::map<std::string, std::map<std::string, std::string>> pending_selfplay_metrics_;
 };
@@ -74,22 +76,34 @@ public:
 class ZeroWorkerSharedData {
 public:
     ZeroWorkerSharedData(boost::mutex& worker_mutex)
-        : worker_mutex_(worker_mutex)
+        : is_optimization_phase_(false),
+          num_op_worker_(0),
+          total_games_(0),
+          model_iteration_(0),
+          worker_event_seq_(0),
+          worker_mutex_(worker_mutex)
     {
     }
 
     bool getSelfPlayData(ZeroSelfPlayData& sp_data);
+    bool waitForSelfPlayData(ZeroSelfPlayData& sp_data, uint64_t& last_event_seq, int timeout_ms = 50);
     bool isOptimizationPahse();
     int getModelIetration();
+    void setOptimizationPhase(bool active);
+    void notifyEvent();
+    uint64_t getEventSeq();
+    void waitOptimizationEvent(uint64_t& last_event_seq, int timeout_ms = 100);
 
     bool is_optimization_phase_;
     int num_op_worker_;
     int total_games_;
     int model_iteration_;
+    uint64_t worker_event_seq_;
     ZeroLogger logger_;
     std::string updated_conf_str_;
     std::queue<ZeroSelfPlayData> sp_data_queue_;
     boost::mutex mutex_;
+    boost::condition_variable cv_;
     boost::mutex& worker_mutex_;
 };
 
@@ -134,11 +148,17 @@ public:
 
 protected:
     virtual void initialize();
-    virtual void selfPlay();
+    virtual void selfPlay(bool stop_after = true);
     virtual void broadcastSelfPlayJob();
+    virtual void broadcastModelUpdate(int model_iteration);
     virtual void optimization();
+    void startOptimization(int iteration);
+    void dispatchPendingOptimization();
+    void pollOptimizationState();
+    void waitForOptimization();
     virtual std::string getUpdatedConfig();
-    void syncConfig();
+    std::string getUpdatedConfig(int iteration);
+    void syncConfig(const std::string& target_type = "");
     void stopJob(const std::string& job_type);
     void close();
     void keepAlive();
@@ -146,6 +166,11 @@ protected:
 
     ZeroWorkerSharedData shared_data_;
     boost::asio::deadline_timer keep_alive_timer_;
+
+    bool op_in_flight_ = false;
+    int last_broadcast_model_iter_ = 0;
+    std::string pending_op_command_;
+    std::string pending_op_conf_str_;
 
     std::vector<int> latest_game_lengths_;
     std::vector<float> latest_game_returns_;
