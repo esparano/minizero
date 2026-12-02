@@ -200,14 +200,17 @@ class Model:
                                       policy_head_type=py.get_nn_policy_head_type(),
                                       policy_head_embed_dim=py.get_nn_policy_head_embed_dim())
         self.network.to(self.device)
+        use_fused = (self.device.type == "cuda")
         if py.get_optimizer().lower() == "adam":
             self.optimizer = optim.Adam(self.network.parameters(),
                                         lr=py.get_learning_rate(),
-                                        weight_decay=py.get_weight_decay())
+                                        weight_decay=py.get_weight_decay(),
+                                        fused=use_fused)
         elif py.get_optimizer().lower() == "adamw":
             self.optimizer = optim.AdamW(self.network.parameters(),
                                          lr=py.get_learning_rate(),
-                                         weight_decay=py.get_weight_decay())
+                                         weight_decay=py.get_weight_decay(),
+                                         fused=use_fused)
         else:
             self.optimizer = optim.SGD(self.network.parameters(),
                                        lr=py.get_learning_rate(),
@@ -343,7 +346,7 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
         data_loader.iter_batches(py.get_training_step(), model.device, prefetch=use_prefetch),
         start=1,
     ):
-        model.optimizer.zero_grad()
+        model.optimizer.zero_grad(set_to_none=True)
         features, action_features, label_policy, label_value, label_reward, loss_scale, sampled_index = batch
 
         if py.get_nn_type_name() == "alphazero":
