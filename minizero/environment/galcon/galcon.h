@@ -47,9 +47,13 @@ public:
     void resetWithPlanets(const std::vector<GalconPlanetInit>& planets, uint32_t map_seed = 0);
 
     bool act(const GalconAction& action) override;
-    bool act(const std::vector<std::string>& action_string_args) override { return act(GalconAction(action_string_args)); }
+    bool act(const std::vector<std::string>& action_string_args) override;
+    bool actWithExactSendRatio(Player player, int32_t src_cell, int32_t dst_cell, double ratio);
     std::vector<GalconAction> getLegalActions() const override;
     bool isLegalAction(const GalconAction& action) const override;
+    std::vector<int> getLegalPairActions() const;
+    int getMinLegalPctIdx(int src_cell) const;
+    int getRotatePairAction(int pair_action_id, utils::Rotation rotation) const;
     bool isTerminal() const override { return done_; }
     float getReward() const override { return 0.0f; }
     float getEvalScore(bool is_resign = false) const override;
@@ -75,6 +79,14 @@ public:
     inline int getStepCount() const { return step_count_; }
     inline int getGridWidth() const { return grid_width_; }
     inline int getGridHeight() const { return grid_height_; }
+    inline int getGridCells() const { return grid_cells_; }
+    inline int getPairActionCount() const { return pair_action_count_; }
+    inline int getPairPolicySize() const { return pair_policy_size_; }
+    inline int getNumSendPcts() const { return num_send_pcts_; }
+    inline double getSendRatioForPctIdx(int pct_idx) const
+    {
+        return (num_send_pcts_ <= 1) ? send_ratio_ : (static_cast<double>(pct_idx + 1) / static_cast<double>(num_send_pcts_));
+    }
     inline int getObsChannels() const { return obs_channels_; }
     inline const SimState* getSimState() const { return sim_state_; }
 
@@ -86,6 +98,7 @@ private:
     void initConfig();
     void generateAndSettleMap(uint32_t seed, std::vector<GalconPlanetInit>& out_planets) const;
     void applyAction(int action_id, int32_t cur_player);
+    void applySendWithRatio(int32_t src_cell, int32_t dst_cell, int32_t cur_player, double ratio);
     void updateTerminalState();
     void updateLegalMask();
     int32_t worldToCell(double x, double y) const;
@@ -99,10 +112,12 @@ private:
     int fleet_top_k_;
     int landing_bucket_mode_;
     bool enable_fleet_redirection_;
+    int num_send_pcts_;
     int grid_width_;
     int grid_height_;
     int grid_cells_;
     int pair_action_count_;
+    int pair_policy_size_;
     int total_num_actions_;
     int obs_channels_;
 
@@ -132,7 +147,8 @@ private:
     int32_t next_fleet_id_;
     bool done_;
     Player winner_;
-    std::vector<int8_t> legal_mask_;
+    std::vector<int8_t> pair_legal_mask_;
+    std::vector<int8_t> cell_min_legal_pct_;
 };
 
 class GalconEnvLoader : public BaseEnvLoader<GalconAction, GalconEnv> {
@@ -148,6 +164,8 @@ public:
     }
     inline std::string name() const override { return kGalconName + "_" + std::to_string(config::env_galcon_num_planets) + "p_" + std::to_string(GalconEnv::computeGridWidth()) + "x" + std::to_string(GalconEnv::computeGridHeight()); }
     int getPolicySize() const override;
+    int getPairPolicySize() const;
+    void getSparsePolicy(const int pos, utils::Rotation rotation, std::vector<std::pair<int, float>>& out_entries) const;
     int getRotatePosition(int position, utils::Rotation rotation) const override;
     int getRotateAction(int action_id, utils::Rotation rotation) const override;
 

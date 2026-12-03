@@ -26,7 +26,11 @@ public:
           value_(nullptr),
           reward_(nullptr),
           loss_scale_(nullptr),
-          sampled_index_(nullptr) {}
+          sampled_index_(nullptr),
+          pct_pair_idx_(nullptr),
+          pct_pair_weight_(nullptr),
+          pct_target_(nullptr),
+          pct_max_pairs_(0) {}
     virtual ~BatchDataPtr() = default;
 
     float* features_;
@@ -36,6 +40,10 @@ public:
     float* reward_;
     float* loss_scale_;
     int* sampled_index_;
+    int* pct_pair_idx_;
+    float* pct_pair_weight_;
+    float* pct_target_;
+    int pct_max_pairs_;
 };
 
 class ReplayBuffer {

@@ -200,16 +200,92 @@ void DataLoaderThread::setAlphaZeroTrainingData(int batch_index)
     Rotation rotation = static_cast<Rotation>(Random::randInt() % static_cast<int>(Rotation::kRotateSize));
     float loss_scale = getSharedData()->replay_buffer_.getLossScale(p);
     std::vector<float> features = env_loader.getFeatures(pos, rotation);
-    std::vector<float> policy = env_loader.getPolicy(pos, rotation);
     std::vector<float> value = env_loader.getValue(pos);
 
-    // write data to data_ptr
-    getSharedData()->getDataPtr()->loss_scale_[batch_index] = loss_scale;
-    getSharedData()->getDataPtr()->sampled_index_[2 * batch_index] = p.first;
-    getSharedData()->getDataPtr()->sampled_index_[2 * batch_index + 1] = p.second;
-    std::copy(features.begin(), features.end(), getSharedData()->getDataPtr()->features_ + features.size() * batch_index);
-    std::copy(policy.begin(), policy.end(), getSharedData()->getDataPtr()->policy_ + policy.size() * batch_index);
-    std::copy(value.begin(), value.end(), getSharedData()->getDataPtr()->value_ + value.size() * batch_index);
+    auto data_ptr = getSharedData()->getDataPtr();
+    data_ptr->loss_scale_[batch_index] = loss_scale;
+    data_ptr->sampled_index_[2 * batch_index] = p.first;
+    data_ptr->sampled_index_[2 * batch_index + 1] = p.second;
+    std::copy(features.begin(), features.end(), data_ptr->features_ + features.size() * batch_index);
+    std::copy(value.begin(), value.end(), data_ptr->value_ + value.size() * batch_index);
+
+#if GALCON
+    if (config::env_galcon_num_send_pcts > 1 && data_ptr->pct_pair_idx_ != nullptr) {
+        const int num_pcts = config::env_galcon_num_send_pcts;
+        const int cells = env::galcon::GalconEnv::computeGridWidth() * env::galcon::GalconEnv::computeGridHeight();
+        const int pair_count = cells * cells;
+        const int pair_policy_size = env_loader.getPairPolicySize();
+        const int max_pairs = data_ptr->pct_max_pairs_;
+
+        float* pair_pol_dst = data_ptr->policy_ + static_cast<size_t>(batch_index) * static_cast<size_t>(pair_policy_size);
+        std::fill_n(pair_pol_dst, pair_policy_size, 0.0f);
+
+        int* idx_dst = data_ptr->pct_pair_idx_ + static_cast<size_t>(batch_index) * static_cast<size_t>(max_pairs);
+        float* weight_dst = data_ptr->pct_pair_weight_ + static_cast<size_t>(batch_index) * static_cast<size_t>(max_pairs);
+        float* target_dst = data_ptr->pct_target_ + static_cast<size_t>(batch_index) * static_cast<size_t>(max_pairs) * static_cast<size_t>(num_pcts);
+        std::fill_n(idx_dst, max_pairs, 0);
+        std::fill_n(weight_dst, max_pairs, 0.0f);
+        std::fill_n(target_dst, static_cast<size_t>(max_pairs) * static_cast<size_t>(num_pcts), 0.0f);
+
+        std::vector<std::pair<int, float>> sparse_entries;
+        env_loader.getSparsePolicy(pos, rotation, sparse_entries);
+
+        struct ActivePair {
+            int rem;
+            float marginal;
+            std::vector<float> pct_probs;
+        };
+        std::vector<ActivePair> active_pairs;
+        active_pairs.reserve(sparse_entries.size());
+
+        for (const auto& kv : sparse_entries) {
+            const int act_id = kv.first;
+            const float prob = kv.second;
+            if (act_id == 0) {
+                pair_pol_dst[0] += prob;
+            } else {
+                const int offset = act_id - 1;
+                const int layer = offset / pair_count;
+                const int rem = offset % pair_count;
+                if (layer < num_pcts) {
+                    pair_pol_dst[1 + rem] += prob;
+                    auto it = std::find_if(active_pairs.begin(), active_pairs.end(), [rem](const ActivePair& ap) {
+                        return ap.rem == rem;
+                    });
+                    if (it == active_pairs.end()) {
+                        active_pairs.push_back({rem, prob, std::vector<float>(static_cast<size_t>(num_pcts), 0.0f)});
+                        active_pairs.back().pct_probs[layer] = prob;
+                    } else {
+                        it->marginal += prob;
+                        it->pct_probs[layer] += prob;
+                    }
+                } else if (config::env_galcon_enable_fleet_redirection) {
+                    pair_pol_dst[1 + pair_count + rem] += prob;
+                }
+            }
+        }
+
+        if (static_cast<int>(active_pairs.size()) > max_pairs) {
+            std::partial_sort(active_pairs.begin(), active_pairs.begin() + max_pairs, active_pairs.end(),
+                              [](const ActivePair& a, const ActivePair& b) { return a.marginal > b.marginal; });
+            active_pairs.resize(static_cast<size_t>(max_pairs));
+        }
+
+        for (size_t m = 0; m < active_pairs.size(); ++m) {
+            const auto& ap = active_pairs[m];
+            if (ap.marginal <= 0.0f) { continue; }
+            idx_dst[m] = ap.rem;
+            weight_dst[m] = ap.marginal;
+            const float inv_m = 1.0f / ap.marginal;
+            float* row = target_dst + m * static_cast<size_t>(num_pcts);
+            for (int k = 0; k < num_pcts; ++k) { row[k] = ap.pct_probs[k] * inv_m; }
+        }
+        return;
+    }
+#endif
+
+    std::vector<float> policy = env_loader.getPolicy(pos, rotation);
+    std::copy(policy.begin(), policy.end(), data_ptr->policy_ + policy.size() * batch_index);
 }
 
 void DataLoaderThread::setMuZeroTrainingData(int batch_index)

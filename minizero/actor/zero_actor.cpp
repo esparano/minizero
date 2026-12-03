@@ -374,6 +374,227 @@ std::vector<MCTS::ActionCandidate> ZeroActor::sampleActionCandidates(network::Fl
 std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(const Environment& env_transition, const std::shared_ptr<network::AlphaZeroNetworkOutput>& alphazero_output, const utils::Rotation& rotation, bool is_root /*= false*/)
 {
     assert(alphazero_network_);
+#if GALCON
+    if (alphazero_network_->hasPctHead()) {
+        const int num_pcts = alphazero_network_->getNumSendPcts();
+        const int grid_cells = env_transition.getGridCells();
+        const int pair_count = env_transition.getPairActionCount();
+        const std::vector<int> legal_pairs = env_transition.getLegalPairActions();
+        assert(!legal_pairs.empty());
+
+        const size_t num_pairs = legal_pairs.size();
+        std::vector<float> raw_pair_logits(num_pairs);
+        float max_pair_logit = -std::numeric_limits<float>::infinity();
+        for (size_t i = 0; i < num_pairs; ++i) {
+            const int rot_pair_id = env_transition.getRotatePairAction(legal_pairs[i], rotation);
+            const float logit = alphazero_output->policy_logits_[rot_pair_id];
+            raw_pair_logits[i] = logit;
+            if (logit > max_pair_logit) { max_pair_logit = logit; }
+        }
+
+        std::vector<float> log_pi_pair(num_pairs);
+        std::vector<float> pi_pair(num_pairs);
+        double sum_exp_pi = 0.0;
+        for (size_t i = 0; i < num_pairs; ++i) { sum_exp_pi += std::exp(static_cast<double>(raw_pair_logits[i] - max_pair_logit)); }
+        const double log_z_pi = static_cast<double>(max_pair_logit) + std::log(sum_exp_pi);
+        for (size_t i = 0; i < num_pairs; ++i) {
+            log_pi_pair[i] = static_cast<float>(static_cast<double>(raw_pair_logits[i]) - log_z_pi);
+            pi_pair[i] = std::exp(log_pi_pair[i]);
+        }
+
+        const bool use_root_temp = is_root && (config::actor_use_gumbel_noise || config::actor_use_dirichlet_noise) && config::actor_sampled_root_temperature > 0.0f && std::abs(config::actor_sampled_root_temperature - 1.0f) > 1e-6f;
+        const double inv_temp = use_root_temp ? (1.0 / static_cast<double>(config::actor_sampled_root_temperature)) : 1.0;
+
+        std::vector<float> log_beta_pair_storage;
+        std::vector<float> beta_pair_storage;
+        if (use_root_temp) {
+            log_beta_pair_storage.resize(num_pairs);
+            beta_pair_storage.resize(num_pairs);
+            double max_s = -std::numeric_limits<double>::infinity();
+            for (size_t i = 0; i < num_pairs; ++i) { max_s = std::max(max_s, static_cast<double>(raw_pair_logits[i]) * inv_temp); }
+            double sum_s = 0.0;
+            for (size_t i = 0; i < num_pairs; ++i) { sum_s += std::exp(static_cast<double>(raw_pair_logits[i]) * inv_temp - max_s); }
+            const double log_z_beta = max_s + std::log(sum_s);
+            for (size_t i = 0; i < num_pairs; ++i) {
+                log_beta_pair_storage[i] = static_cast<float>(static_cast<double>(raw_pair_logits[i]) * inv_temp - log_z_beta);
+                beta_pair_storage[i] = std::exp(log_beta_pair_storage[i]);
+            }
+        }
+        const std::vector<float>& log_beta_pair = use_root_temp ? log_beta_pair_storage : log_pi_pair;
+        const std::vector<float>& beta_pair = use_root_temp ? beta_pair_storage : pi_pair;
+
+        std::vector<float> glob_proj;
+        alphazero_network_->computePctGlobalProj(alphazero_output->pct_feat_, glob_proj);
+
+        struct CachedPctDist {
+            bool ready = false;
+            int min_pct = 0;
+            std::vector<float> log_pi;
+            std::vector<float> log_beta;
+            std::vector<float> beta;
+        };
+        std::vector<CachedPctDist> pct_cache(num_pairs);
+        std::vector<float> raw_pct;
+
+        auto ensure_pct = [&](size_t pair_idx) -> const CachedPctDist& {
+            CachedPctDist& entry = pct_cache[pair_idx];
+            if (entry.ready) { return entry; }
+            const int rem = legal_pairs[pair_idx] - 1;
+            const int src = rem / grid_cells;
+            const int dst = rem % grid_cells;
+            const int min_pct = env_transition.getMinLegalPctIdx(src);
+            assert(min_pct >= 0 && min_pct < num_pcts);
+            const int rot_src = env_transition.getRotatePosition(src, rotation);
+            const int rot_dst = env_transition.getRotatePosition(dst, rotation);
+            alphazero_network_->evalPctLogits(alphazero_output->pct_feat_, glob_proj, rot_src, rot_dst, raw_pct);
+
+            const int legal_cnt = num_pcts - min_pct;
+            entry.min_pct = min_pct;
+            entry.log_pi.resize(static_cast<size_t>(legal_cnt));
+            float max_l = -std::numeric_limits<float>::infinity();
+            for (int k = 0; k < legal_cnt; ++k) { max_l = std::max(max_l, raw_pct[min_pct + k]); }
+            double sum_e = 0.0;
+            for (int k = 0; k < legal_cnt; ++k) { sum_e += std::exp(static_cast<double>(raw_pct[min_pct + k] - max_l)); }
+            const double log_z = static_cast<double>(max_l) + std::log(sum_e);
+            for (int k = 0; k < legal_cnt; ++k) {
+                entry.log_pi[k] = static_cast<float>(static_cast<double>(raw_pct[min_pct + k]) - log_z);
+            }
+
+            if (use_root_temp) {
+                entry.log_beta.resize(static_cast<size_t>(legal_cnt));
+                entry.beta.resize(static_cast<size_t>(legal_cnt));
+                double max_s = -std::numeric_limits<double>::infinity();
+                for (int k = 0; k < legal_cnt; ++k) { max_s = std::max(max_s, static_cast<double>(raw_pct[min_pct + k]) * inv_temp); }
+                double sum_s = 0.0;
+                for (int k = 0; k < legal_cnt; ++k) { sum_s += std::exp(static_cast<double>(raw_pct[min_pct + k]) * inv_temp - max_s); }
+                const double log_zb = max_s + std::log(sum_s);
+                for (int k = 0; k < legal_cnt; ++k) {
+                    entry.log_beta[k] = static_cast<float>(static_cast<double>(raw_pct[min_pct + k]) * inv_temp - log_zb);
+                    entry.beta[k] = std::exp(entry.log_beta[k]);
+                }
+            } else {
+                entry.log_beta = entry.log_pi;
+                entry.beta.resize(static_cast<size_t>(legal_cnt));
+                for (int k = 0; k < legal_cnt; ++k) { entry.beta[k] = std::exp(entry.log_pi[k]); }
+            }
+            entry.ready = true;
+            return entry;
+        };
+
+        // Fast two-stage i.i.d. sampling with replacement + exact chain-rule IS correction.
+        if (config::actor_use_sampled_actions && config::actor_sampled_with_replacement) {
+            const int num_samples = std::max(1, config::actor_sampled_action_size);
+            std::discrete_distribution<size_t> pair_dist(beta_pair.begin(), beta_pair.end());
+
+            struct DrawnAction {
+                int action_id;
+                double log_pi;
+                double log_beta;
+            };
+            std::vector<DrawnAction> draws;
+            draws.reserve(static_cast<size_t>(num_samples));
+
+            for (int s = 0; s < num_samples; ++s) {
+                const size_t pair_idx = pair_dist(utils::Random::generator_);
+                const int pair_id = legal_pairs[pair_idx];
+                if (pair_id == 0) {
+                    draws.push_back({0, static_cast<double>(log_pi_pair[pair_idx]), static_cast<double>(log_beta_pair[pair_idx])});
+                } else if (pair_id > pair_count) {
+                    const int rem = pair_id - 1 - pair_count;
+                    const int full_id = 1 + num_pcts * pair_count + rem;
+                    draws.push_back({full_id, static_cast<double>(log_pi_pair[pair_idx]), static_cast<double>(log_beta_pair[pair_idx])});
+                } else {
+                    const int rem = pair_id - 1;
+                    const CachedPctDist& pd = ensure_pct(pair_idx);
+                    std::discrete_distribution<int> pct_dist(pd.beta.begin(), pd.beta.end());
+                    const int offset = pct_dist(utils::Random::generator_);
+                    const int pct_idx = pd.min_pct + offset;
+                    const int full_id = 1 + pct_idx * pair_count + rem;
+                    const double lp = static_cast<double>(log_pi_pair[pair_idx]) + static_cast<double>(pd.log_pi[offset]);
+                    const double lb = static_cast<double>(log_beta_pair[pair_idx]) + static_cast<double>(pd.log_beta[offset]);
+                    draws.push_back({full_id, lp, lb});
+                }
+            }
+
+            std::sort(draws.begin(), draws.end(), [](const DrawnAction& a, const DrawnAction& b) {
+                return a.action_id < b.action_id;
+            });
+
+            std::vector<int> unique_ids;
+            std::vector<double> log_weights;
+            unique_ids.reserve(draws.size());
+            log_weights.reserve(draws.size());
+            double max_log_w = -std::numeric_limits<double>::infinity();
+            for (size_t k = 0; k < draws.size();) {
+                const int aid = draws[k].action_id;
+                size_t cnt = 1;
+                while (k + cnt < draws.size() && draws[k + cnt].action_id == aid) { ++cnt; }
+                const double emp_freq = static_cast<double>(cnt) / static_cast<double>(num_samples);
+                const double log_w = std::log(emp_freq) + (use_root_temp ? (draws[k].log_pi - draws[k].log_beta) : 0.0);
+                unique_ids.push_back(aid);
+                log_weights.push_back(log_w);
+                if (log_w > max_log_w) { max_log_w = log_w; }
+                k += cnt;
+            }
+
+            double sum_w = 0.0;
+            std::vector<double> weights(unique_ids.size());
+            for (size_t k = 0; k < unique_ids.size(); ++k) {
+                weights[k] = std::exp(log_weights[k] - max_log_w);
+                sum_w += weights[k];
+            }
+
+            std::vector<MCTS::ActionCandidate> action_candidates;
+            action_candidates.reserve(unique_ids.size());
+            for (size_t k = 0; k < unique_ids.size(); ++k) {
+                const float prior = static_cast<float>(weights[k] / sum_w);
+                const float logit = std::log(std::max(prior, 1e-12f));
+                action_candidates.emplace_back(Action(unique_ids[k], env_transition.getTurn()), prior, logit);
+            }
+            sort(action_candidates.begin(), action_candidates.end(), [](const MCTS::ActionCandidate& lhs, const MCTS::ActionCandidate& rhs) {
+                return lhs.policy_ > rhs.policy_;
+            });
+            return action_candidates;
+        }
+
+        // Exact joint enumeration over all legal (pair, pct) actions (non-sampled or without-replacement)
+        std::vector<Action> joint_actions;
+        std::vector<float> joint_log_pi;
+        joint_actions.reserve(num_pairs * static_cast<size_t>(num_pcts));
+        joint_log_pi.reserve(num_pairs * static_cast<size_t>(num_pcts));
+        for (size_t i = 0; i < num_pairs; ++i) {
+            const int pair_id = legal_pairs[i];
+            if (pair_id == 0) {
+                joint_actions.emplace_back(0, env_transition.getTurn());
+                joint_log_pi.push_back(log_pi_pair[i]);
+            } else if (pair_id > pair_count) {
+                const int rem = pair_id - 1 - pair_count;
+                joint_actions.emplace_back(1 + num_pcts * pair_count + rem, env_transition.getTurn());
+                joint_log_pi.push_back(log_pi_pair[i]);
+            } else {
+                const int rem = pair_id - 1;
+                const CachedPctDist& pd = ensure_pct(i);
+                for (size_t k = 0; k < pd.log_pi.size(); ++k) {
+                    const int pct_idx = pd.min_pct + static_cast<int>(k);
+                    joint_actions.emplace_back(1 + pct_idx * pair_count + rem, env_transition.getTurn());
+                    joint_log_pi.push_back(log_pi_pair[i] + pd.log_pi[k]);
+                }
+            }
+        }
+        if (config::actor_use_sampled_actions) {
+            return sampleActionCandidates(joint_log_pi, &joint_actions, env_transition.getTurn(), is_root);
+        }
+        std::vector<MCTS::ActionCandidate> action_candidates;
+        action_candidates.reserve(joint_actions.size());
+        for (size_t i = 0; i < joint_actions.size(); ++i) {
+            action_candidates.emplace_back(joint_actions[i], std::exp(joint_log_pi[i]), joint_log_pi[i]);
+        }
+        sort(action_candidates.begin(), action_candidates.end(), [](const MCTS::ActionCandidate& lhs, const MCTS::ActionCandidate& rhs) {
+            return lhs.policy_ > rhs.policy_;
+        });
+        return action_candidates;
+    }
+#endif
     if (!config::actor_use_sampled_actions) {
         std::vector<MCTS::ActionCandidate> action_candidates;
         for (size_t action_id = 0; action_id < alphazero_output->policy_.size(); ++action_id) {
