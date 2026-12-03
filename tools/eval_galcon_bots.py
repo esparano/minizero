@@ -21,7 +21,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -31,9 +31,25 @@ if str(MINIZERO_ROOT) not in sys.path:
     sys.path.insert(0, str(MINIZERO_ROOT))
 
 from build.galcon import minizero_py as mz_py
-from galcon_bot_arena.bots import make_bot
+from galcon_bot_arena.bots import list_bots, make_bot
 from galcon_bot_arena.sim.sim import Fleet as ArenaFleet
 from galcon_bot_arena.sim.sim import GalconSim, Planet as ArenaPlanet, SendOrder
+
+
+def resolve_arena_bots(spec: Optional[str | Sequence[str]] = "all") -> List[str]:
+    """Delegate default benchmark bot lists to galcon-bot-arena's registry (list_bots())."""
+    if spec is None:
+        return list(list_bots())
+    if isinstance(spec, str):
+        raw = spec.strip()
+        if not raw or raw.lower() == "all":
+            return list(list_bots())
+        tokens = [tok.strip() for tok in raw.split(",") if tok.strip()]
+    else:
+        tokens = [str(tok).strip() for tok in spec if str(tok).strip()]
+    if not tokens or (len(tokens) == 1 and tokens[0].lower() == "all"):
+        return list(list_bots())
+    return tokens
 
 
 def _cell_of(x: float, y: float, grid_w: int = 8, grid_h: int = 8, max_x: float = 100.0, max_y: float = 100.0, sq: float = 25.0) -> int:
@@ -313,14 +329,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Evaluate MiniZero Galcon checkpoint against galcon-bot-arena bots")
     parser.add_argument("--model", required=True, type=Path, help="Path to TorchScript .pt checkpoint")
     parser.add_argument("--cfg", default=MINIZERO_ROOT / "cfg" / "galcon_gaz.cfg", type=Path)
-    parser.add_argument("--opponents", default="random,expand,sparky,waffleopt", type=str)
+    parser.add_argument("--opponents", default="all", type=str, help="Comma-separated bot names or 'all' (default: all from galcon-bot-arena)")
     parser.add_argument("--num-seeds", default=8, type=int, help="Paired side-swapped seeds (2*num_seeds games/bot)")
     parser.add_argument("--simulations", default=50, type=int, help="MCTS simulations (0 = raw policy argmax)")
     parser.add_argument("--gpu", default=0, type=int)
     parser.add_argument("--base-seed", default=100000, type=int)
     args = parser.parse_args()
 
-    opps = [o.strip() for o in args.opponents.split(",") if o.strip()]
+    opps = resolve_arena_bots(args.opponents)
     evaluate(
         model_pt=args.model,
         cfg_path=args.cfg,

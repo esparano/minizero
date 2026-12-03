@@ -1678,3 +1678,15 @@ def test_global_pool_and_se_blocks_d4_equivariance_and_torchscript(block_type: s
                 torch.testing.assert_close(rec_eager["policy_logit"], rec_jit["policy_logit"], atol=1e-5, rtol=1e-5)
                 torch.testing.assert_close(rec_eager["value"], rec_jit["value"], atol=1e-5, rtol=1e-5)
 
+
+def test_default_arena_bots_delegate_to_galcon_bot_arena():
+    """Verify MiniZero benchmark tools delegate default bot lists to galcon_bot_arena.bots.list_bots()."""
+    from galcon_bot_arena.bots import list_bots
+    from tools.eval_galcon_bots import resolve_arena_bots
+
+    expected = list(list_bots())
+    assert resolve_arena_bots("all") == expected
+    assert resolve_arena_bots(None) == expected
+    assert resolve_arena_bots("") == expected
+    assert resolve_arena_bots("random,wafflenn") == ["random", "wafflenn"]
+

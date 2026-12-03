@@ -436,7 +436,7 @@ class MiniZeroEloDaemon:
         cfg_path: Path,
         simulations: int = 50,
         gpu_id: int = -1,
-        anchor_bots: Sequence[str] = ("random", "expand", "sparky", "waffleopt"),
+        anchor_bots: Optional[Sequence[str]] = None,
         games_per_opponent: int = 8,
         opponents_per_eval: int = 4,
         max_ladder_size: int = 10,
@@ -452,6 +452,9 @@ class MiniZeroEloDaemon:
     ) -> None:
         self.run_dir = run_dir.resolve()
         self.cfg_path = cfg_path.resolve()
+        from tools.eval_galcon_bots import resolve_arena_bots
+
+        anchor_bots = tuple(resolve_arena_bots(anchor_bots))
         self.simulations = int(simulations)
         self.gpu_id = int(gpu_id)
         self.games_per_opponent = max(2, int(games_per_opponent))
@@ -1324,7 +1327,12 @@ def main() -> None:
         default=False,
         help="Also run mutable self-play ladder (logged under elo_iter/self_rating when benchmark pool is active; off by default)",
     )
-    parser.add_argument("--anchor-bots", type=str, default="random,expand,sparky,waffleopt")
+    parser.add_argument(
+        "--anchor-bots",
+        type=str,
+        default="all",
+        help="Comma-separated bot names or 'all' (default: all from galcon-bot-arena)",
+    )
     parser.add_argument("--games-per-opponent", type=int, default=16)
     parser.add_argument("--opponents-per-eval", type=int, default=4)
     parser.add_argument("--max-ladder-size", type=int, default=10)
@@ -1355,9 +1363,11 @@ def main() -> None:
         if cfg_path is None:
             raise FileNotFoundError(f"No .cfg file found in {run_dir}")
 
+    from tools.eval_galcon_bots import resolve_arena_bots
+
     pool_path = resolve_benchmark_pool_arg(args.benchmark_pool, cfg_path=cfg_path)
     enable_self_play = bool(args.enable_self_play_elo) or (pool_path is None)
-    anchors = [b.strip() for b in args.anchor_bots.split(",") if b.strip()]
+    anchors = resolve_arena_bots(args.anchor_bots)
     daemon = MiniZeroEloDaemon(
         run_dir=run_dir,
         cfg_path=cfg_path,

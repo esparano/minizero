@@ -271,8 +271,16 @@ class FrozenBenchmarkPool:
         k = max(1, min(int(k), len(candidates)))
 
         if target_elo is None or not math.isfinite(target_elo):
-            # Initial evaluation (e.g., iter 0): start with the lowest k rungs (the 4 anchor bots)
-            return candidates[:k]
+            # Initial evaluation (e.g., iter 0): pick k evenly spaced bot rungs from random upward
+            # (matches galcon-bot-arena's spaced initial opponent selection).
+            bot_rungs = [r for r in candidates if r.kind == "bot" and r.elo >= self.anchor_elo - 1e-6]
+            span = bot_rungs if len(bot_rungs) >= k else candidates
+            if len(span) <= k:
+                return span
+            if k == 1:
+                return [span[0]]
+            indices = sorted({int(round(i * (len(span) - 1) / (k - 1))) for i in range(k)})
+            return [span[i] for i in indices]
 
         below = [r for r in candidates if r.elo <= target_elo]
         above = [r for r in candidates if r.elo > target_elo]
@@ -514,64 +522,275 @@ def build_default_pool(
     return pool
 
 
+def _bot_pair_worker(args: Tuple[str, str, str, List[int]]) -> Tuple[str, str, int, int, int]:
+    """Worker to play paired bot-vs-bot calibration games for init-bots."""
+    cfg_str, ba, bb, seeds = args
+    from build.galcon import minizero_py as mz_py
+    from galcon_bot_arena.bots import make_bot
+    from tools.elo_ladder_galcon import play_paired_match
+
+    assert mz_py.load_config_file(cfg_str), f"Failed to load cfg {cfg_str}"
+    env = mz_py.Environment()
+    obj_a = make_bot(ba) if ba not in ("random", "pass") else None
+    obj_b = make_bot(bb) if bb not in ("random", "pass") else None
+    res = play_paired_match(env, seeds, "bot", obj_a, ba, "bot", obj_b, bb)
+    return ba, bb, int(res["wins_a"]), int(res["draws"]), int(res["losses_a"])
+
+
 def init_bot_pool(
     cfg_path: Path,
     pool_root: Path = DEFAULT_BENCHMARK_POOL_DIR,
     games_per_pair: int = 40,
-    bots: Sequence[str] = ("random", "expand", "sparky", "waffleopt"),
+    bots: Optional[Sequence[str]] = None,
+    workers: int = 12,
 ) -> FrozenBenchmarkPool:
-    """Calibrate and freeze a fresh bot-only benchmark pool for any Galcon ruleset (.cfg)."""
-    from build.galcon import minizero_py as mz_py
-    from galcon_bot_arena.bots import make_bot
-    from galcon_bot_arena.elo.elo_rating import EloLadder
-    from tools.elo_ladder_galcon import play_paired_match
+    """Calibrate and freeze a fresh bot-only benchmark pool for any Galcon ruleset (.cfg).
 
+    Defaults to galcon-bot-arena's full registered bot list (``list_bots()``).
+    """
+    from galcon_bot_arena.bots import get_bot_version
+    from galcon_bot_arena.elo.elo_rating import EloLadder
+    from tools.eval_galcon_bots import resolve_arena_bots
+
+    bot_list = resolve_arena_bots(bots)
     cfg_path = cfg_path.resolve()
     env_sig = env_signature_from_cfg(cfg_path)
     slug = env_signature_slug(env_sig)
     pool_dir = (pool_root / slug).resolve()
     pool_path = pool_dir / "benchmark_pool.json"
 
-    assert mz_py.load_config_file(str(cfg_path)), f"Failed to load cfg {cfg_path}"
-    env = mz_py.Environment()
-    ladder = EloLadder(anchor_bots=tuple(bots), anchor_elo=0.0, prior_draws=0.1, l2_reg=1e-4)
+    ladder = EloLadder(anchor_bots=tuple(bot_list), anchor_elo=0.0, prior_draws=0.1, l2_reg=1e-4)
     num_pairs = max(1, int(games_per_pair) // 2)
     seed_cursor = 880000
-    print(f"Calibrating bot-only frozen pool for env '{slug}' ({len(bots)} bots, {2 * num_pairs} games/pair)...", flush=True)
-    for i in range(len(bots)):
-        for j in range(i + 1, len(bots)):
-            ba, bb = bots[i], bots[j]
-            obj_a = make_bot(ba) if ba not in ("random", "pass") else None
-            obj_b = make_bot(bb) if bb not in ("random", "pass") else None
+    jobs = []
+    for i in range(len(bot_list)):
+        for j in range(i + 1, len(bot_list)):
             seeds = list(range(seed_cursor, seed_cursor + num_pairs))
             seed_cursor += num_pairs
-            res = play_paired_match(env, seeds, "bot", obj_a, ba, "bot", obj_b, bb)
-            ladder.record_match(f"bot:{ba}", f"bot:{bb}", int(res["wins_a"]), int(res["draws"]), int(res["losses_a"]))
-    est = ladder.fit_ratings()
+            jobs.append((str(cfg_path), bot_list[i], bot_list[j], seeds))
 
-    rungs = [
-        BenchmarkRung(
-            rung_id=f"bot:{b}",
-            kind="bot",
-            elo=round(float(est[f"bot:{b}"].elo), 2),
-            elo_std=round(float(est[f"bot:{b}"].elo_std), 2),
-            bot_type=b,
-            notes=f"Calibrated under {slug} ({2 * num_pairs} games/pair)",
+    print(
+        f"Calibrating bot-only frozen pool for env '{slug}' "
+        f"({len(bot_list)} galcon-bot-arena bots, {len(jobs)} pairs, {2 * num_pairs} games/pair)...",
+        flush=True,
+    )
+    t0 = time.time()
+    if workers > 1 and len(jobs) > 1:
+        with ProcessPoolExecutor(max_workers=min(workers, len(jobs))) as ex:
+            for ba, bb, wa, dr, la in [f.result() for f in as_completed([ex.submit(_bot_pair_worker, j) for j in jobs])]:
+                ladder.record_match(f"bot:{ba}", f"bot:{bb}", wa, dr, la)
+    else:
+        for j in jobs:
+            ba, bb, wa, dr, la = _bot_pair_worker(j)
+            ladder.record_match(f"bot:{ba}", f"bot:{bb}", wa, dr, la)
+    est = ladder.fit_ratings()
+    print(f"Finished calibrating {len(bot_list)} bots in {time.time() - t0:.1f}s.", flush=True)
+
+    rungs = []
+    for b in bot_list:
+        ver = get_bot_version(b)
+        note_ver = f" ({ver})" if ver else ""
+        rungs.append(
+            BenchmarkRung(
+                rung_id=f"bot:{b}",
+                kind="bot",
+                elo=round(float(est[f"bot:{b}"].elo), 2),
+                elo_std=round(float(est[f"bot:{b}"].elo_std), 2),
+                bot_type=b,
+                notes=f"galcon-bot-arena {b}{note_ver} — calibrated under {slug} ({2 * num_pairs}g/pair)",
+            )
         )
-        for b in bots
-    ]
     pool = FrozenBenchmarkPool(
         pool_path=pool_path,
         rungs=rungs,
         anchor_id="bot:random",
         anchor_elo=0.0,
         eval_seed_base=800000,
-        description=f"Frozen Galcon bot-only benchmark pool for ruleset '{slug}' ({2 * num_pairs} games/pair).",
+        description=f"Frozen Galcon bot-only benchmark pool for ruleset '{slug}' ({len(bot_list)} arena bots, {2 * num_pairs}g/pair).",
         version=1,
         env_signature=env_sig,
     )
     pool.save()
     return pool
+
+
+def _calib_bot_chunk_worker(args: Tuple[str, str, Dict, List[int]]) -> Tuple[str, int, int, int]:
+    """Worker to play paired calibration games for a bot candidate against a frozen rung (bot or minizero)."""
+    cand_bot_name, cfg_str, opp_dict, seeds = args
+    from build.galcon import minizero_py as mz_py
+    from galcon_bot_arena.bots import make_bot
+    from tools.eval_galcon_bots import MiniZeroConsolePlayer, _bot_pick_action
+    import numpy as np
+
+    assert mz_py.load_config_file(cfg_str), f"Failed to load cfg {cfg_str}"
+    env = mz_py.Environment()
+    cand_bot = None if cand_bot_name in ("random", "pass") else make_bot(cand_bot_name)
+    opp_c = None
+    opp_bot = None
+    if opp_dict["kind"] == "minizero":
+        opp_c = MiniZeroConsolePlayer(
+            Path(opp_dict["model_abs"]),
+            Path(opp_dict["cfg_abs"]),
+            simulations=int(opp_dict["simulations"]),
+            gpu_id=-1,
+        )
+    else:
+        bname = opp_dict["bot_type"]
+        opp_bot = None if bname in ("random", "pass") else make_bot(bname)
+
+    wins = draws = losses = 0
+    try:
+        for s in seeds:
+            for cand_side in (1, 2):
+                env.reset_seed(s)
+                if cand_bot is not None and hasattr(cand_bot, "reset"):
+                    cand_bot.reset()
+                if opp_c is not None:
+                    opp_c.reset_seed(s)
+                if opp_bot is not None and hasattr(opp_bot, "reset"):
+                    opp_bot.reset()
+                rng_c = np.random.RandomState(s * 31 + cand_side)
+                rng_o = np.random.RandomState(s * 37 + (3 - cand_side))
+                while not env.is_terminal():
+                    turn = env.turn()
+                    if turn == cand_side:
+                        act = _bot_pick_action(cand_bot, cand_bot_name, env, turn, rng_c)
+                        if opp_c is not None:
+                            opp_c.play(turn, act)
+                    else:
+                        if opp_c is not None:
+                            act = opp_c.genmove(turn)
+                        else:
+                            act = _bot_pick_action(opp_bot, opp_dict["bot_type"], env, turn, rng_o)
+                    assert env.act(act)
+                sc_p1 = float(env.eval_score(False))
+                sc = sc_p1 if cand_side == 1 else -sc_p1
+                if sc > 0.0:
+                    wins += 1
+                elif sc < 0.0:
+                    losses += 1
+                else:
+                    draws += 1
+    finally:
+        if opp_c is not None:
+            opp_c.close()
+    return opp_dict["rung_id"], wins, draws, losses
+
+
+def sync_arena_bots(
+    pool_path: Path,
+    cfg_path: Path,
+    bots: Optional[Sequence[str]] = None,
+    games_per_opponent: int = 60,
+    num_opponents: int = 5,
+    workers: int = 12,
+) -> List[BenchmarkRung]:
+    """Calibrate and append any missing galcon-bot-arena bots into an existing frozen pool without shifting existing ratings."""
+    from galcon_bot_arena.bots import get_bot_version
+    from tools.eval_galcon_bots import resolve_arena_bots
+
+    pool = FrozenBenchmarkPool.load(pool_path)
+    pool.validate_compatible(cfg_path)
+    target_bots = resolve_arena_bots(bots)
+    missing = [b for b in target_bots if f"bot:{b}" not in pool.rung_map]
+    if not missing:
+        print(f"All {len(target_bots)} galcon-bot-arena bots are already present in {pool_path}.", flush=True)
+        return []
+
+    print(f"Syncing {len(missing)} missing galcon-bot-arena bots into {pool_path}: {missing}", flush=True)
+    added: List[BenchmarkRung] = []
+    cfg_str = str(cfg_path.resolve())
+    num_pairs = max(1, int(games_per_opponent) // 2)
+
+    # Probe against the pre-existing frozen bot rungs first to estimate each bot's neighborhood accurately
+    base_bot_rungs = [r for r in pool.rungs if r.kind == "bot"]
+    if not base_bot_rungs:
+        base_bot_rungs = pool.rungs[: min(4, len(pool.rungs))]
+
+    for b_idx, bname in enumerate(missing):
+        t0 = time.time()
+        # Stage A: fast 20-game/opp probe vs existing bot rungs to find optimal calibration bracket
+        probe_pairs = 10
+        probe_seed_base = 870000 + b_idx * 500
+        probe_jobs = []
+        for o_idx, opp in enumerate(base_bot_rungs):
+            opp_dict = {
+                "rung_id": opp.rung_id,
+                "kind": opp.kind,
+                "bot_type": opp.bot_type,
+                "simulations": opp.simulations,
+                "model_abs": str(opp.resolved_model_path(pool.pool_dir)) if opp.model_path else None,
+                "cfg_abs": str(opp.resolved_cfg_path(pool.pool_dir)) if opp.cfg_path else None,
+            }
+            seeds = list(range(probe_seed_base + o_idx * probe_pairs, probe_seed_base + (o_idx + 1) * probe_pairs))
+            probe_jobs.append((bname, cfg_str, opp_dict, seeds))
+
+        probe_agg: Dict[str, List[int]] = {o.rung_id: [0, 0, 0] for o in base_bot_rungs}
+        with ProcessPoolExecutor(max_workers=min(workers, max(1, len(probe_jobs)))) as ex:
+            for rid, w, d, l in [f.result() for f in as_completed([ex.submit(_calib_bot_chunk_worker, j) for j in probe_jobs])]:
+                probe_agg[rid][0] += w
+                probe_agg[rid][1] += d
+                probe_agg[rid][2] += l
+        probe_est, _ = fit_1d_elo_against_fixed_rungs([(o.elo, *probe_agg[o.rung_id]) for o in base_bot_rungs])
+
+        # Stage B: full calibration against the closest k frozen rungs (spanning bots + neural rungs!)
+        opps = pool.select_opponents(probe_est, k=num_opponents)
+        calib_seed_base = 895000 + (len(pool.rungs) + b_idx) * 1000
+        jobs = []
+        for o_idx, opp in enumerate(opps):
+            opp_dict = {
+                "rung_id": opp.rung_id,
+                "kind": opp.kind,
+                "bot_type": opp.bot_type,
+                "simulations": opp.simulations,
+                "model_abs": str(opp.resolved_model_path(pool.pool_dir)) if opp.model_path else None,
+                "cfg_abs": str(opp.resolved_cfg_path(pool.pool_dir)) if opp.cfg_path else None,
+            }
+            seeds = list(range(calib_seed_base + o_idx * num_pairs, calib_seed_base + (o_idx + 1) * num_pairs))
+            chunk = max(1, math.ceil(len(seeds) / max(1, workers // max(1, len(opps)) + 1)))
+            for c in range(0, len(seeds), chunk):
+                jobs.append((bname, cfg_str, opp_dict, seeds[c : c + chunk]))
+
+        agg: Dict[str, List[int]] = {o.rung_id: [0, 0, 0] for o in opps}
+        with ProcessPoolExecutor(max_workers=min(workers, max(1, len(jobs)))) as ex:
+            for rid, w, d, l in [f.result() for f in as_completed([ex.submit(_calib_bot_chunk_worker, j) for j in jobs])]:
+                agg[rid][0] += w
+                agg[rid][1] += d
+                agg[rid][2] += l
+
+        bt_inputs = [(o.elo, *agg[o.rung_id]) for o in opps]
+        elo, elo_std = fit_1d_elo_against_fixed_rungs(bt_inputs)
+        ver = get_bot_version(bname)
+        note_ver = f" ({ver})" if ver else ""
+        rung = BenchmarkRung(
+            rung_id=f"bot:{bname}",
+            kind="bot",
+            elo=round(elo, 2),
+            elo_std=round(elo_std, 2),
+            bot_type=bname,
+            notes=f"galcon-bot-arena {bname}{note_ver} — calibrated vs {[o.rung_id for o in opps]} ({2 * num_pairs}g/opp)",
+        )
+        print(
+            f"  + bot:{bname:14s} | probe={probe_est:6.1f} -> Elo={elo:6.1f} ± {elo_std:4.1f} "
+            f"| vs {[f'{o.rung_id}:{agg[o.rung_id][0]}-{agg[o.rung_id][2]}' for o in opps]} ({time.time() - t0:.1f}s)",
+            flush=True,
+        )
+        added.append(rung)
+
+        # Save incrementally against the updated pool (existing ratings remain locked!)
+        pool = FrozenBenchmarkPool(
+            pool_path=pool.pool_path,
+            rungs=[*pool.rungs, rung],
+            anchor_id=pool.anchor_id,
+            anchor_elo=pool.anchor_elo,
+            eval_seed_base=pool.eval_seed_base,
+            description=pool.description,
+            version=pool.version,
+            env_signature=pool.env_signature,
+        )
+        pool.save()
+
+    return added
 
 
 def _calib_chunk_worker(args: Tuple[str, str, int, Dict, List[int]]) -> Tuple[str, int, int, int]:
@@ -735,7 +954,16 @@ def main() -> None:
     p_init.add_argument("--cfg", required=True, type=Path)
     p_init.add_argument("--pool-root", type=Path, default=DEFAULT_BENCHMARK_POOL_DIR)
     p_init.add_argument("--games", type=int, default=40, help="Paired games per bot pair")
-    p_init.add_argument("--bots", type=str, default="random,expand,sparky,waffleopt")
+    p_init.add_argument("--bots", type=str, default="all", help="Comma-separated bot names or 'all' (default: all from galcon-bot-arena)")
+    p_init.add_argument("--workers", type=int, default=12)
+
+    p_sync = sub.add_parser("sync-bots", help="Calibrate and append any missing galcon-bot-arena bots into an existing frozen pool")
+    p_sync.add_argument("--pool", type=Path, default=None, help="Pool JSON (auto-resolved from --cfg ruleset if omitted)")
+    p_sync.add_argument("--cfg", required=True, type=Path)
+    p_sync.add_argument("--bots", type=str, default="all", help="Comma-separated bot names or 'all' (default: all from galcon-bot-arena)")
+    p_sync.add_argument("--games", type=int, default=60, help="Paired games per calibration opponent")
+    p_sync.add_argument("--opponents", type=int, default=5, help="Number of nearest frozen rungs to bracket against")
+    p_sync.add_argument("--workers", type=int, default=12)
 
     p_show = sub.add_parser("show", help="Display a frozen benchmark pool")
     p_show.add_argument("--pool", type=Path, default=None)
@@ -757,9 +985,25 @@ def main() -> None:
         pool = build_default_pool(args.tournament_json, args.pool_root)
         print(pool.format_table())
     elif args.cmd == "init-bots":
-        bots = [b.strip() for b in args.bots.split(",") if b.strip()]
-        pool = init_bot_pool(args.cfg, args.pool_root, games_per_pair=args.games, bots=bots)
+        from tools.eval_galcon_bots import resolve_arena_bots
+
+        bots = resolve_arena_bots(args.bots)
+        pool = init_bot_pool(args.cfg, args.pool_root, games_per_pair=args.games, bots=bots, workers=args.workers)
         print(pool.format_table())
+    elif args.cmd == "sync-bots":
+        from tools.eval_galcon_bots import resolve_arena_bots
+
+        target = args.pool or default_pool_path_for_cfg(args.cfg)
+        bots = resolve_arena_bots(args.bots)
+        sync_arena_bots(
+            pool_path=target,
+            cfg_path=args.cfg,
+            bots=bots,
+            games_per_opponent=args.games,
+            num_opponents=args.opponents,
+            workers=args.workers,
+        )
+        print(FrozenBenchmarkPool.load(target).format_table())
     elif args.cmd == "show":
         target = args.pool or (default_pool_path_for_cfg(args.cfg) if args.cfg else DEFAULT_BENCHMARK_POOL_PATH)
         pool = FrozenBenchmarkPool.load(target)
