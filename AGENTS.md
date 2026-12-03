@@ -68,6 +68,17 @@ High-signal notes for building, running, testing, and modifying Galcon in this r
   - LibTorch defaults to all CPU cores (e.g. 16 OpenMP threads), causing severe spin-wait contention on small `8×8` conv batches.
   - Keep `OMP_NUM_THREADS=1` / `at::set_num_threads(1)` for CPU `sp` and `console` (handled automatically in `ActorGroup`, `Console`, `zero-worker.sh`, and `eval_galcon_bots.py`), and let `ActorGroup` spawn one single-threaded CPU network per worker thread (`zero_num_threads`).
   - In `train.py` on CPU, PyTorch threads are capped at `min(4, cpu_count)` (33 ms/step @ `bs=256` vs. 254 ms/step at 16 threads).
+- **Google Colab Cloud GPU Training (`galcon_bot_arena.colab_runner`):**
+  - Offload extra MiniZero Galcon runs to Google Colab GPUs (Google AI Ultra Compute Units via `/home/evan/.local/bin/colab`, zero overage billing) using the shared runner in `galcon-bot-arena`:
+    ```bash
+    /home/evan/miniconda3/envs/lightzero/bin/python3 -m galcon_bot_arena.colab_runner run \
+      --backend minizero --session mz-l4-1 --gpu L4,A100 \
+      --repo-dir /home/evan/MiniZero --sync-interval 300 --max-hours 22.5 \
+      --run 'name=mz_colab_1,config=/home/evan/MiniZero/cfg/galcon_sampled_gaz_64ch.cfg,local_dir=/home/evan/minizero_runs/mz_colab_1,end_iter=200,gpu_id=0,sp_batch=128,sp_threads=4,enable_elo=1,extra_conf=learner_num_thread=6'
+    ```
+  - Automatically packages `MiniZero` + `galcon-bot-arena` (with canonical `ladders/`), installs Boost + `iproute2` + `pybind11`, compiles `build/galcon/minizero_galcon` with C++20 against Colab's PyTorch 2.14 LibTorch + CUDA 13.0, and launches `scripts/train-galcon.sh` detached (supports multiple `--run` entries on one VM with auto-assigned unique ports `9999`, `9998`, ...). Use `;` inside `extra_conf=...` as the separator for MiniZero `-conf_str` colons `:`.
+  - **Crash & 24h cutoff protection:** Incrementally syncs `model/`, `sgf/`, `cfg/`, `*.cfg`, `elo_ladder/`, `log/`, `tensorboard/`, `Training.log`, `op.log`, and worker logs every `--sync-interval` seconds via atomic merge into `local_dir` (compatible with local TensorBoard `localhost:6006`). At `--max-hours 22.5` (or `Ctrl-C`), it gracefully `SIGTERM`s the run, performs a final sync, and calls `colab stop`. Add `--resume` to upload synced state and continue with `RESUME=1` (`zero_start_iteration=0` automatic) on a fresh Colab VM or locally.
+  - **Compute Unit guardrail:** Colab charges the full hourly rate (`L4`: `2.73 CU/hr`, `A100`: `9.59 CU/hr`, `T4`: `1.32 CU/hr`, High-RAM CPU: `0.26 CU/hr`) while a VM is allocated even when idle. Use `status`/`sync`/`stop` subcommands as needed and always verify `/home/evan/.local/bin/colab usage` reports `Active assignments: 0` after teardown.
 - **Bot evaluation against `galcon-bot-arena` (`--gpu -1` for CPU, `--simulations 0` for fast raw-policy eval):**
   ```bash
   PYTHONPATH=. /home/evan/miniconda3/envs/lightzero/bin/python3 tools/eval_galcon_bots.py     --model <run_dir>/model/weight_iter_<step>.pt     --cfg <run_dir>/<run_name>.cfg     --simulations 50 --num-seeds 8 [--gpu -1]
