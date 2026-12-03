@@ -6,16 +6,16 @@ import torch.nn.functional as F
 
 
 class EdgeBiasedAttention(nn.Module):
-    """Multi-head cross/self-attention with ALiBi distance-decay init, learned edge bias,
-    and attention-weighted edge feature aggregation (zero 4D d_model tensor materialization).
+    """Fused SDPA multi-head self/cross-attention with ALiBi distance-decay init
+    and learned pairwise geometric bias from pre-encoded edge embeddings.
     """
 
     def __init__(
         self,
         d_model: int,
         num_heads: int,
-        edge_dim: int,
         edge_hidden: int = 32,
+        is_self: bool = False,
         alibi_slopes: Tuple[float, ...] = (2.0, 0.5, -1.0, -4.0),
     ):
         super(EdgeBiasedAttention, self).__init__()
@@ -23,28 +23,28 @@ class EdgeBiasedAttention(nn.Module):
         self.d_model = int(d_model)
         self.num_heads = int(num_heads)
         self.head_dim = self.d_model // self.num_heads
-        self.edge_dim = int(edge_dim)
-        self.scale = 1.0 / math.sqrt(float(self.head_dim))
+        self.is_self = bool(is_self)
 
-        self.q_proj = nn.Linear(d_model, d_model, bias=False)
-        self.k_proj = nn.Linear(d_model, d_model, bias=False)
-        self.v_proj = nn.Linear(d_model, d_model, bias=False)
+        if self.is_self:
+            self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+            self.q_proj = nn.Identity()
+            self.kv_proj = nn.Identity()
+        else:
+            self.qkv = nn.Identity()
+            self.q_proj = nn.Linear(d_model, d_model, bias=False)
+            self.kv_proj = nn.Linear(d_model, 2 * d_model, bias=False)
 
-        self.edge_bias_fc1 = nn.Linear(edge_dim, edge_hidden)
-        self.edge_bias_fc2 = nn.Linear(edge_hidden, num_heads)
-
-        self.out_proj = nn.Linear(d_model + num_heads * edge_dim, d_model)
+        self.edge_bias = nn.Linear(edge_hidden, num_heads, bias=False)
+        self.out_proj = nn.Linear(d_model, d_model)
 
         # Learnable per-head ALiBi distance-decay slopes initialized from local -> global
         slopes = list(alibi_slopes)
         while len(slopes) < num_heads:
-            slopes.append(0.0)
+            slopes.append(-4.0)
         init_slopes = torch.tensor(slopes[:num_heads], dtype=torch.float32).view(1, num_heads, 1, 1)
         self.dist_slope = nn.Parameter(init_slopes)
 
-        # Zero-init learned edge bias residual and output projection for clean residual identity init
-        nn.init.zeros_(self.edge_bias_fc2.weight)
-        nn.init.zeros_(self.edge_bias_fc2.bias)
+        nn.init.zeros_(self.edge_bias.weight)
         nn.init.zeros_(self.out_proj.weight)
         nn.init.zeros_(self.out_proj.bias)
 
@@ -52,7 +52,7 @@ class EdgeBiasedAttention(nn.Module):
         self,
         q_in: torch.Tensor,
         kv_in: torch.Tensor,
-        edge_feat: torch.Tensor,
+        e_hid: torch.Tensor,
         edge_dist: torch.Tensor,
         key_valid: torch.Tensor,
     ) -> torch.Tensor:
@@ -60,7 +60,7 @@ class EdgeBiasedAttention(nn.Module):
         Args:
             q_in:      (B, Nq, D)
             kv_in:     (B, Nk, D)
-            edge_feat: (B, Nq, Nk, E)
+            e_hid:     (B, Nq, Nk, E_hid) pre-encoded pairwise edge embedding
             edge_dist: (B, Nq, Nk) physical flight time scaled (~1.0 per 4s)
             key_valid: (B, Nk) bool
         Returns:
@@ -72,32 +72,23 @@ class EdgeBiasedAttention(nn.Module):
         h = self.num_heads
         hd = self.head_dim
 
-        q = self.q_proj(q_in).reshape(bsz, nq, h, hd).transpose(1, 2)   # (B, H, Nq, hd)
-        k = self.k_proj(kv_in).reshape(bsz, nk, h, hd).transpose(1, 2)  # (B, H, Nk, hd)
-        v = self.v_proj(kv_in).reshape(bsz, nk, h, hd).transpose(1, 2)  # (B, H, Nk, hd)
+        if self.is_self:
+            qkv = self.qkv(q_in).reshape(bsz, nq, 3, h, hd).permute(2, 0, 3, 1, 4)
+            q, k, v = qkv[0], qkv[1], qkv[2]
+        else:
+            q = self.q_proj(q_in).reshape(bsz, nq, h, hd).transpose(1, 2)
+            kv = self.kv_proj(kv_in).reshape(bsz, nk, 2, h, hd).permute(2, 0, 3, 1, 4)
+            k, v = kv[0], kv[1]
 
-        scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale      # (B, H, Nq, Nk)
-
-        edge_b = self.edge_bias_fc2(F.silu(self.edge_bias_fc1(edge_feat)))  # (B, Nq, Nk, H)
-        edge_b = edge_b.permute(0, 3, 1, 2)                                 # (B, H, Nq, Nk)
-        alibi = -F.softplus(self.dist_slope) * edge_dist.unsqueeze(1)       # (B, H, Nq, Nk)
-        scores = scores + edge_b + alibi
-
-        # Mask invalid keys with -1e9 (finite) before softmax, then zero out invalid weights
-        # so all-False key rows (e.g. turn 0 with 0 fleets) produce exact 0 with finite gradients.
-        kv_mask = key_valid.unsqueeze(1).unsqueeze(2)                       # (B, 1, 1, Nk)
-        scores = scores.masked_fill(~kv_mask, -1.0e9)
-        attn = torch.softmax(scores, dim=-1)
-        attn = attn * kv_mask.to(attn.dtype)                                # (B, H, Nq, Nk)
-
-        # Value aggregation: (B, H, Nq, hd) -> (B, Nq, D)
-        ctx = torch.matmul(attn, v).transpose(1, 2).reshape(bsz, nq, self.d_model)
-
-        # Attention-weighted edge summary per head: (B, Nq, H, Nk) @ (B, Nq, Nk, E) -> (B, Nq, H*E)
-        attn_q = attn.transpose(1, 2)                                       # (B, Nq, H, Nk)
-        edge_ctx = torch.matmul(attn_q, edge_feat).reshape(bsz, nq, h * self.edge_dim)
-
-        return self.out_proj(torch.cat([ctx, edge_ctx], dim=-1))
+        bias = self.edge_bias(e_hid).permute(0, 3, 1, 2) - F.softplus(self.dist_slope) * edge_dist.unsqueeze(1)
+        kv_mask = key_valid.unsqueeze(1).unsqueeze(2)
+        # Finite -1e4 mask keeps softmax finite even on all-False key rows (e.g. turn 0 with 0 fleets),
+        # and multiplying by has_any zeroes out those rows cleanly with exact finite gradients.
+        bias = bias.masked_fill(~kv_mask, -1.0e4)
+        ctx = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
+        has_any = key_valid.any(dim=1).to(ctx.dtype).view(bsz, 1, 1, 1)
+        ctx = (ctx * has_any).transpose(1, 2).reshape(bsz, nq, self.d_model)
+        return self.out_proj(ctx)
 
 
 class PreLNFFN(nn.Module):
@@ -122,29 +113,29 @@ class BipartiteEntityLayer(nn.Module):
       5. Fleet FFN
     """
 
-    def __init__(self, d_model: int, num_heads: int, ffn_dim: int, pp_edge_dim: int = 8, fp_edge_dim: int = 9):
+    def __init__(self, d_model: int, num_heads: int, ffn_dim: int, edge_hidden: int = 32):
         super(BipartiteEntityLayer, self).__init__()
         self.norm_p_f2p = nn.LayerNorm(d_model)
         self.norm_f_f2p = nn.LayerNorm(d_model)
-        self.attn_f2p = EdgeBiasedAttention(d_model, num_heads, edge_dim=fp_edge_dim)
+        self.attn_f2p = EdgeBiasedAttention(d_model, num_heads, edge_hidden=edge_hidden, is_self=False)
 
         self.norm_p_self = nn.LayerNorm(d_model)
-        self.attn_p2p = EdgeBiasedAttention(d_model, num_heads, edge_dim=pp_edge_dim)
+        self.attn_p2p = EdgeBiasedAttention(d_model, num_heads, edge_hidden=edge_hidden, is_self=True)
         self.ffn_p = PreLNFFN(d_model, ffn_dim)
 
         self.norm_f_p2f = nn.LayerNorm(d_model)
         self.norm_p_p2f = nn.LayerNorm(d_model)
-        self.attn_p2f = EdgeBiasedAttention(d_model, num_heads, edge_dim=fp_edge_dim)
+        self.attn_p2f = EdgeBiasedAttention(d_model, num_heads, edge_hidden=edge_hidden, is_self=False)
         self.ffn_f = PreLNFFN(d_model, ffn_dim)
 
     def forward(
         self,
         h_p: torch.Tensor,
         h_f: torch.Tensor,
-        e_pp: torch.Tensor,
+        e_pp_h: torch.Tensor,
         d_pp: torch.Tensor,
-        e_fp: torch.Tensor,
-        e_pf: torch.Tensor,
+        e_fp_h: torch.Tensor,
+        e_pf_h: torch.Tensor,
         d_fp: torch.Tensor,
         d_pf: torch.Tensor,
         p_valid: torch.Tensor,
@@ -153,16 +144,16 @@ class BipartiteEntityLayer(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         p_valid_f = p_valid.to(h_p.dtype).unsqueeze(-1)
         if has_fleets:
-            h_p = h_p + self.attn_f2p(self.norm_p_f2p(h_p), self.norm_f_f2p(h_f), e_pf, d_pf, f_valid)
+            h_p = h_p + self.attn_f2p(self.norm_p_f2p(h_p), self.norm_f_f2p(h_f), e_pf_h, d_pf, f_valid)
             h_p = h_p * p_valid_f
 
         p_norm = self.norm_p_self(h_p)
-        h_p = h_p + self.attn_p2p(p_norm, p_norm, e_pp, d_pp, p_valid)
+        h_p = h_p + self.attn_p2p(p_norm, p_norm, e_pp_h, d_pp, p_valid)
         h_p = (h_p + self.ffn_p(h_p)) * p_valid_f
 
         if has_fleets:
             f_valid_f = f_valid.to(h_f.dtype).unsqueeze(-1)
-            h_f = h_f + self.attn_p2f(self.norm_f_p2f(h_f), self.norm_p_p2f(h_p), e_fp, d_fp, p_valid)
+            h_f = h_f + self.attn_p2f(self.norm_f_p2f(h_f), self.norm_p_p2f(h_p), e_fp_h, d_fp, p_valid)
             h_f = (h_f + self.ffn_f(h_f)) * f_valid_f
 
         return h_p, h_f
@@ -318,19 +309,18 @@ class GalconEntityTransformerNetwork(nn.Module):
         if d_model % num_heads != 0:
             num_heads = 2 if (d_model % 2 == 0) else 1
         ffn_dim = 2 * d_model
+        edge_hidden = 32
         embed_dim = int(policy_head_embed_dim)
         self.embed_dim = embed_dim
         self.pair_scale = 1.0 / math.sqrt(float(embed_dim))
 
         # Node encoders: strictly exclude raw (x, y), raw (vx, vy), valid flag, and target_idx
-        # Planet features: ch 3..29 -> 27 dims
         self.planet_in = nn.Sequential(
             nn.Linear(27, d_model),
             nn.LayerNorm(d_model),
             nn.GELU(),
             nn.Linear(d_model, d_model),
         )
-        # Fleet features: ch [3..9, 12, 14..19] -> 14 dims
         self.fleet_in = nn.Sequential(
             nn.Linear(14, d_model),
             nn.LayerNorm(d_model),
@@ -338,14 +328,18 @@ class GalconEntityTransformerNetwork(nn.Module):
             nn.Linear(d_model, d_model),
         )
 
+        # Shared pairwise edge encoders (computed once per forward pass for speed)
+        self.pp_edge_enc = nn.Sequential(nn.Linear(8, edge_hidden), nn.SiLU())
+        self.fp_edge_enc = nn.Sequential(nn.Linear(9, edge_hidden), nn.SiLU())
+
         self.layers = nn.ModuleList([
-            BipartiteEntityLayer(d_model, num_heads, ffn_dim, pp_edge_dim=8, fp_edge_dim=9)
+            BipartiteEntityLayer(d_model, num_heads, ffn_dim, edge_hidden=edge_hidden)
             for _ in range(self.num_blocks)
         ])
         self.final_norm_p = nn.LayerNorm(d_model)
         self.final_norm_f = nn.LayerNorm(d_model)
 
-        # Policy head: planet send (u_i . v_j + s_i + t_j + mlp(e_pp))
+        # Policy head: planet send (u_i . v_j + s_i + t_j + edge_logit)
         policy_ch = min(32, max(16, d_model))
         self.policy_ch = policy_ch
         self.p_policy_proj = nn.Linear(d_model, policy_ch)
@@ -355,11 +349,7 @@ class GalconEntityTransformerNetwork(nn.Module):
         self.send_dst_proj = nn.Linear(policy_ch, embed_dim)
         self.send_src_bias = nn.Linear(policy_ch, 1)
         self.send_dst_bias = nn.Linear(policy_ch, 1)
-        self.send_edge_mlp = nn.Sequential(
-            nn.Linear(8, 32),
-            nn.SiLU(),
-            nn.Linear(32, 1),
-        )
+        self.send_edge_out = nn.Linear(edge_hidden, 1)
 
         # Redirect policy head: friendly fleet -> planet
         self.f_policy_proj = nn.Linear(d_model, policy_ch)
@@ -368,11 +358,7 @@ class GalconEntityTransformerNetwork(nn.Module):
         self.redir_dst_proj = nn.Linear(policy_ch, embed_dim)
         self.redir_src_bias = nn.Linear(policy_ch, 1)
         self.redir_dst_bias = nn.Linear(policy_ch, 1)
-        self.redir_edge_mlp = nn.Sequential(
-            nn.Linear(9, 32),
-            nn.SiLU(),
-            nn.Linear(32, 1),
-        )
+        self.redir_edge_out = nn.Linear(edge_hidden, 1)
 
         # PASS logit from masked [mean_p, max_p, mean_f, max_f]
         pass_hidden = max(64, 2 * policy_ch)
@@ -395,15 +381,15 @@ class GalconEntityTransformerNetwork(nn.Module):
         self.val_norm = nn.LayerNorm(self.num_value_hidden_channels)
         self.val_fc2 = nn.Linear(self.num_value_hidden_channels, 1)
 
-        # Zero-init dst projections, unary biases, edge logit MLPs, and pass output for uniform init
+        # Zero-init dst projections, unary biases, edge logit projections, and pass output for uniform init
         nn.init.zeros_(self.send_dst_proj.weight)
         nn.init.zeros_(self.send_dst_proj.bias)
         nn.init.zeros_(self.send_src_bias.weight)
         nn.init.zeros_(self.send_src_bias.bias)
         nn.init.zeros_(self.send_dst_bias.weight)
         nn.init.zeros_(self.send_dst_bias.bias)
-        nn.init.zeros_(self.send_edge_mlp[2].weight)
-        nn.init.zeros_(self.send_edge_mlp[2].bias)
+        nn.init.zeros_(self.send_edge_out.weight)
+        nn.init.zeros_(self.send_edge_out.bias)
 
         nn.init.zeros_(self.redir_dst_proj.weight)
         nn.init.zeros_(self.redir_dst_proj.bias)
@@ -411,8 +397,8 @@ class GalconEntityTransformerNetwork(nn.Module):
         nn.init.zeros_(self.redir_src_bias.bias)
         nn.init.zeros_(self.redir_dst_bias.weight)
         nn.init.zeros_(self.redir_dst_bias.bias)
-        nn.init.zeros_(self.redir_edge_mlp[2].weight)
-        nn.init.zeros_(self.redir_edge_mlp[2].bias)
+        nn.init.zeros_(self.redir_edge_out.weight)
+        nn.init.zeros_(self.redir_edge_out.bias)
 
         nn.init.zeros_(self.pass_fc2.weight)
         nn.init.zeros_(self.pass_fc2.bias)
@@ -513,12 +499,17 @@ class GalconEntityTransformerNetwork(nn.Module):
         f_own_valid_full = f_own_full[:, :, 0] > 0.5
         f_ene_valid_full = f_ene_full[:, :, 0] > 0.5
 
-        # Dynamic slicing to max active entities in this batch (contiguous slots 0..count-1)
-        p_act = int(p_valid_full.sum(dim=1).max().item())
+        # Single batched GPU->CPU sync for dynamic active-entity slicing
+        counts_cpu = torch.stack([
+            p_valid_full.sum(dim=1).max(),
+            f_own_valid_full.sum(dim=1).max(),
+            f_ene_valid_full.sum(dim=1).max(),
+        ]).to(torch.device("cpu"))
+        p_act = int(counts_cpu[0].item())
         if p_act < 1:
             p_act = 1
-        f_own_act = int(f_own_valid_full.sum(dim=1).max().item())
-        f_ene_act = int(f_ene_valid_full.sum(dim=1).max().item())
+        f_own_act = int(counts_cpu[1].item())
+        f_ene_act = int(counts_cpu[2].item())
         f_act = f_own_act + f_ene_act
         has_fleets = f_act > 0
 
@@ -530,8 +521,8 @@ class GalconEntityTransformerNetwork(nn.Module):
         px = p_raw[:, :, 1]
         py = p_raw[:, :, 2]
         pr = p_raw[:, :, 8]
-        dx_pp = px.unsqueeze(1) - px.unsqueeze(2)    # x_j - x_i
-        dy_pp = py.unsqueeze(1) - py.unsqueeze(2)    # y_j - y_i
+        dx_pp = px.unsqueeze(1) - px.unsqueeze(2)
+        dy_pp = py.unsqueeze(1) - py.unsqueeze(2)
         dist_pp = torch.sqrt(dx_pp * dx_pp + dy_pp * dy_pp + 1.0e-8)
         flight_pp = torch.clamp(4.0 * dist_pp - pr.unsqueeze(2) - pr.unsqueeze(1), min=0.0)
         log_eta_pp = torch.log1p(flight_pp) / 3.0
@@ -545,9 +536,9 @@ class GalconEntityTransformerNetwork(nn.Module):
             [dx_pp, dy_pp, dist_pp, log_eta_pp, inv_eta_pp, dist_rel_pp, eye_p, pp_valid_f],
             dim=-1,
         )
-        d_pp = 0.25 * flight_pp  # 1.0 per 4 seconds of flight
+        e_pp_h = self.pp_edge_enc(e_pp)
+        d_pp = 0.25 * flight_pp
 
-        # Embed planets (exclude ch 0 valid and ch 1, 2 raw x/y)
         h_p = self.planet_in(p_raw[:, :, 3:30]) * p_valid_f.unsqueeze(-1)
 
         if has_fleets:
@@ -568,7 +559,6 @@ class GalconEntityTransformerNetwork(nn.Module):
             fvy = f_raw[:, :, 11]
             ftgt = f_raw[:, :, 13].round().to(torch.long)
 
-            # Fleet -> Planet edges (B, F_act, P_act)
             dx_fp = px.unsqueeze(1) - fx.unsqueeze(2)
             dy_fp = py.unsqueeze(1) - fy.unsqueeze(2)
             dist_fp = torch.sqrt(dx_fp * dx_fp + dy_fp * dy_fp + 1.0e-8)
@@ -587,11 +577,11 @@ class GalconEntityTransformerNetwork(nn.Module):
                 [dx_fp, dy_fp, dist_fp, log_eta_fp, inv_eta_fp, dist_rel_fp, cos_align, sin_align, is_tgt],
                 dim=-1,
             )
-            e_pf = e_fp.transpose(1, 2).contiguous()
+            e_fp_h = self.fp_edge_enc(e_fp)
+            e_pf_h = e_fp_h.transpose(1, 2)
             d_fp = 0.25 * flight_fp
-            d_pf = d_fp.transpose(1, 2).contiguous()
+            d_pf = d_fp.transpose(1, 2)
 
-            # Embed fleets: ch [3..9, 12, 14..19] (14 dims; excludes x, y, vx, vy, target_idx)
             f_node_feat = torch.cat(
                 [f_raw[:, :, 3:10], f_raw[:, :, 12:13], f_raw[:, :, 14:20]],
                 dim=-1,
@@ -601,13 +591,14 @@ class GalconEntityTransformerNetwork(nn.Module):
             f_valid = torch.zeros((bsz, 1), device=device, dtype=torch.bool)
             h_f = torch.zeros((bsz, 1, self.num_hidden_channels), device=device, dtype=dtype)
             e_fp = torch.zeros((bsz, 1, p_act, 9), device=device, dtype=dtype)
-            e_pf = torch.zeros((bsz, p_act, 1, 9), device=device, dtype=dtype)
+            e_fp_h = torch.zeros((bsz, 1, p_act, 32), device=device, dtype=dtype)
+            e_pf_h = torch.zeros((bsz, p_act, 1, 32), device=device, dtype=dtype)
             d_fp = torch.zeros((bsz, 1, p_act), device=device, dtype=dtype)
             d_pf = torch.zeros((bsz, p_act, 1), device=device, dtype=dtype)
 
         # Bipartite Transformer trunk
         for layer in self.layers:
-            h_p, h_f = layer(h_p, h_f, e_pp, d_pp, e_fp, e_pf, d_fp, d_pf, p_valid, f_valid, has_fleets)
+            h_p, h_f = layer(h_p, h_f, e_pp_h, d_pp, e_fp_h, e_pf_h, d_fp, d_pf, p_valid, f_valid, has_fleets)
 
         h_p = self.final_norm_p(h_p) * p_valid_f.unsqueeze(-1)
         if has_fleets:
@@ -627,7 +618,7 @@ class GalconEntityTransformerNetwork(nn.Module):
 
         # PASS logit
         pass_in = torch.cat([p_pol_mean, p_pol_max, f_pol_mean, f_pol_max], dim=-1)
-        pass_logit = self.pass_fc2(F.relu(self.pass_norm(self.pass_fc1(pass_in))))  # (B, 1)
+        pass_logit = self.pass_fc2(F.relu(self.pass_norm(self.pass_fc1(pass_in))))
 
         # Planet send pair logits (B, P_act, P_act) -> scatter into (B, P_max, P_max)
         u_send = self.send_src_proj(p_pol)
@@ -636,9 +627,8 @@ class GalconEntityTransformerNetwork(nn.Module):
             torch.matmul(u_send, v_send.transpose(-2, -1)) * self.pair_scale
             + self.send_src_bias(p_pol)
             + self.send_dst_bias(p_pol).transpose(-2, -1)
-            + self.send_edge_mlp(e_pp).squeeze(-1)
+            + self.send_edge_out(e_pp_h).squeeze(-1)
         )
-        # Mask invalid planet pairs, non-owned sources, and self-sends
         p_own_mine = p_valid & (p_raw[:, :, 3] > 0.5)
         send_valid = p_own_mine.unsqueeze(2) & p_valid.unsqueeze(1) & (eye_p < 0.5)
         send_act = send_act.masked_fill(~send_valid, -1.0e4)
@@ -651,18 +641,17 @@ class GalconEntityTransformerNetwork(nn.Module):
             redir_full = torch.full((bsz, f_side, p_max), -1.0e4, device=device, dtype=dtype)
             if f_own_act > 0:
                 f_own_pol = f_pol[:, :f_own_act, :]
-                e_fp_own = e_fp[:, :f_own_act, :, :]
+                e_fp_h_own = e_fp_h[:, :f_own_act, :, :]
                 u_red = self.redir_src_proj(f_own_pol)
                 v_red = self.redir_dst_proj(p_pol)
                 redir_act = (
                     torch.matmul(u_red, v_red.transpose(-2, -1)) * self.pair_scale
                     + self.redir_src_bias(f_own_pol)
                     + self.redir_dst_bias(p_pol).transpose(-2, -1)
-                    + self.redir_edge_mlp(e_fp_own).squeeze(-1)
+                    + self.redir_edge_out(e_fp_h_own).squeeze(-1)
                 )
                 f_own_v = f_valid[:, :f_own_act]
-                # Forbid invalid fleet/planet pairs and no-op redirect to current target
-                is_tgt_own = e_fp_own[:, :, :, 8] > 0.5
+                is_tgt_own = e_fp[:, :f_own_act, :, 8] > 0.5
                 redir_valid = f_own_v.unsqueeze(2) & p_valid.unsqueeze(1) & (~is_tgt_own)
                 redir_act = redir_act.masked_fill(~redir_valid, -1.0e4)
                 redir_full[:, :f_own_act, :p_act] = redir_act
@@ -689,7 +678,6 @@ class GalconEntityTransformerNetwork(nn.Module):
             "value": value,
         }
         if self.has_pct_head:
-            # Pack (B, policy_ch + 4, P_max, 1): [p_pol, valid, x_norm, y_norm, radius_sec]
             pct_feat = torch.zeros((bsz, self.policy_ch + 4, p_max, 1), device=device, dtype=dtype)
             pct_feat[:, :self.policy_ch, :p_act, 0] = p_pol.transpose(1, 2)
             pct_feat[:, self.policy_ch, :p_act, 0] = p_valid_f
