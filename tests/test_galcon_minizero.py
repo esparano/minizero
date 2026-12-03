@@ -1698,13 +1698,13 @@ def test_default_arena_bots_delegate_to_galcon_bot_arena():
     assert resolve_arena_bots("") == expected
     assert resolve_arena_bots("random,wafflenn") == ["random", "wafflenn"]
 
-    # Verify canonical ladder loads curated, deduplicated rungs by default (preferring wafflenn_main)
+    # Verify canonical ladder loads curated, deduplicated rungs by default (preferring wafflenn)
     pool_path = default_pool_path_for_cfg(MINIZERO_ROOT / "cfg" / "galcon_sampled_gaz_64ch.cfg")
     curated = FrozenBenchmarkPool.load(pool_path)
     full = FrozenBenchmarkPool.load(pool_path, curate=False)
     assert len(curated.rungs) < len(full.rungs)
     cur_ids = set(curated.rung_map.keys())
-    assert {"bot:random", "bot:expand", "bot:sparky", "bot:waffleopt", "bot:wafflenn_main", "bot:hivemind"}.issubset(cur_ids)
-    assert "bot:wafflenn" not in cur_ids
+    assert {"bot:random", "bot:expand", "bot:sparky", "bot:waffleopt", "bot:wafflenn", "bot:hivemind"}.issubset(cur_ids)
+    assert "bot:wafflenn_main" not in cur_ids
     assert "bot:pass" not in cur_ids
 
