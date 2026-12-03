@@ -541,7 +541,7 @@ class MiniZeroEloDaemon:
             fixed_map = canon.fixed_elos(kinds=["bot"])
             if not fixed_map:
                 return False
-            for r in canon.bot_rungs:
+            for r in canon.curate_benchmark_rungs(kinds=("bot",)):
                 if r.player_id not in lad.players:
                     lad.register_player(
                         PlayerEntry(
