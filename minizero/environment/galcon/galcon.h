@@ -49,6 +49,8 @@ public:
     bool act(const GalconAction& action) override;
     bool act(const std::vector<std::string>& action_string_args) override;
     bool actWithExactSendRatio(Player player, int32_t src_cell, int32_t dst_cell, double ratio);
+    bool actEntitySendWithExactRatio(Player player, int32_t src_idx, int32_t dst_idx, double ratio);
+    bool actRedirectByFleetId(Player player, int32_t fleet_id, int32_t dst_idx);
     std::vector<GalconAction> getLegalActions() const override;
     bool isLegalAction(const GalconAction& action) const override;
     std::vector<int> getLegalPairActions() const;
@@ -61,15 +63,21 @@ public:
     std::vector<float> getActionFeatures(const GalconAction& action, utils::Rotation rotation = utils::Rotation::kRotationNone) const override;
 
     inline int getNumInputChannels() const override { return obs_channels_ + 2; }
-    inline int getInputChannelHeight() const override { return grid_height_; }
-    inline int getInputChannelWidth() const override { return grid_width_; }
-    inline int getHiddenChannelHeight() const override { return grid_height_; }
-    inline int getHiddenChannelWidth() const override { return grid_width_; }
+    inline int getInputChannelHeight() const override { return is_entity_mode_ ? entity_tokens_ : grid_height_; }
+    inline int getInputChannelWidth() const override { return is_entity_mode_ ? 1 : grid_width_; }
+    inline int getHiddenChannelHeight() const override { return is_entity_mode_ ? max_planets_ : grid_height_; }
+    inline int getHiddenChannelWidth() const override { return is_entity_mode_ ? 1 : grid_width_; }
     inline int getNumActionFeatureChannels() const override { return enable_fleet_redirection_ ? 4 : 2; }
     inline int getPolicySize() const override { return total_num_actions_; }
     inline int getDiscreteValueSize() const override { return 1; }
     inline int getNumPlayer() const override { return kGalconNumPlayer; }
-    inline std::string name() const override { return kGalconName + "_" + std::to_string(num_planets_) + "p_" + std::to_string(grid_width_) + "x" + std::to_string(grid_height_); }
+    inline std::string name() const override
+    {
+        if (is_entity_mode_) {
+            return kGalconName + "_entity_" + std::to_string(num_planets_) + "p_p" + std::to_string(max_planets_) + "_f" + std::to_string(max_fleets_per_side_);
+        }
+        return kGalconName + "_" + std::to_string(num_planets_) + "p_" + std::to_string(grid_width_) + "x" + std::to_string(grid_height_);
+    }
     std::string toString() const override;
 
     int getRotatePosition(int position, utils::Rotation rotation) const override;
@@ -77,10 +85,14 @@ public:
 
     inline uint32_t getMapSeed() const { return map_seed_; }
     inline int getStepCount() const { return step_count_; }
+    inline bool isEntityMode() const { return is_entity_mode_; }
+    inline int getMaxPlanets() const { return max_planets_; }
+    inline int getMaxFleetsPerSide() const { return max_fleets_per_side_; }
     inline int getGridWidth() const { return grid_width_; }
     inline int getGridHeight() const { return grid_height_; }
     inline int getGridCells() const { return grid_cells_; }
     inline int getPairActionCount() const { return pair_action_count_; }
+    inline int getRedirActionCount() const { return redir_action_count_; }
     inline int getPairPolicySize() const { return pair_policy_size_; }
     inline int getNumSendPcts() const { return num_send_pcts_; }
     inline double getSendRatioForPctIdx(int pct_idx) const
@@ -89,23 +101,48 @@ public:
     }
     inline int getObsChannels() const { return obs_channels_; }
     inline const SimState* getSimState() const { return sim_state_; }
+    std::vector<int32_t> getSortedFriendlyFleetIds(int32_t player) const;
 
     static void setUpEnv();
+    static bool isEntityObsMode();
+    static int computeMaxPlanets();
+    static int computeMaxFleetsPerSide();
+    static int computeNumSlots();
+    static int computeRedirActionCount();
     static int computeGridWidth();
     static int computeGridHeight();
 
 private:
+    struct FleetSnapshot {
+        int32_t id;
+        int32_t owner;
+        int32_t src_id;
+        int32_t tgt_idx;
+        double ships;
+        double cx;
+        double cy;
+        double radius;
+    };
+
     void initConfig();
     void generateAndSettleMap(uint32_t seed, std::vector<GalconPlanetInit>& out_planets) const;
     void applyAction(int action_id, int32_t cur_player);
     void applySendWithRatio(int32_t src_cell, int32_t dst_cell, int32_t cur_player, double ratio);
+    void applyEntitySendWithRatio(int32_t src_idx, int32_t dst_idx, int32_t cur_player, double ratio);
+    void collectSortedFleets(int32_t cur_player, std::vector<FleetSnapshot>& out_friendly, std::vector<FleetSnapshot>& out_enemy) const;
+    std::vector<float> getEntityFeatures(utils::Rotation rotation) const;
     void updateTerminalState();
     void updateLegalMask();
     int32_t worldToCell(double x, double y) const;
     int32_t findPlanetIdxAtCell(int32_t cell, int32_t owner_filter = -1) const;
     utils::Rotation effectiveRotation(utils::Rotation rotation) const;
     static void rotateUnitCoords(utils::Rotation rotation, float u, float v, float& out_u, float& out_v);
+    static void rotateSignedCoords(utils::Rotation rotation, float x, float y, float& out_x, float& out_y);
 
+    bool is_entity_mode_;
+    int max_planets_;
+    int max_fleets_per_side_;
+    int entity_tokens_;
     int num_planets_;
     int max_episode_steps_;
     int physics_substeps_;
@@ -117,6 +154,7 @@ private:
     int grid_height_;
     int grid_cells_;
     int pair_action_count_;
+    int redir_action_count_;
     int pair_policy_size_;
     int total_num_actions_;
     int obs_channels_;
@@ -162,7 +200,13 @@ public:
         (void)pos;
         return {0.0f};
     }
-    inline std::string name() const override { return kGalconName + "_" + std::to_string(config::env_galcon_num_planets) + "p_" + std::to_string(GalconEnv::computeGridWidth()) + "x" + std::to_string(GalconEnv::computeGridHeight()); }
+    inline std::string name() const override
+    {
+        if (GalconEnv::isEntityObsMode()) {
+            return kGalconName + "_entity_" + std::to_string(config::env_galcon_num_planets) + "p_p" + std::to_string(GalconEnv::computeMaxPlanets()) + "_f" + std::to_string(GalconEnv::computeMaxFleetsPerSide());
+        }
+        return kGalconName + "_" + std::to_string(config::env_galcon_num_planets) + "p_" + std::to_string(GalconEnv::computeGridWidth()) + "x" + std::to_string(GalconEnv::computeGridHeight());
+    }
     int getPolicySize() const override;
     int getPairPolicySize() const;
     void getSparsePolicy(const int pos, utils::Rotation rotation, std::vector<std::pair<int, float>>& out_entries) const;

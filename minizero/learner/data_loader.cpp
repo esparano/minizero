@@ -212,8 +212,10 @@ void DataLoaderThread::setAlphaZeroTrainingData(int batch_index)
 #if GALCON
     if (config::env_galcon_num_send_pcts > 1 && data_ptr->pct_pair_idx_ != nullptr) {
         const int num_pcts = config::env_galcon_num_send_pcts;
-        const int cells = env::galcon::GalconEnv::computeGridWidth() * env::galcon::GalconEnv::computeGridHeight();
+        const int cells = env::galcon::GalconEnv::computeNumSlots();
         const int pair_count = cells * cells;
+        const int redir_count = env::galcon::GalconEnv::computeRedirActionCount();
+        const int send_block = num_pcts * pair_count;
         const int pair_policy_size = env_loader.getPairPolicySize();
         const int max_pairs = data_ptr->pct_max_pairs_;
 
@@ -245,9 +247,9 @@ void DataLoaderThread::setAlphaZeroTrainingData(int batch_index)
                 pair_pol_dst[0] += prob;
             } else {
                 const int offset = act_id - 1;
-                const int layer = offset / pair_count;
-                const int rem = offset % pair_count;
-                if (layer < num_pcts) {
+                if (offset < send_block) {
+                    const int layer = offset / pair_count;
+                    const int rem = offset % pair_count;
                     pair_pol_dst[1 + rem] += prob;
                     auto it = std::find_if(active_pairs.begin(), active_pairs.end(), [rem](const ActivePair& ap) {
                         return ap.rem == rem;
@@ -260,7 +262,10 @@ void DataLoaderThread::setAlphaZeroTrainingData(int batch_index)
                         it->pct_probs[layer] += prob;
                     }
                 } else if (config::env_galcon_enable_fleet_redirection) {
-                    pair_pol_dst[1 + pair_count + rem] += prob;
+                    const int rem = offset - send_block;
+                    if (rem >= 0 && rem < redir_count) {
+                        pair_pol_dst[1 + pair_count + rem] += prob;
+                    }
                 }
             }
         }

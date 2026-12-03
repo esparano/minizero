@@ -137,9 +137,15 @@ PYBIND11_MODULE(minizero_py, m)
 #if GALCON
     m.def("get_nn_num_send_pcts", []() { return getEnvInstance().getNumSendPcts(); });
     m.def("get_nn_pair_action_size", []() { return getEnvInstance().getPairPolicySize(); });
+    m.def("get_env_galcon_obs_mode", []() { return config::env_galcon_obs_mode; });
+    m.def("get_env_galcon_max_planets", []() { return env::galcon::GalconEnv::computeMaxPlanets(); });
+    m.def("get_env_galcon_max_fleets_per_side", []() { return env::galcon::GalconEnv::computeMaxFleetsPerSide(); });
 #else
     m.def("get_nn_num_send_pcts", []() { return 1; });
     m.def("get_nn_pair_action_size", []() { return getEnvInstance().getPolicySize(); });
+    m.def("get_env_galcon_obs_mode", []() { return std::string("grid"); });
+    m.def("get_env_galcon_max_planets", []() { return 64; });
+    m.def("get_env_galcon_max_fleets_per_side", []() { return 50; });
 #endif
     m.def("get_grad_clip_value", []() { return config::learner_grad_clip_value; });
 
@@ -234,6 +240,12 @@ PYBIND11_MODULE(minizero_py, m)
         .def("pair_policy_size", &Environment::getPairPolicySize)
         .def("legal_pair_actions", &Environment::getLegalPairActions)
         .def("min_legal_pct_idx", &Environment::getMinLegalPctIdx, py::arg("src_cell"))
+        .def("is_entity_mode", &Environment::isEntityMode)
+        .def("max_planets", &Environment::getMaxPlanets)
+        .def("max_fleets_per_side", &Environment::getMaxFleetsPerSide)
+        .def("sorted_friendly_fleet_ids", [](const Environment& env, int player) {
+            return env.getSortedFriendlyFleetIds(static_cast<int32_t>(player));
+        }, py::arg("player"))
         .def("act_str", [](Environment& env, int player, const std::string& tok) {
             std::string p_str = (player == 1) ? "B" : "W";
             return env.act(std::vector<std::string>{p_str, tok});

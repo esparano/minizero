@@ -244,7 +244,9 @@ class Model:
                                       block_type=py.get_nn_block_type() if hasattr(py, "get_nn_block_type") else "resnet",
                                       num_send_pcts=py.get_nn_num_send_pcts() if hasattr(py, "get_nn_num_send_pcts") else 1,
                                       pair_action_size=py.get_nn_pair_action_size() if hasattr(py, "get_nn_pair_action_size") else 0,
-                                      pct_head_hidden_dim=py.get_nn_pct_head_hidden_dim() if hasattr(py, "get_nn_pct_head_hidden_dim") else 64)
+                                      pct_head_hidden_dim=py.get_nn_pct_head_hidden_dim() if hasattr(py, "get_nn_pct_head_hidden_dim") else 64,
+                                      max_planets=py.get_env_galcon_max_planets() if hasattr(py, "get_env_galcon_max_planets") else 64,
+                                      max_fleets_per_side=py.get_env_galcon_max_fleets_per_side() if hasattr(py, "get_env_galcon_max_fleets_per_side") else 50)
         self.network.to(self.device)
         use_fused = (self.device.type == "cuda")
         if py.get_optimizer().lower() == "adam":
@@ -430,12 +432,38 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
     use_prefetch = (not py.use_per()) and os.environ.get("MINIZERO_PREFETCH", "1") != "0"
     num_cells = py.get_nn_hidden_channel_height() * py.get_nn_hidden_channel_width()
     base_net = model.network.module if isinstance(model.network, nn.DataParallel) else model.network
+    is_entity_net = bool(getattr(base_net, "is_entity_transformer", False))
+    entity_p_max = int(getattr(base_net, "max_planets", 64))
+    base_lr = float(py.get_learning_rate())
+    warmup_steps = 1500 if is_entity_net else 0
     for i, batch in enumerate(
         data_loader.iter_batches(py.get_training_step(), model.device, prefetch=use_prefetch),
         start=1,
     ):
+        if warmup_steps > 0 and model.training_step < warmup_steps:
+            frac = 0.1 + 0.9 * (float(model.training_step + 1) / float(warmup_steps))
+            for pg in model.optimizer.param_groups:
+                pg["lr"] = base_lr * frac
+        elif warmup_steps > 0 and model.training_step == warmup_steps:
+            for pg in model.optimizer.param_groups:
+                pg["lr"] = base_lr
         model.optimizer.zero_grad(set_to_none=True)
         features, action_features, label_policy, label_value, label_reward, loss_scale, sampled_index, pct_batch = batch
+
+        if is_entity_net:
+            # Continuous random 0..2pi rotation on GPU (composes with C++ D4 reflections for full O(2))
+            theta = torch.rand((features.shape[0], 1, 1), device=features.device, dtype=features.dtype) * (2.0 * np.pi)
+            cos_t = torch.cos(theta)
+            sin_t = torch.sin(theta)
+            x = features[:, 1, :, :]
+            y = features[:, 2, :, :]
+            features = features.clone()
+            features[:, 1, :, :] = x * cos_t - y * sin_t
+            features[:, 2, :, :] = x * sin_t + y * cos_t
+            vx = features[:, 10, entity_p_max:, :]
+            vy = features[:, 11, entity_p_max:, :]
+            features[:, 10, entity_p_max:, :] = vx * cos_t - vy * sin_t
+            features[:, 11, entity_p_max:, :] = vx * sin_t + vy * cos_t
 
         if py.get_nn_type_name() == "alphazero":
             network_output = model.network(features)

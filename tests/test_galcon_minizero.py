@@ -2460,3 +2460,271 @@ def test_variable_pct_e2e_console_cross_match_and_dataloader():
             assert abs(float(t_mat[b, 0].sum()) - 1.0) < 1e-5
 
 
+def test_entity_transformer_invariance_and_multi_size():
+    """Verify translation invariance, planet/fleet permutation equivariance, and multi-size (4p..40p, 0..50/side fleets) support."""
+    from minizero.network.py.create_network import create_network
+
+    torch.manual_seed(42)
+    net = create_network(
+        game_name="galcon_entity_6p_p64_f50",
+        num_input_channels=32,
+        input_channel_height=164,
+        input_channel_width=1,
+        num_hidden_channels=64,
+        hidden_channel_height=64,
+        hidden_channel_width=1,
+        num_blocks=2,
+        action_size=85121,
+        num_value_hidden_channels=64,
+        discrete_value_size=1,
+        network_type_name="alphazero",
+        block_type="entity_transformer",
+        policy_head_embed_dim=32,
+        num_send_pcts=20,
+        pair_action_size=7297,
+        pct_head_hidden_dim=32,
+        max_planets=64,
+        max_fleets_per_side=50,
+    ).eval()
+    # Give non-zero random weights to zero-initialized output projections so equivariance is non-trivial
+    with torch.no_grad():
+        for p in net.parameters():
+            if p.abs().max().item() == 0.0:
+                p.normal_(0.0, 0.05)
+
+    scripted = torch.jit.script(net)
+
+    # Construct a realistic 8-planet, 4 friendly + 3 enemy fleet state
+    np_ = 8
+    fo, fe = 4, 3
+    x = torch.zeros(1, 32, 164, 1)
+    x[0, 0, :np_, 0] = 1.0
+    x[0, 1:3, :np_, 0] = torch.randn(2, np_) * 0.5
+    x[0, 3, :3, 0] = 1.0
+    x[0, 4, 3:6, 0] = 1.0
+    x[0, 5, 6:np_, 0] = 1.0
+    x[0, 6:30, :np_, 0] = torch.rand(24, np_)
+    x[0, 0, 64:64 + fo, 0] = 1.0
+    x[0, 1:3, 64:64 + fo, 0] = torch.randn(2, fo) * 0.5
+    x[0, 3, 64:64 + fo, 0] = 1.0
+    x[0, 6:10, 64:64 + fo, 0] = torch.rand(4, fo)
+    x[0, 10, 64:64 + fo, 0] = 1.0
+    x[0, 13, 64:64 + fo, 0] = torch.tensor([3.0, 4.0, 6.0, 7.0])
+    x[0, 0, 114:114 + fe, 0] = 1.0
+    x[0, 1:3, 114:114 + fe, 0] = torch.randn(2, fe) * 0.5
+    x[0, 4, 114:114 + fe, 0] = 1.0
+    x[0, 6:10, 114:114 + fe, 0] = torch.rand(4, fe)
+    x[0, 11, 114:114 + fe, 0] = 1.0
+    x[0, 13, 114:114 + fe, 0] = torch.tensor([0.0, 1.0, 2.0])
+    x[0, 30, :, :] = 1.0
+
+    with torch.no_grad():
+        out_base = scripted(x)
+
+        # 1. Exact translation invariance (shift all x,y by arbitrary (+3.7, -2.1))
+        x_shift = x.clone()
+        x_shift[0, 1, :np_, 0] += 3.7
+        x_shift[0, 2, :np_, 0] -= 2.1
+        x_shift[0, 1, 64:64 + fo, 0] += 3.7
+        x_shift[0, 2, 64:64 + fo, 0] -= 2.1
+        x_shift[0, 1, 114:114 + fe, 0] += 3.7
+        x_shift[0, 2, 114:114 + fe, 0] -= 2.1
+        out_shift = scripted(x_shift)
+        assert torch.allclose(out_base["value"], out_shift["value"], atol=1e-5)
+        assert torch.allclose(out_base["policy_logit"], out_shift["policy_logit"], atol=1e-4)
+
+        # 2. Exact planet + friendly-fleet permutation equivariance
+        p_perm = torch.tensor([5, 2, 7, 0, 4, 1, 6, 3], dtype=torch.long)
+        inv_p = torch.argsort(p_perm)
+        f_perm = torch.tensor([2, 0, 3, 1], dtype=torch.long)
+        x_perm = x.clone()
+        x_perm[0, :, :np_, 0] = x[0, :, p_perm, 0]
+        x_perm[0, :, 64:64 + fo, 0] = x[0, :, 64 + f_perm, 0]
+        # Remap fleet target_idx (ch 13) through inv_p
+        x_perm[0, 13, 64:64 + fo, 0] = inv_p[x_perm[0, 13, 64:64 + fo, 0].long()].float()
+        x_perm[0, 13, 114:114 + fe, 0] = inv_p[x_perm[0, 13, 114:114 + fe, 0].long()].float()
+
+        out_perm = scripted(x_perm)
+        assert torch.allclose(out_base["value"], out_perm["value"], atol=1e-5)
+        assert torch.allclose(out_base["policy_logit"][0, 0], out_perm["policy_logit"][0, 0], atol=1e-4)
+        send_base = out_base["policy_logit"][0, 1:1 + 4096].reshape(64, 64)[:np_, :np_]
+        send_perm = out_perm["policy_logit"][0, 1:1 + 4096].reshape(64, 64)[:np_, :np_]
+        assert torch.allclose(send_base[p_perm][:, p_perm], send_perm, atol=1e-4)
+        red_base = out_base["policy_logit"][0, 1 + 4096:].reshape(50, 64)[:fo, :np_]
+        red_perm = out_perm["policy_logit"][0, 1 + 4096:].reshape(50, 64)[:fo, :np_]
+        assert torch.allclose(red_base[f_perm][:, p_perm], red_perm, atol=1e-4)
+
+        # 3. P1 -> P2 turn sign flip negates value exactly
+        x_p2 = x.clone()
+        x_p2[:, 30, :, :] = 0.0
+        x_p2[:, 31, :, :] = 1.0
+        out_p2 = scripted(x_p2)
+        assert torch.allclose(out_base["value"], -out_p2["value"], atol=1e-6)
+
+        # 4. Multi-size forward checks: 4p+0f and 40p+50/side fleets
+        for n_p, n_fo, n_fe in [(4, 0, 0), (16, 12, 10), (40, 50, 50)]:
+            xs = torch.zeros(2, 32, 164, 1)
+            xs[:, 0, :n_p, 0] = 1.0
+            xs[:, 1:3, :n_p, 0] = torch.randn(2, 2, n_p)
+            xs[:, 3, 0, 0] = 1.0
+            xs[:, 4, 1, 0] = 1.0
+            xs[:, 5, 2:n_p, 0] = 1.0
+            if n_fo > 0:
+                xs[:, 0, 64:64 + n_fo, 0] = 1.0
+                xs[:, 3, 64:64 + n_fo, 0] = 1.0
+                xs[:, 13, 64:64 + n_fo, 0] = 1.0
+            if n_fe > 0:
+                xs[:, 0, 114:114 + n_fe, 0] = 1.0
+                xs[:, 4, 114:114 + n_fe, 0] = 1.0
+                xs[:, 13, 114:114 + n_fe, 0] = 0.0
+            xs[:, 30, :, :] = 1.0
+            os_ = scripted(xs)
+            assert os_["policy_logit"].shape == (2, 7297) and torch.isfinite(os_["policy_logit"]).all()
+            assert torch.isfinite(os_["value"]).all()
+
+
+def test_entity_mode_env_cross_mode_match_and_dataloader():
+    """Verify entity-mode GalconEnv, redirect+pct5 actions, cross-mode console match vs grid CNN, and sparse DataLoader."""
+    from minizero.network.py.create_network import create_network
+    from tools.eval_galcon_bots import ArenaSimSpec, MiniZeroConsolePlayer, token_to_action_id
+
+    cfg_ent = MINIZERO_ROOT / "cfg" / "galcon_entity_transformer_64d_redir_pct5.cfg"
+    cfg_grid = MINIZERO_ROOT / "cfg" / "galcon_sampled_gaz_64ch.cfg"
+    assert cfg_ent.is_file() and cfg_grid.is_file()
+
+    assert mz_py.load_config_file(str(cfg_ent))
+    env = mz_py.Environment()
+    assert env.is_entity_mode()
+    assert list(env.input_shape()) == [32, 164, 1]
+    assert env.pair_policy_size() == 1 + 64 * 64 + 50 * 64
+    assert env.policy_size() == 1 + 20 * 64 * 64 + 50 * 64
+
+    env.reset_seed(42)
+    f0 = np.array(env.features(0), dtype=np.float32)
+    assert f0.shape == (32, 164, 1)
+    assert int(f0[0, :64, 0].sum()) == 6
+    assert int(f0[0, 64:, 0].sum()) == 0
+
+    # P1 sends 50% (layer 9) from planet 0 -> planet 2, then P2 passes, then P1 should have 1 friendly fleet & legal redirects!
+    a_send = 1 + 9 * 4096 + 0 * 64 + 2
+    assert env.is_legal_action(a_send)
+    assert env.act(a_send)
+    assert env.act(0)  # P2 PASS
+    f2 = np.array(env.features(0), dtype=np.float32)
+    assert int(f2[0, 64:114, 0].sum()) == 1  # 1 friendly fleet
+    assert f2[13, 64, 0] == 2.0  # targeting planet 2
+    a_redir_same = 1 + 20 * 4096 + 0 * 64 + 2
+    a_redir_new = 1 + 20 * 4096 + 0 * 64 + 3
+    assert not env.is_legal_action(a_redir_same)
+    assert env.is_legal_action(a_redir_new)
+    assert env.act(a_redir_new)
+
+    with tempfile.TemporaryDirectory(prefix="mz_entity_test_") as td:
+        td_path = Path(td)
+        cfg_grid_redir = td_path / "grid_redir.cfg"
+        cfg_grid_redir.write_text(
+            cfg_grid.read_text(encoding="utf-8").replace(
+                "env_galcon_enable_fleet_redirection=false",
+                "env_galcon_enable_fleet_redirection=true",
+            ),
+            encoding="utf-8",
+        )
+
+        # Build tiny entity transformer and tiny grid CNN checkpoints
+        net_ent = create_network(
+            game_name="galcon_entity_6p_p64_f50",
+            num_input_channels=32, input_channel_height=164, input_channel_width=1,
+            num_hidden_channels=32, hidden_channel_height=64, hidden_channel_width=1,
+            num_blocks=2, action_size=85121, num_value_hidden_channels=32, discrete_value_size=1,
+            network_type_name="alphazero", block_type="entity_transformer",
+            policy_head_embed_dim=32, num_send_pcts=20, pair_action_size=7297,
+            pct_head_hidden_dim=32, max_planets=64, max_fleets_per_side=50,
+        ).eval()
+        net_grid = create_network(
+            game_name="galcon_6p_8x8",
+            num_input_channels=78, input_channel_height=8, input_channel_width=8,
+            num_hidden_channels=16, hidden_channel_height=8, hidden_channel_width=8,
+            num_blocks=1, action_size=1 + 21 * 4096, num_value_hidden_channels=16, discrete_value_size=1,
+            network_type_name="alphazero", norm_type="LN", policy_head_type="factored_spatial",
+            policy_head_embed_dim=16, block_type="global_pool", num_send_pcts=20,
+            pair_action_size=1 + 2 * 4096, pct_head_hidden_dim=32,
+        ).eval()
+        pt_ent = td_path / "ent.pt"
+        pt_grid = td_path / "grid.pt"
+        torch.jit.script(net_ent).save(str(pt_ent))
+        torch.jit.script(net_grid).save(str(pt_grid))
+
+        # Cross-mode console match: Entity Transformer (P1) vs Grid CNN (P2) with redir + pct5
+        assert mz_py.load_config_file(str(cfg_ent))
+        env_m = mz_py.Environment()
+        env_m.reset_seed(321)
+        spec_ent = ArenaSimSpec.from_cfg(cfg_ent)
+        p_ent = MiniZeroConsolePlayer(pt_ent, cfg_ent, simulations=8, gpu_id=-1)
+        p_grid = MiniZeroConsolePlayer(pt_grid, cfg_grid_redir, simulations=8, gpu_id=-1)
+        try:
+            p_ent.reset_seed(321)
+            p_grid.reset_seed(321)
+            for _ in range(20):
+                if env_m.is_terminal():
+                    break
+                cur = env_m.turn()
+                if cur == 1:
+                    tok = p_ent.genmove_token(cur)
+                    p_grid.play_token(cur, tok)
+                    aid = token_to_action_id(tok, spec_ent)
+                    assert env_m.act(aid), f"Illegal entity move {tok} -> {aid}"
+                else:
+                    tok = p_grid.genmove_token(cur)
+                    p_ent.play_token(cur, tok)
+                    assert env_m.act_str(cur, tok), f"Illegal cross-mode grid move {tok}"
+        finally:
+            p_ent.close()
+            p_grid.close()
+
+        # Sparse DataLoader test in entity mode (including both send + redirect policy mass)
+        cfg_dl = td_path / "dl_ent.cfg"
+        cfg_dl.write_text(
+            cfg_ent.read_text(encoding="utf-8")
+            .replace("learner_batch_size=256", "learner_batch_size=4")
+            .replace("learner_num_thread=8", "learner_num_thread=2"),
+            encoding="utf-8",
+        )
+        assert mz_py.load_config_file(str(cfg_dl))
+        a_send10 = 1 + 1 * 4096 + 0 * 64 + 2
+        a_send50 = 1 + 9 * 4096 + 0 * 64 + 2
+        a_redir = 1 + 20 * 4096 + 0 * 64 + 3
+        sgf_path = td_path / "1.sgf"
+        sgf_path.write_text(
+            f"(;GM[galcon_entity_6p_p64_f50]SD[42]SZ[8]RE[1]DLEN[0-2]"
+            f";B[{a_send50}]P[0:0.20,{a_send10}:0.30,{a_send50}:0.50]V[0.4]"
+            f";W[0]P[0:1.0]V[-0.4]"
+            f";B[{a_redir}]P[0:0.40,{a_redir}:0.60]V[0.5])\n",
+            encoding="utf-8",
+        )
+        dl = mz_py.DataLoader(str(cfg_dl))
+        dl.initialize()
+        dl.load_data_from_file(str(sgf_path))
+
+        bs = 4
+        max_pairs = 16
+        features = np.zeros(bs * 32 * 164, dtype=np.float32)
+        action_features = np.empty(0, dtype=np.float32)
+        policy = np.zeros(bs * 7297, dtype=np.float32)
+        value = np.zeros(bs, dtype=np.float32)
+        reward = np.empty(0, dtype=np.float32)
+        loss_scale = np.zeros(bs, dtype=np.float32)
+        sampled_index = np.zeros(bs * 2, dtype=np.int32)
+        pct_idx = np.zeros(bs * max_pairs, dtype=np.int32)
+        pct_w = np.zeros(bs * max_pairs, dtype=np.float32)
+        pct_t = np.zeros(bs * max_pairs * 20, dtype=np.float32)
+        dl.sample_data_pct(
+            features, action_features, policy, value, reward, loss_scale, sampled_index,
+            pct_idx, pct_w, pct_t, max_pairs,
+        )
+        pol_mat = policy.reshape(bs, 7297)
+        for b in range(bs):
+            assert abs(float(pol_mat[b].sum()) - 1.0) < 1e-5
+            assert np.isfinite(features.reshape(bs, 32, 164)[b]).all()
+
+
+

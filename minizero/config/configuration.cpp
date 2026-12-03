@@ -109,6 +109,9 @@ int env_galcon_physics_substeps = 5;
 bool env_galcon_enable_fleet_redirection = false;
 int env_galcon_map_seed = -1;
 int env_galcon_landing_buckets = 7;
+std::string env_galcon_obs_mode = "grid";
+int env_galcon_max_planets = 64;
+int env_galcon_max_fleets_per_side = 50;
 float env_go_komi = 7.5;
 std::string env_go_ko_rule = "positional";
 std::string env_go_scoring_rule = "tromp_taylor";
@@ -199,7 +202,7 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("nn_num_value_hidden_channels", nn_num_value_hidden_channels, "hyperparameter for the model; the size of the hidden channels in the value network", "Network"); // ref: AGZ
     cl.addParameter("nn_type_name", nn_type_name, "the type of training algorithm and network: alphazero/muzero", "Network");
     cl.addParameter("nn_norm_type", nn_norm_type, "spatial normalization type: BN, LN, or GN", "Network");
-    cl.addParameter("nn_block_type", nn_block_type, "residual block architecture: resnet, global_pool, or se", "Network");
+    cl.addParameter("nn_block_type", nn_block_type, "residual block architecture: resnet, global_pool, se, or entity_transformer", "Network");
     cl.addParameter("nn_policy_head_type", nn_policy_head_type, "policy head architecture: flat or factored_spatial", "Network");
     cl.addParameter("nn_policy_head_embed_dim", nn_policy_head_embed_dim, "embedding dim for factored_spatial policy head", "Network");
     cl.addParameter("nn_pct_head_hidden_dim", nn_pct_head_hidden_dim, "hidden dim for conditional send-percentage policy head", "Network");
@@ -239,6 +242,9 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("env_galcon_enable_fleet_redirection", env_galcon_enable_fleet_redirection, "enable mid-flight fleet redirection actions", "Environment");
     cl.addParameter("env_galcon_map_seed", env_galcon_map_seed, "fixed map seed (>=0) or -1 for random map per episode", "Environment");
     cl.addParameter("env_galcon_landing_buckets", env_galcon_landing_buckets, "number of landing ETA buckets (7 or 3)", "Environment");
+    cl.addParameter("env_galcon_obs_mode", env_galcon_obs_mode, "Galcon observation/action mode: grid or entity", "Environment");
+    cl.addParameter("env_galcon_max_planets", env_galcon_max_planets, "maximum planet slots in entity mode (default 64)", "Environment");
+    cl.addParameter("env_galcon_max_fleets_per_side", env_galcon_max_fleets_per_side, "maximum tracked fleet slots per side in entity mode (default 50)", "Environment");
 #elif GO
     cl.addParameter("env_go_komi", env_go_komi, "the komi in Go", "Environment");
     cl.addParameter("env_go_ko_rule", env_go_ko_rule, "the ko rules in Go: positional (only consider stones), situational (consider stones and the turn)", "Environment");
