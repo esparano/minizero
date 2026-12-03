@@ -35,4 +35,6 @@ MiniZero Galcon Experiment & Engineering TODOs
 [ ] Larger maps & richer observations:
     - Scale 6p (8x8) -> 8p -> 12p -> 20p (16x10 or 20x12 grids), ensuring receptive field covers the full board (more ResBlocks, global pooling / SE blocks, or a Planet/Fleet Graph Transformer).
     - Test fleet_top_k=3 + summary slot and two-hot log2 ship-count encoding (0, 2, 4, 8, ...).
+[ ] Universal multi-map & multi-gamemode model: build a single model that handles arbitrary map sizes, dimensions/aspect ratios, and gamemodes — e.g., by randomly sampling across multiple map types, sizes, and gamemodes simultaneously during training (with a size/dimension-agnostic architecture such as padded/masked grids with global pooling or a Planet/Fleet Graph Transformer).
+[ ] 0.25s simultaneous-move ticks: reduce move intervals to 0.25s each and switch from alternating turn-taking (pass/move) to true simultaneous moves, ensuring both players/bots submit their actions first and then both actions are applied simultaneously on the same tick for fairness.
 [ ] Physics / G2 jitter robustness: run clean deterministic physics inside MCTS while training the value head on jittered real-environment rollouts (re-syncing the root every 0.25s).
