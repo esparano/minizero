@@ -88,6 +88,7 @@ High-signal notes for building, running, testing, and modifying Galcon in this r
   ```bash
   PYTHONPATH=. /home/evan/miniconda3/envs/lightzero/bin/python3 tools/eval_galcon_bots.py     --model <run_dir>/model/weight_iter_<step>.pt     --cfg <run_dir>/<run_name>.cfg     --simulations 50 --num-seeds 8 [--gpu -1]
   ```
+- **Replays (always official 20 Hz viewer):** Never hand-roll custom/hacky HTML5 canvas replay viewers for Galcon. Always record 20 Hz multi-ship replays via `galcon_bot_arena.replay.render_replay_html(..., g2_data_dir=find_g2_data_dir())` (following the global `galcon-replays` skill for exact MiniZero parity) and deliver as a standalone HTML artifact.
 
 ## 4. Critical Invariants & Upstream Gotchas
 
