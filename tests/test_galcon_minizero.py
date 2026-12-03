@@ -71,13 +71,14 @@ def _load_galcon_config():
     assert mz_py.load_config_file(str(cfg_path))
 
 
-def _encode_arena_obs_mask(handle: EnvCppSimHandle, cur_player: int):
+def _encode_arena_obs_mask(handle: EnvCppSimHandle, cur_player: int, fleet_top_k: int = 3):
     import ctypes
 
     n_b = len(LANDING_BUCKETS_7)
     lo = (ctypes.c_double * n_b)(*[b[0] for b in LANDING_BUCKETS_7])
     hi = (ctypes.c_double * n_b)(*[b[1] for b in LANDING_BUCKETS_7])
-    obs = np.zeros((56, 8, 8), dtype=np.float32)
+    rel_ch = 8 + 2 * (fleet_top_k + 1) * 5 + n_b * 4
+    obs = np.zeros((rel_ch, 8, 8), dtype=np.float32)
     mask = np.zeros((4097,), dtype=np.int8)
     ok = handle.encode_obs_and_mask(
         cur_player=cur_player,
@@ -86,7 +87,7 @@ def _encode_arena_obs_mask(handle: EnvCppSimHandle, cur_player: int):
         grid_max_x=100.0,
         grid_max_y=100.0,
         grid_square_size=25.0,
-        fleet_top_k=1,
+        fleet_top_k=fleet_top_k,
         max_expected_ships=250.0,
         max_expected_production=100.0,
         max_fleet_radius=500.0,
@@ -110,7 +111,7 @@ def test_bit_exact_parity_with_galcon_bot_arena():
     env.reset_seed(12345)
 
     assert env.name() == "galcon_6p_8x8"
-    assert env.input_shape() == [58, 8, 8]
+    assert env.input_shape() == [78, 8, 8]
     assert env.policy_size() == 4097
     assert env.num_players() == 2
 
@@ -150,12 +151,12 @@ def test_bit_exact_parity_with_galcon_bot_arena():
 
             # 1. Compare obs & mask before taking action
             mz_feat = np.array(env.features(0), dtype=np.float32)
-            ar_obs, ar_mask = _encode_arena_obs_mask(handle, cur_player)
-            np.testing.assert_allclose(mz_feat[:56], ar_obs, atol=1e-6, rtol=0.0)
+            ar_obs, ar_mask = _encode_arena_obs_mask(handle, cur_player, fleet_top_k=3)
+            np.testing.assert_allclose(mz_feat[:76], ar_obs, atol=1e-6, rtol=0.0)
             if cur_player == 1:
-                assert np.all(mz_feat[56] == 1.0) and np.all(mz_feat[57] == 0.0)
+                assert np.all(mz_feat[76] == 1.0) and np.all(mz_feat[77] == 0.0)
             else:
-                assert np.all(mz_feat[56] == 0.0) and np.all(mz_feat[57] == 1.0)
+                assert np.all(mz_feat[76] == 0.0) and np.all(mz_feat[77] == 1.0)
 
             mz_legal = env.legal_actions()
             ar_legal = np.flatnonzero(ar_mask).tolist()
@@ -302,9 +303,10 @@ def test_d4_8fold_symmetry_exactness():
 
         f_via_method = np.array(e_orig.features(rot), dtype=np.float32)
         f_via_world = np.array(rot_env.features(0), dtype=np.float32)
+        fleet_end = 8 + 2 * (3 + 1) * 5
         np.testing.assert_allclose(f_via_method[:8], f_via_world[:8], atol=1e-5)
-        np.testing.assert_allclose(f_via_method[28:], f_via_world[28:], atol=1e-4)
-        np.testing.assert_allclose(f_via_method[8:28], f_via_world[8:28], atol=2e-2)
+        np.testing.assert_allclose(f_via_method[fleet_end:], f_via_world[fleet_end:], atol=1e-4)
+        np.testing.assert_allclose(f_via_method[8:fleet_end], f_via_world[8:fleet_end], atol=2e-2)
 
 
 @pytest.mark.parametrize("norm_type", ["LN", "GN"])
@@ -501,7 +503,9 @@ def test_end_to_end_selfplay_dataloader_and_training_step():
         dl.load_data_from_file(str(td_path / "sgf" / "1.sgf"))
 
         bs = mz_py.get_batch_size()
-        features = np.zeros(bs * 58 * 8 * 8, dtype=np.float32)
+        n_ch = mz_py.get_nn_num_input_channels()
+        assert n_ch == 78
+        features = np.zeros(bs * n_ch * 8 * 8, dtype=np.float32)
         action_features = None
         policy = np.zeros(bs * 4097, dtype=np.float32)
         value = np.zeros(bs * 1, dtype=np.float32)
@@ -514,7 +518,7 @@ def test_end_to_end_selfplay_dataloader_and_training_step():
         dt_ms = (time.perf_counter() - t0) * 1000.0
         print(f"\nDataLoader sample_data(batch={bs}) took {dt_ms:.1f} ms")
 
-        feat_4d = features.reshape(bs, 58, 8, 8)
+        feat_4d = features.reshape(bs, n_ch, 8, 8)
         pol_2d = policy.reshape(bs, 4097)
         assert np.all(np.isfinite(feat_4d))
         assert np.all(np.isfinite(pol_2d))
@@ -1179,7 +1183,8 @@ def test_galcon_discounted_value_targets():
             dl.load_data_from_file(str(sgf_file))
 
             bs = 128
-            features = np.zeros((bs, 58, 8, 8), dtype=np.float32)
+            n_ch = mz_py.get_nn_num_input_channels()
+            features = np.zeros((bs, n_ch, 8, 8), dtype=np.float32)
             action_features = np.zeros((bs, 1), dtype=np.float32)
             policy = np.zeros((bs, 4097), dtype=np.float32)
             value = np.zeros((bs, 1), dtype=np.float32)
@@ -1486,7 +1491,9 @@ def test_sampled_muzero_e2e_and_variants():
         dl.load_data_from_file(str(td_path / "sgf" / "1.sgf"))
 
         bs = mz_py.get_batch_size()
-        features = np.zeros(bs * 58 * 8 * 8, dtype=np.float32)
+        n_ch = mz_py.get_nn_num_input_channels()
+        assert n_ch == 78
+        features = np.zeros(bs * n_ch * 8 * 8, dtype=np.float32)
         action_features = np.zeros(bs * unroll_steps * 2 * 8 * 8, dtype=np.float32)
         policy = np.zeros(bs * (unroll_steps + 1) * 4097, dtype=np.float32)
         value = np.zeros(bs * (unroll_steps + 1) * 1, dtype=np.float32)
@@ -1682,6 +1689,7 @@ def test_global_pool_and_se_blocks_d4_equivariance_and_torchscript(block_type: s
 def test_default_arena_bots_delegate_to_galcon_bot_arena():
     """Verify MiniZero benchmark tools delegate default bot lists to galcon_bot_arena.bots.list_bots()."""
     from galcon_bot_arena.bots import list_bots
+    from tools.benchmark_pool import FrozenBenchmarkPool, default_pool_path_for_cfg
     from tools.eval_galcon_bots import resolve_arena_bots
 
     expected = list(list_bots())
@@ -1689,4 +1697,14 @@ def test_default_arena_bots_delegate_to_galcon_bot_arena():
     assert resolve_arena_bots(None) == expected
     assert resolve_arena_bots("") == expected
     assert resolve_arena_bots("random,wafflenn") == ["random", "wafflenn"]
+
+    # Verify canonical ladder loads curated, deduplicated rungs by default (preferring wafflenn_main)
+    pool_path = default_pool_path_for_cfg(MINIZERO_ROOT / "cfg" / "galcon_sampled_gaz_64ch.cfg")
+    curated = FrozenBenchmarkPool.load(pool_path)
+    full = FrozenBenchmarkPool.load(pool_path, curate=False)
+    assert len(curated.rungs) < len(full.rungs)
+    cur_ids = set(curated.rung_map.keys())
+    assert {"bot:random", "bot:expand", "bot:sparky", "bot:waffleopt", "bot:wafflenn_main", "bot:hivemind"}.issubset(cur_ids)
+    assert "bot:wafflenn" not in cur_ids
+    assert "bot:pass" not in cur_ids
 

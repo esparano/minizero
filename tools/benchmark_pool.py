@@ -432,7 +432,7 @@ class FrozenBenchmarkPool:
         return target
 
     @classmethod
-    def load(cls, path: Path) -> "FrozenBenchmarkPool":
+    def load(cls, path: Path, *, curate: bool = True) -> "FrozenBenchmarkPool":
         p = path.resolve()
         data = json.loads(p.read_text())
         if isinstance(data, dict) and (
@@ -441,6 +441,10 @@ class FrozenBenchmarkPool:
             from galcon_bot_arena.ladders import load_canonical_ladder
 
             canon = load_canonical_ladder(p)
+            if curate and hasattr(canon, "curate_benchmark_rungs"):
+                selected_rungs = canon.curate_benchmark_rungs(kinds=("bot", "minizero"))
+            else:
+                selected_rungs = [r for r in canon.rungs if r.active and r.kind in ("bot", "minizero")]
             rungs = [
                 BenchmarkRung(
                     rung_id=r.player_id,
@@ -453,8 +457,7 @@ class FrozenBenchmarkPool:
                     simulations=int(r.simulations),
                     notes=r.notes or r.version,
                 )
-                for r in canon.rungs
-                if r.active and r.kind in ("bot", "minizero")
+                for r in selected_rungs
             ]
             return cls(
                 pool_path=p,
@@ -967,8 +970,9 @@ def add_calibrated_rung(
 ) -> BenchmarkRung:
     """Calibrate a new champion against the top existing frozen rungs and append it."""
     pool = FrozenBenchmarkPool.load(pool_path)
+    full_pool = FrozenBenchmarkPool.load(pool_path, curate=False)
     pool.validate_compatible(cfg_path)
-    if rung_id in pool.rung_map:
+    if rung_id in full_pool.rung_map:
         raise ValueError(f"Rung '{rung_id}' already exists in {pool_path}")
 
     opps = pool.rungs[-max(1, min(num_opponents, len(pool.rungs))) :]
@@ -1094,6 +1098,7 @@ def main() -> None:
     p_show = sub.add_parser("show", help="Display a frozen benchmark pool")
     p_show.add_argument("--pool", type=Path, default=None)
     p_show.add_argument("--cfg", type=Path, default=None, help="Auto-resolve pool for this cfg's ruleset")
+    p_show.add_argument("--all-rungs", action="store_true", help="Show all raw calibrated rungs (bypass deduplication)")
 
     p_add = sub.add_parser("add-rung", help="Calibrate and append a new frozen checkpoint rung")
     p_add.add_argument("--pool", type=Path, default=None, help="Pool JSON (auto-resolved from --cfg ruleset if omitted)")
@@ -1136,7 +1141,7 @@ def main() -> None:
             if args.cfg
             else (default_canonical_6p_ladder_path() or DEFAULT_BENCHMARK_POOL_PATH)
         )
-        pool = FrozenBenchmarkPool.load(target)
+        pool = FrozenBenchmarkPool.load(target, curate=not bool(args.all_rungs))
         print(pool.format_table())
     elif args.cmd == "add-rung":
         target = args.pool or default_pool_path_for_cfg(args.cfg)
