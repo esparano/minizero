@@ -110,6 +110,15 @@ def find_canonical_arena_ladder_for_cfg(cfg_path: Path) -> Optional[Path]:
     return find_ladder_for_config(sim_config_from_minizero_cfg(cfg_path))
 
 
+def default_canonical_6p_ladder_path() -> Optional[Path]:
+    """Return the canonical 6p no-redirect ``galcon-bot-arena`` ladder JSON if present."""
+    try:
+        from galcon_bot_arena.ladders import find_ladder_for_config, sim_config_from_minizero_cfg
+    except Exception:
+        return None
+    return find_ladder_for_config(sim_config_from_minizero_cfg({}))
+
+
 def default_pool_path_for_cfg(cfg_path: Path, pool_root: Path = DEFAULT_BENCHMARK_POOL_DIR) -> Path:
     """Return the canonical ladder / benchmark pool JSON path keyed by the cfg's Galcon ruleset.
 
@@ -607,12 +616,14 @@ def _bot_pair_worker(args: Tuple[str, str, str, List[int]]) -> Tuple[str, str, i
     from build.galcon import minizero_py as mz_py
     from galcon_bot_arena.bots import make_bot
     from tools.elo_ladder_galcon import play_paired_match
+    from tools.eval_galcon_bots import ArenaSimSpec
 
     assert mz_py.load_config_file(cfg_str), f"Failed to load cfg {cfg_str}"
     env = mz_py.Environment()
+    sim_spec = ArenaSimSpec.from_cfg(Path(cfg_str))
     obj_a = make_bot(ba) if ba not in ("random", "pass") else None
     obj_b = make_bot(bb) if bb not in ("random", "pass") else None
-    res = play_paired_match(env, seeds, "bot", obj_a, ba, "bot", obj_b, bb)
+    res = play_paired_match(env, seeds, "bot", obj_a, ba, "bot", obj_b, bb, sim_spec=sim_spec)
     return ba, bb, int(res["wins_a"]), int(res["draws"]), int(res["losses_a"])
 
 
@@ -698,11 +709,12 @@ def _calib_bot_chunk_worker(args: Tuple[str, str, Dict, List[int]]) -> Tuple[str
     cand_bot_name, cfg_str, opp_dict, seeds = args
     from build.galcon import minizero_py as mz_py
     from galcon_bot_arena.bots import make_bot
-    from tools.eval_galcon_bots import MiniZeroConsolePlayer, _bot_pick_action
+    from tools.eval_galcon_bots import ArenaSimSpec, MiniZeroConsolePlayer, _bot_pick_action
     import numpy as np
 
     assert mz_py.load_config_file(cfg_str), f"Failed to load cfg {cfg_str}"
     env = mz_py.Environment()
+    sim_spec = ArenaSimSpec.from_cfg(Path(cfg_str))
     cand_bot = None if cand_bot_name in ("random", "pass") else make_bot(cand_bot_name)
     opp_c = None
     opp_bot = None
@@ -733,14 +745,14 @@ def _calib_bot_chunk_worker(args: Tuple[str, str, Dict, List[int]]) -> Tuple[str
                 while not env.is_terminal():
                     turn = env.turn()
                     if turn == cand_side:
-                        act = _bot_pick_action(cand_bot, cand_bot_name, env, turn, rng_c)
+                        act = _bot_pick_action(cand_bot, cand_bot_name, env, turn, rng_c, sim_spec=sim_spec)
                         if opp_c is not None:
                             opp_c.play(turn, act)
                     else:
                         if opp_c is not None:
                             act = opp_c.genmove(turn)
                         else:
-                            act = _bot_pick_action(opp_bot, opp_dict["bot_type"], env, turn, rng_o)
+                            act = _bot_pick_action(opp_bot, opp_dict["bot_type"], env, turn, rng_o, sim_spec=sim_spec)
                     assert env.act(act)
                 sc_p1 = float(env.eval_score(False))
                 sc = sc_p1 if cand_side == 1 else -sc_p1
@@ -883,11 +895,12 @@ def _calib_chunk_worker(args: Tuple[str, str, int, Dict, List[int]]) -> Tuple[st
     cand_model, cand_cfg, cand_sims, opp_dict, seeds = args
     from build.galcon import minizero_py as mz_py
     from galcon_bot_arena.bots import make_bot
-    from tools.eval_galcon_bots import MiniZeroConsolePlayer, _bot_pick_action
+    from tools.eval_galcon_bots import ArenaSimSpec, MiniZeroConsolePlayer, _bot_pick_action
     import numpy as np
 
     mz_py.load_config_file(cand_cfg)
     env = mz_py.Environment()
+    sim_spec = ArenaSimSpec.from_cfg(Path(cand_cfg))
     cand_c = MiniZeroConsolePlayer(Path(cand_model), Path(cand_cfg), simulations=cand_sims, gpu_id=-1)
     opp_c = None
     opp_bot = None
@@ -923,7 +936,7 @@ def _calib_chunk_worker(args: Tuple[str, str, int, Dict, List[int]]) -> Tuple[st
                         if opp_c is not None:
                             act = opp_c.genmove(turn)
                         else:
-                            act = _bot_pick_action(opp_bot, opp_dict["bot_type"], env, turn, rng)
+                            act = _bot_pick_action(opp_bot, opp_dict["bot_type"], env, turn, rng, sim_spec=sim_spec)
                         cand_c.play(turn, act)
                     assert env.act(act)
                 sc_p1 = float(env.eval_score(False))
@@ -1118,7 +1131,11 @@ def main() -> None:
         )
         print(FrozenBenchmarkPool.load(target).format_table())
     elif args.cmd == "show":
-        target = args.pool or (default_pool_path_for_cfg(args.cfg) if args.cfg else DEFAULT_BENCHMARK_POOL_PATH)
+        target = args.pool or (
+            default_pool_path_for_cfg(args.cfg)
+            if args.cfg
+            else (default_canonical_6p_ladder_path() or DEFAULT_BENCHMARK_POOL_PATH)
+        )
         pool = FrozenBenchmarkPool.load(target)
         print(pool.format_table())
     elif args.cmd == "add-rung":

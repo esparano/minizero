@@ -262,3 +262,155 @@ def test_elo_daemon_frozen_benchmark_default_and_dual_mode():
         assert "elo_iter/rating" in tags2
         assert "elo_iter/self_rating" in tags2
         assert "elo_step/self_rating" in tags2
+
+
+def test_canonical_arena_ladder_resolution_readonly_and_validation():
+    """Verify canonical galcon-bot-arena 6p ladders auto-resolve, stay read-only, and enforce ruleset parity."""
+    import pytest
+    from tools.benchmark_pool import default_canonical_6p_ladder_path, sync_arena_bots
+
+    cfg_64ch = MINIZERO_ROOT / "cfg" / "galcon_sampled_gaz_64ch.cfg"
+    canon_path = default_pool_path_for_cfg(cfg_64ch)
+    assert canon_path.name == "g2_200x200_6p_sym_ns0-10_np15-100_t100_noredir.json"
+    assert canon_path.is_file()
+
+    # No-cfg fallback must also point to the canonical 6p arena ladder (not stale local pool).
+    assert default_canonical_6p_ladder_path() == canon_path
+    assert resolve_benchmark_pool_arg("auto", cfg_path=None) == canon_path
+
+    pool = FrozenBenchmarkPool.load(canon_path)
+    assert pool.is_canonical_arena_ladder is True
+    assert pool.get("bot:random").elo == 0.0
+    assert "bot:hivemind" in pool.rung_map
+    pool.validate_compatible(cfg_64ch)
+
+    # Read-only protections: MiniZero must never overwrite or re-calibrate canonical arena ladders.
+    with pytest.raises(RuntimeError, match="Refusing to overwrite canonical"):
+        pool.save()
+    with pytest.raises(RuntimeError, match="canonical galcon-bot-arena ladder"):
+        sync_arena_bots(canon_path, cfg_64ch)
+
+    # Redirect cfg must reject the noredir ladder and auto-resolve to the canonical redir ladder.
+    with tempfile.TemporaryDirectory(prefix="mz_canon_redir_") as td:
+        cfg_redir = Path(td) / "redir_6p.cfg"
+        cfg_redir.write_text(
+            cfg_64ch.read_text().replace(
+                "env_galcon_enable_fleet_redirection=false",
+                "env_galcon_enable_fleet_redirection=true",
+            )
+        )
+        with pytest.raises(ValueError, match="allow_redirect"):
+            pool.validate_compatible(cfg_redir)
+        redir_path = default_pool_path_for_cfg(cfg_redir)
+        assert redir_path.name == "g2_200x200_6p_sym_ns0-10_np15-100_t100_redir.json"
+        assert redir_path.is_file()
+        FrozenBenchmarkPool.load(redir_path).validate_compatible(cfg_redir)
+
+
+def test_arena_sim_spec_and_redir_order_translation():
+    """Verify ArenaSimSpec parses cfg rulesets and _bot_pick_action translates RedirOrder (1 action/tick)."""
+    import numpy as np
+    from galcon_bot_arena.sim.sim import RedirOrder, SendOrder
+    from tools.eval_galcon_bots import ArenaSimSpec, _bot_pick_action, _build_arena_sim
+
+    with tempfile.TemporaryDirectory(prefix="mz_sim_spec_") as td:
+        cfg_path = Path(td) / "custom.cfg"
+        cfg_path.write_text(
+            "env_board_size=8\n"
+            "env_galcon_grid_square_size=25.0\n"
+            "env_galcon_grid_max_x=100.0\n"
+            "env_galcon_grid_max_y=100.0\n"
+            "env_galcon_fleet_speed=40.0\n"
+            "env_galcon_tick_seconds=0.25\n"
+            "env_galcon_max_episode_steps=150\n"
+            "env_galcon_enable_fleet_redirection=true\n"
+            "env_galcon_physics_substeps=5\n"
+        )
+        spec = ArenaSimSpec.from_cfg(cfg_path)
+        assert spec.allow_redirect is True
+        assert spec.max_ticks == 150
+        assert spec.grid_w == 8 and spec.grid_h == 8
+
+    class _FakeEnv:
+        def get_planets(self):
+            return [
+                {"id": 1, "owner": 1, "ships": 50.0, "x": -87.5, "y": -87.5, "production": 100.0, "radius": 24.0},
+                {"id": 2, "owner": 2, "ships": 50.0, "x": 87.5, "y": 87.5, "production": 100.0, "radius": 24.0},
+            ]
+
+        def get_fleets(self):
+            return [
+                {
+                    "id": 10, "owner": 1, "ships": 20.0, "x": -12.5, "y": -12.5,
+                    "source": 1, "target_id": 2, "radius": 6.0, "num_units": 4,
+                }
+            ]
+
+        def step_count(self):
+            return 6
+
+        def legal_actions(self):
+            # cell(0) = (-87.5,-87.5), cell(27) = (-12.5,-12.5) [gx=3,gy=3], cell(63) = (87.5,87.5)
+            send_act = 1 + 0 * 64 + 63
+            redir_act = 1 + 4096 + 27 * 64 + 63
+            return [0, send_act, redir_act]
+
+    class _RedirFirstBot:
+        def act(self, sim, player):
+            assert sim.tick == 3
+            assert sim.max_ticks == 150
+            # Emits multiple orders; MiniZero picks the first legal order (1 action/tick)
+            return [RedirOrder(fleet_id=10, dst_id=2), SendOrder(src_id=1, dst_id=2, percent=50)]
+
+    env = _FakeEnv()
+    rng = np.random.RandomState(0)
+
+    # With redirect enabled: RedirOrder is translated to 1 + 4096 + 27*64 + 63
+    sim_redir = _build_arena_sim(env, sim_spec=spec)
+    assert sim_redir.allow_redirect is True and sim_redir.max_ticks == 150
+    act_redir = _bot_pick_action(_RedirFirstBot(), "dummy", env, 1, rng, sim_spec=spec)
+    assert act_redir == 1 + 4096 + 27 * 64 + 63
+
+    # With redirect disabled: RedirOrder is skipped, falling through to SendOrder (1 + 0*64 + 63)
+    spec_noredir = ArenaSimSpec(max_ticks=150, allow_redirect=False)
+    act_send = _bot_pick_action(_RedirFirstBot(), "dummy", env, 1, rng, sim_spec=spec_noredir)
+    assert act_send == 1 + 0 * 64 + 63
+
+
+def test_self_play_mode_locks_canonical_arena_bot_elos():
+    """Verify self-play Elo mode pins arena bot ratings to galcon-bot-arena without drift."""
+    from galcon_bot_arena.ladders import load_canonical_ladder
+
+    cfg_64ch = MINIZERO_ROOT / "cfg" / "galcon_sampled_gaz_64ch.cfg"
+    canon_path = default_pool_path_for_cfg(cfg_64ch)
+    canon = load_canonical_ladder(canon_path)
+    expected_fixed = canon.fixed_elos(kinds=["bot"])
+
+    with tempfile.TemporaryDirectory(prefix="mz_lock_bots_") as td:
+        run_dir = Path(td) / "run"
+        (run_dir / "model").mkdir(parents=True)
+        (run_dir / "sgf").mkdir()
+        run_cfg = run_dir / "run.cfg"
+        run_cfg.write_text(cfg_64ch.read_text())
+
+        daemon = MiniZeroEloDaemon(
+            run_dir=run_dir,
+            cfg_path=run_cfg,
+            simulations=4,
+            gpu_id=-1,
+            benchmark_pool_path=canon_path,
+            enable_self_play_elo=True,
+        )
+        try:
+            assert daemon.ladder is not None
+            # Every canonical bot's Elo must match galcon-bot-arena exactly
+            for pid, exp_elo in expected_fixed.items():
+                assert abs(daemon.ladder.estimates[pid].elo - exp_elo) < 1e-6
+
+            # Recording a match involving a bot must NOT shift its canonical Elo
+            daemon.ladder.record_match("cand:test", "bot:hivemind", wins_a=10, draws=0, losses_a=0)
+            daemon.ladder.fit_ratings()
+            assert abs(daemon.ladder.estimates["bot:hivemind"].elo - expected_fixed["bot:hivemind"]) < 1e-6
+            assert abs(daemon.ladder.estimates["bot:random"].elo - 0.0) < 1e-6
+        finally:
+            daemon.close()

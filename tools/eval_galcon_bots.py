@@ -20,6 +20,7 @@ import math
 import os
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -33,7 +34,69 @@ if str(MINIZERO_ROOT) not in sys.path:
 from build.galcon import minizero_py as mz_py
 from galcon_bot_arena.bots import list_bots, make_bot
 from galcon_bot_arena.sim.sim import Fleet as ArenaFleet
-from galcon_bot_arena.sim.sim import GalconSim, Planet as ArenaPlanet, SendOrder
+from galcon_bot_arena.sim.sim import GalconSim, Planet as ArenaPlanet, RedirOrder, SendOrder
+
+
+@dataclass(frozen=True)
+class ArenaSimSpec:
+    """Galcon ruleset parameters used to mirror MiniZero's environment into galcon-bot-arena."""
+
+    grid_w: int = 8
+    grid_h: int = 8
+    grid_square_size: float = 25.0
+    max_x: float = 100.0
+    max_y: float = 100.0
+    fleet_speed: float = 40.0
+    tick_dt: float = 0.25
+    max_ticks: int = 100
+    allow_redirect: bool = False
+    physics_substeps: int = 5
+
+    @property
+    def grid_cells(self) -> int:
+        return self.grid_w * self.grid_h
+
+    @classmethod
+    def from_cfg(cls, cfg_path: Optional[Path]) -> "ArenaSimSpec":
+        if cfg_path is None:
+            return cls()
+        kv: Dict[str, str] = {}
+        for raw in Path(cfg_path).read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if not line or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            kv[k.strip()] = v.strip()
+
+        def _i(key: str, default: int) -> int:
+            return int(round(float(kv[key]))) if key in kv else default
+
+        def _f(key: str, default: float) -> float:
+            return float(kv[key]) if key in kv else default
+
+        def _b(key: str, default: bool) -> bool:
+            if key not in kv:
+                return default
+            return kv[key].lower() in ("1", "true", "yes", "on")
+
+        board_size = _i("env_board_size", 8)
+        sq = _f("env_galcon_grid_square_size", 25.0)
+        max_x = _f("env_galcon_grid_max_x", 100.0)
+        max_y = _f("env_galcon_grid_max_y", 100.0)
+        grid_w = max(1, int(round((2.0 * max_x) / sq))) if sq > 0 else board_size
+        grid_h = max(1, int(round((2.0 * max_y) / sq))) if sq > 0 else board_size
+        return cls(
+            grid_w=grid_w,
+            grid_h=grid_h,
+            grid_square_size=sq,
+            max_x=max_x,
+            max_y=max_y,
+            fleet_speed=_f("env_galcon_fleet_speed", 40.0),
+            tick_dt=_f("env_galcon_tick_seconds", 0.25),
+            max_ticks=_i("env_galcon_max_episode_steps", 100),
+            allow_redirect=_b("env_galcon_enable_fleet_redirection", False),
+            physics_substeps=_i("env_galcon_physics_substeps", 5),
+        )
 
 
 def resolve_arena_bots(spec: Optional[str | Sequence[str]] = "all") -> List[str]:
@@ -58,14 +121,23 @@ def _cell_of(x: float, y: float, grid_w: int = 8, grid_h: int = 8, max_x: float 
     return gy * grid_w + gx
 
 
-def _build_arena_sim(env: mz_py.Environment, max_x: float = 100.0, max_y: float = 100.0) -> GalconSim:
+def _build_arena_sim(
+    env: mz_py.Environment,
+    sim_spec: Optional[ArenaSimSpec] = None,
+    *,
+    max_x: Optional[float] = None,
+    max_y: Optional[float] = None,
+) -> GalconSim:
+    spec = sim_spec or ArenaSimSpec()
+    mx = spec.max_x if max_x is None else float(max_x)
+    my = spec.max_y if max_y is None else float(max_y)
     planets = [
         ArenaPlanet(
             id=int(p["id"]),
             owner=int(p["owner"]),
             ships=float(p["ships"]),
-            x=float(p["x"]) + max_x,
-            y=float(p["y"]) + max_y,
+            x=float(p["x"]) + mx,
+            y=float(p["y"]) + my,
             production=float(p["production"]),
             radius=float(p["radius"]),
         )
@@ -76,8 +148,8 @@ def _build_arena_sim(env: mz_py.Environment, max_x: float = 100.0, max_y: float 
             id=int(f["id"]),
             owner=int(f["owner"]),
             ships=float(f["ships"]),
-            x=float(f["x"]) + max_x,
-            y=float(f["y"]) + max_y,
+            x=float(f["x"]) + mx,
+            y=float(f["y"]) + my,
             source=int(f["source"]),
             target=int(f["target_id"]),
             radius=float(f["radius"]),
@@ -88,19 +160,26 @@ def _build_arena_sim(env: mz_py.Environment, max_x: float = 100.0, max_y: float 
     return GalconSim(
         planets,
         fleets,
-        width=2.0 * max_x,
-        height=2.0 * max_y,
-        fleet_speed=40.0,
-        tick_dt=0.25,
-        max_ticks=100,
+        width=2.0 * mx,
+        height=2.0 * my,
+        fleet_speed=spec.fleet_speed,
+        tick_dt=spec.tick_dt,
+        max_ticks=spec.max_ticks,
         tick=env.step_count() // 2,
-        allow_redirect=False,
-        physics_substeps=5,
+        allow_redirect=spec.allow_redirect,
+        physics_substeps=spec.physics_substeps,
         use_cpp=False,
     )
 
 
-def _bot_pick_action(bot, bot_name: str, env: mz_py.Environment, player: int, rng: np.random.RandomState) -> int:
+def _bot_pick_action(
+    bot,
+    bot_name: str,
+    env: mz_py.Environment,
+    player: int,
+    rng: np.random.RandomState,
+    sim_spec: Optional[ArenaSimSpec] = None,
+) -> int:
     legal = env.legal_actions()
     if len(legal) <= 1:
         return 0
@@ -110,23 +189,66 @@ def _bot_pick_action(bot, bot_name: str, env: mz_py.Environment, player: int, rn
         non_pass = [a for a in legal if a > 0]
         return int(non_pass[rng.randint(len(non_pass))]) if non_pass else 0
 
-    max_x = 100.0
-    max_y = 100.0
-    sim = _build_arena_sim(env, max_x=max_x, max_y=max_y)
+    spec = sim_spec or ArenaSimSpec()
+    sim = _build_arena_sim(env, sim_spec=spec)
     orders = bot.act(sim, player)
     if not orders:
         return 0
 
     legal_set = set(legal)
+    grid_cells = spec.grid_cells
+    pair_count = grid_cells * grid_cells
     for order in orders:
         if isinstance(order, SendOrder):
             src_p = sim.planets.get(order.src_id)
             dst_p = sim.planets.get(order.dst_id)
             if src_p is None or dst_p is None:
                 continue
-            src_cell = _cell_of(src_p.x - max_x, src_p.y - max_y, max_x=max_x, max_y=max_y)
-            dst_cell = _cell_of(dst_p.x - max_x, dst_p.y - max_y, max_x=max_x, max_y=max_y)
-            act_id = 1 + src_cell * 64 + dst_cell
+            src_cell = _cell_of(
+                src_p.x - spec.max_x,
+                src_p.y - spec.max_y,
+                grid_w=spec.grid_w,
+                grid_h=spec.grid_h,
+                max_x=spec.max_x,
+                max_y=spec.max_y,
+                sq=spec.grid_square_size,
+            )
+            dst_cell = _cell_of(
+                dst_p.x - spec.max_x,
+                dst_p.y - spec.max_y,
+                grid_w=spec.grid_w,
+                grid_h=spec.grid_h,
+                max_x=spec.max_x,
+                max_y=spec.max_y,
+                sq=spec.grid_square_size,
+            )
+            act_id = 1 + src_cell * grid_cells + dst_cell
+            if act_id in legal_set:
+                return act_id
+        elif isinstance(order, RedirOrder) and spec.allow_redirect:
+            fleet = sim.fleets.get(order.fleet_id)
+            dst_p = sim.planets.get(order.dst_id)
+            if fleet is None or dst_p is None:
+                continue
+            fleet_cell = _cell_of(
+                fleet.x - spec.max_x,
+                fleet.y - spec.max_y,
+                grid_w=spec.grid_w,
+                grid_h=spec.grid_h,
+                max_x=spec.max_x,
+                max_y=spec.max_y,
+                sq=spec.grid_square_size,
+            )
+            dst_cell = _cell_of(
+                dst_p.x - spec.max_x,
+                dst_p.y - spec.max_y,
+                grid_w=spec.grid_w,
+                grid_h=spec.grid_h,
+                max_x=spec.max_x,
+                max_y=spec.max_y,
+                sq=spec.grid_square_size,
+            )
+            act_id = 1 + pair_count + fleet_cell * grid_cells + dst_cell
             if act_id in legal_set:
                 return act_id
     return 0
@@ -136,6 +258,7 @@ class MiniZeroConsolePlayer:
     """Persistent C++ LibTorch MiniZero console worker."""
 
     def __init__(self, model_pt: Path, cfg_path: Path, simulations: int, gpu_id: int = 0) -> None:
+        self.sim_spec = ArenaSimSpec.from_cfg(cfg_path)
         exe = MINIZERO_ROOT / "build" / "galcon" / "minizero_galcon"
         env_vars = os.environ.copy()
         env_vars["CUDA_VISIBLE_DEVICES"] = "" if gpu_id < 0 else str(gpu_id)
@@ -204,9 +327,12 @@ class MiniZeroConsolePlayer:
             src_s, dst_s = tok[1:].split("->")
             sx, sy = (int(v) for v in src_s.split(","))
             dx, dy = (int(v) for v in dst_s.split(","))
-            src_cell = sy * 8 + sx
-            dst_cell = dy * 8 + dx
-            return (4097 if is_redir else 1) + src_cell * 64 + dst_cell
+            grid_w = self.sim_spec.grid_w
+            grid_cells = self.sim_spec.grid_cells
+            pair_count = grid_cells * grid_cells
+            src_cell = sy * grid_w + sx
+            dst_cell = dy * grid_w + dx
+            return (1 + pair_count if is_redir else 1) + src_cell * grid_cells + dst_cell
         return int(tok)
 
     def close(self) -> None:
@@ -253,6 +379,7 @@ def evaluate(
 ) -> Dict[str, Dict[str, float]]:
     assert mz_py.load_config_file(str(cfg_path))
     env = mz_py.Environment()
+    sim_spec = ArenaSimSpec.from_cfg(cfg_path)
 
     console_player: Optional[MiniZeroConsolePlayer] = None
     policy_player: Optional[MiniZeroPolicyPlayer] = None
@@ -287,7 +414,7 @@ def evaluate(
                                 assert policy_player is not None
                                 act_id = policy_player.pick_action(env)
                         else:
-                            act_id = _bot_pick_action(bot, opp_name, env, cur, rng)
+                            act_id = _bot_pick_action(bot, opp_name, env, cur, rng, sim_spec=sim_spec)
                             if console_player is not None:
                                 console_player.play(cur, act_id)
                         assert env.act(act_id), f"Illegal action {act_id} by player {cur}"

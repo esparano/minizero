@@ -43,12 +43,13 @@ from tools.benchmark_pool import (
     DEFAULT_BENCHMARK_POOL_DIR,
     DEFAULT_BENCHMARK_POOL_PATH,
     FrozenBenchmarkPool,
+    default_canonical_6p_ladder_path,
     default_pool_path_for_cfg,
     env_signature_from_cfg,
     env_signature_slug,
     fit_1d_elo_against_fixed_rungs,
 )
-from tools.eval_galcon_bots import MiniZeroConsolePlayer, MiniZeroPolicyPlayer, _bot_pick_action
+from tools.eval_galcon_bots import ArenaSimSpec, MiniZeroConsolePlayer, MiniZeroPolicyPlayer, _bot_pick_action
 from tools.galcon_behavior_metrics import (
     GalconBehaviorTracker,
     GalconMetricsConfig,
@@ -235,6 +236,7 @@ def _play_single_game(
     p2_name: str,
     rng_seed: int,
     tracker: Optional[GalconBehaviorTracker] = None,
+    sim_spec: Optional[ArenaSimSpec] = None,
 ) -> Tuple[float, int, Optional[Dict[int, Dict[str, float]]]]:
     """Play one Galcon game; returns (score_p1 in {-1, 0, +1}, num_steps, by_player_behavior)."""
     env.reset_seed(map_seed)
@@ -261,7 +263,7 @@ def _play_single_game(
         elif act_kind == "policy":
             act_id = act_obj.pick_action(env)
         else:
-            act_id = _bot_pick_action(act_obj, act_name, env, cur, rng)
+            act_id = _bot_pick_action(act_obj, act_name, env, cur, rng, sim_spec=sim_spec)
 
         if other_kind == "console" and other_obj is not None:
             other_obj.play(cur, act_id)
@@ -288,6 +290,7 @@ def play_paired_match(
     b_obj,
     b_name: str,
     tracker: Optional[GalconBehaviorTracker] = None,
+    sim_spec: Optional[ArenaSimSpec] = None,
 ) -> Dict[str, object]:
     """Play 2*len(seeds) side-swapped games on identical map seeds."""
     wins_a = draws = losses_a = 0
@@ -307,7 +310,8 @@ def play_paired_match(
     for map_seed in seeds:
         # Game 1: A as P1, B as P2
         s1, st1, bp1 = _play_single_game(
-            env, map_seed, a_kind, a_obj, a_name, b_kind, b_obj, b_name, map_seed * 31 + 1, tracker=tracker
+            env, map_seed, a_kind, a_obj, a_name, b_kind, b_obj, b_name, map_seed * 31 + 1,
+            tracker=tracker, sim_spec=sim_spec,
         )
         total_steps += st1
         p1_games += 1
@@ -327,7 +331,8 @@ def play_paired_match(
 
         # Game 2: B as P1, A as P2
         s2, st2, bp2 = _play_single_game(
-            env, map_seed, b_kind, b_obj, b_name, a_kind, a_obj, a_name, map_seed * 31 + 2, tracker=tracker
+            env, map_seed, b_kind, b_obj, b_name, a_kind, a_obj, a_name, map_seed * 31 + 2,
+            tracker=tracker, sim_spec=sim_spec,
         )
         total_steps += st2
         p1_games += 1
@@ -364,7 +369,13 @@ def play_paired_match(
     }
 
 
-def _seed_anchor_bot_matches(env: mz_py.Environment, ladder: EloLadder, num_pairs: int = 8, base_seed: int = 900000) -> None:
+def _seed_anchor_bot_matches(
+    env: mz_py.Environment,
+    ladder: EloLadder,
+    num_pairs: int = 8,
+    base_seed: int = 900000,
+    sim_spec: Optional[ArenaSimSpec] = None,
+) -> None:
     """Seed round-robin anchor bot matches if ladder has no matches yet."""
     if ladder.matches:
         return
@@ -380,7 +391,7 @@ def _seed_anchor_bot_matches(env: mz_py.Environment, ladder: EloLadder, num_pair
             obj_b = make_bot(bb) if bb not in ("random", "pass") else None
             seeds = list(range(seed_cursor, seed_cursor + num_pairs))
             seed_cursor += num_pairs
-            res = play_paired_match(env, seeds, "bot", obj_a, ba, "bot", obj_b, bb)
+            res = play_paired_match(env, seeds, "bot", obj_a, ba, "bot", obj_b, bb, sim_spec=sim_spec)
             ladder.record_match(
                 f"bot:{ba}",
                 f"bot:{bb}",
@@ -427,6 +438,9 @@ def resolve_benchmark_pool_arg(
                 flush=True,
             )
             return None
+        canon = default_canonical_6p_ladder_path()
+        if canon is not None and canon.is_file():
+            return canon
         return DEFAULT_BENCHMARK_POOL_PATH if DEFAULT_BENCHMARK_POOL_PATH.is_file() else None
     p = Path(s).expanduser().resolve()
     if not p.is_file():
@@ -457,6 +471,7 @@ class MiniZeroEloDaemon:
     ) -> None:
         self.run_dir = run_dir.resolve()
         self.cfg_path = cfg_path.resolve()
+        self._sim_spec = ArenaSimSpec.from_cfg(self.cfg_path)
         from tools.eval_galcon_bots import resolve_arena_bots
 
         anchor_bots = tuple(resolve_arena_bots(anchor_bots))
@@ -584,7 +599,7 @@ class MiniZeroEloDaemon:
                         prior_draws=prior_draws,
                     )
                     if not _lock_canonical_arena_bot_elos(self.ladder):
-                        _seed_anchor_bot_matches(self.env, self.ladder)
+                        _seed_anchor_bot_matches(self.env, self.ladder, sim_spec=self._sim_spec)
                     self._save_state()
             print(f"[EloLadder] Resumed from {self.state_path} (last_eval_step={self.last_eval_step})", flush=True)
         else:
@@ -602,7 +617,7 @@ class MiniZeroEloDaemon:
                     prior_draws=prior_draws,
                 )
                 if not _lock_canonical_arena_bot_elos(self.ladder):
-                    _seed_anchor_bot_matches(self.env, self.ladder)
+                    _seed_anchor_bot_matches(self.env, self.ladder, sim_spec=self._sim_spec)
             self._save_state()
 
         self._cand_console: Optional[MiniZeroConsolePlayer] = None
@@ -838,7 +853,7 @@ class MiniZeroEloDaemon:
             opp_obj = make_bot(bot_name) if bot_name not in ("random", "pass") else None
             res = play_paired_match(
                 self.env, seeds, cand_kind, cand_obj, candidate_id, "bot", opp_obj, bot_name,
-                tracker=self._behavior_tracker,
+                tracker=self._behavior_tracker, sim_spec=self._sim_spec,
             )
         else:
             opp_pt = rung.resolved_model_path(self.benchmark_pool.pool_dir)
@@ -1042,7 +1057,7 @@ class MiniZeroEloDaemon:
                 opp_obj = make_bot(bot_name) if bot_name not in ("random", "pass") else None
                 res = play_paired_match(
                     self.env, seeds, cand_kind, cand_obj, candidate_id, "bot", opp_obj, bot_name,
-                    tracker=self._behavior_tracker,
+                    tracker=self._behavior_tracker, sim_spec=self._sim_spec,
                 )
             else:
                 assert opp.ckpt_path is not None and Path(opp.ckpt_path).is_file(), f"Missing rung {opp.ckpt_path}"
@@ -1255,7 +1270,7 @@ class MiniZeroEloDaemon:
                     rand_seeds = list(range(seed_base + 500, seed_base + 500 + extra_pairs))
                 rres = play_paired_match(
                     self.env, rand_seeds, cand_kind, cand_obj, candidate_id, "bot", None, "random",
-                    tracker=self._behavior_tracker,
+                    tracker=self._behavior_tracker, sim_spec=self._sim_spec,
                 )
                 for k in random_res_accum:
                     random_res_accum[k] += int(rres[k])
