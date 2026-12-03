@@ -1708,3 +1708,422 @@ def test_default_arena_bots_delegate_to_galcon_bot_arena():
     assert "bot:wafflenn_main" not in cur_ids
     assert "bot:pass" not in cur_ids
 
+
+@pytest.mark.parametrize(
+    ("max_x", "max_y", "sq", "enable_redir"),
+    [
+        (150.0, 100.0, 25.0, False),  # 12x8 (W > H), no redirect
+        (100.0, 150.0, 25.0, True),   # 8x12 (H > W), with redirect
+    ],
+)
+def test_rectangular_d2_symmetry_and_network_equivariance(
+    max_x: float, max_y: float, sq: float, enable_redir: bool
+):
+    """Verify rectangular H != W Galcon collapses D4->D2 uniformly and preserves obs/action/network equivariance."""
+    eff_rect = [0, 0, 2, 2, 4, 4, 6, 6]
+
+    def _rotate_world_d2(eff: int, x: float, y: float) -> tuple[float, float]:
+        if eff == 0:
+            return x, y
+        if eff == 2:
+            return -x, -y
+        if eff == 4:
+            return x, -y
+        if eff == 6:
+            return -x, y
+        raise ValueError(eff)
+
+    conf = (
+        f"env_galcon_grid_max_x={max_x}:"
+        f"env_galcon_grid_max_y={max_y}:"
+        f"env_galcon_grid_square_size={sq}:"
+        f"env_galcon_enable_fleet_redirection={str(enable_redir).lower()}"
+    )
+    assert mz_py.load_config_string(conf)
+
+    env = mz_py.Environment()
+    env.reset_seed(2026)
+    C, H, W = env.input_shape()
+    N = H * W
+    A = env.policy_size()
+    assert W == round(2.0 * max_x / sq)
+    assert H == round(2.0 * max_y / sq)
+    assert H != W
+    assert A == (2 * N * N + 1 if enable_redir else N * N + 1)
+
+    # 1. Verify uniform 2-to-1 D4->D2 collapse, bijection, and self-inverse property across all 8 raw rotations
+    for rot in range(8):
+        eff = eff_rect[rot]
+        seen = set()
+        for p in range(N):
+            rp = env.rotate_position(p, rot)
+            assert 0 <= rp < N
+            assert rp == env.rotate_position(p, eff)
+            assert env.rotate_position(rp, rot) == p
+            seen.add(rp)
+        assert len(seen) == N
+        assert env.rotate_action(0, rot) == 0
+        for a in (1, 2, N, N + 1, N * N, A - 1):
+            ra = env.rotate_action(a, rot)
+            assert 0 <= ra < A
+            assert ra == env.rotate_action(a, eff)
+            assert env.rotate_action(ra, rot) == a
+
+    # 2. Verify geometric feature rotation vs physically reflected/rotated world (planets + long-flight fleets)
+    base_planets = env.get_planets()
+    p1_home = next(p for p in base_planets if p["owner"] == 1)
+    p2_home = next(p for p in base_planets if p["owner"] == 2)
+
+    def _cell(px: float, py: float) -> int:
+        gx = max(0, min(W - 1, int(math.floor((px + max_x) / sq))))
+        gy = max(0, min(H - 1, int(math.floor((py + max_y) / sq))))
+        return gy * W + gx
+
+    a1 = 1 + _cell(p1_home["x"], p1_home["y"]) * N + _cell(p2_home["x"], p2_home["y"])
+    a2 = 1 + _cell(p2_home["x"], p2_home["y"]) * N + _cell(p1_home["x"], p1_home["y"])
+
+    for rot in range(8):
+        eff = eff_rect[rot]
+        rot_env = mz_py.Environment()
+        rx, ry = zip(*[_rotate_world_d2(eff, p["x"], p["y"]) for p in base_planets])
+        rot_env.reset_with_planets(
+            [p["id"] for p in base_planets],
+            [p["owner"] for p in base_planets],
+            [p["ships"] for p in base_planets],
+            list(rx),
+            list(ry),
+            [p["production"] for p in base_planets],
+            [p["radius"] for p in base_planets],
+            seed=0,
+        )
+        np.testing.assert_allclose(
+            np.array(env.features(rot), dtype=np.float32),
+            np.array(rot_env.features(0), dtype=np.float32),
+            atol=1e-5,
+        )
+
+        a1_rot = env.rotate_action(a1, rot)
+        assert rot_env.is_legal_action(a1_rot)
+        np.testing.assert_allclose(
+            np.array(env.action_features(a1, rot), dtype=np.float32),
+            np.array(rot_env.action_features(a1_rot, 0), dtype=np.float32),
+            atol=1e-6,
+        )
+
+        e_orig = mz_py.Environment()
+        e_orig.reset_seed(2026)
+        assert e_orig.act(a1)
+        assert rot_env.act(a1_rot)
+
+        a2_rot = e_orig.rotate_action(a2, rot)
+        assert rot_env.is_legal_action(a2_rot)
+        assert e_orig.act(a2)
+        assert rot_env.act(a2_rot)
+
+        f_method = np.array(e_orig.features(rot), dtype=np.float32)
+        f_world = np.array(rot_env.features(0), dtype=np.float32)
+        fleet_end = 8 + 2 * (3 + 1) * 5
+        np.testing.assert_allclose(f_method[:8], f_world[:8], atol=1e-5)
+        np.testing.assert_allclose(f_method[fleet_end:], f_world[fleet_end:], atol=1e-4)
+        np.testing.assert_allclose(f_method[8:fleet_end], f_world[8:fleet_end], atol=2e-2)
+
+    # 3. Verify FactoredSpatialPolicyNetwork D2 equivariance & TorchScript export for AZ + MZ on H != W
+    torch.manual_seed(0)
+    head = FactoredSpatialPolicyNetwork(
+        num_channels=16,
+        channel_height=H,
+        channel_width=W,
+        action_size=A,
+        embed_dim=8,
+        policy_head_channels=16,
+        pass_hidden_channels=32,
+        norm_type="LN",
+    ).eval()
+    with torch.no_grad():
+        for p in head.parameters():
+            p.normal_(0.0, 0.2)
+
+    x = torch.randn(2, 16, H, W)
+    with torch.no_grad():
+        base_logits = head(x)
+    for rot in range(8):
+        eff = eff_rect[rot]
+        src_pos = torch.tensor([env.rotate_position(p, eff) for p in range(N)], dtype=torch.long)
+        x_rot = x.reshape(2, 16, N).index_select(2, src_pos).reshape(2, 16, H, W)
+        act_perm = torch.tensor([env.rotate_action(a, eff) for a in range(A)], dtype=torch.long)
+        with torch.no_grad():
+            rot_logits = head(x_rot)
+        torch.testing.assert_close(rot_logits, base_logits.index_select(1, act_perm), atol=1e-4, rtol=1e-4)
+
+    a_ch = 4 if enable_redir else 2
+    az = AlphaZeroNetwork(env.name(), C, H, W, 16, H, W, 2, A, 16, 1, norm_type="LN", policy_head_type="factored_spatial", policy_head_embed_dim=8, block_type="se").eval()
+    mz = MuZeroNetwork(env.name(), C, H, W, 16, H, W, a_ch, 2, A, 16, 1, norm_type="LN", policy_head_type="factored_spatial", policy_head_embed_dim=8, block_type="global_pool").eval()
+    s_az = torch.jit.script(az)
+    s_mz = torch.jit.script(mz)
+    inp = torch.randn(2, C, H, W)
+    act_in = torch.zeros(2, a_ch, H, W)
+    with torch.no_grad():
+        torch.testing.assert_close(s_az(inp)["policy_logit"], az(inp)["policy_logit"], atol=1e-5, rtol=1e-5)
+        m0_e = mz.initial_inference(inp)
+        m0_j = s_mz.initial_inference(inp)
+        torch.testing.assert_close(m0_j["policy_logit"], m0_e["policy_logit"], atol=1e-5, rtol=1e-5)
+        m1_e = mz.recurrent_inference(m0_e["hidden_state"], act_in)
+        m1_j = s_mz.recurrent_inference(m0_j["hidden_state"], act_in)
+        torch.testing.assert_close(m1_j["policy_logit"], m1_e["policy_logit"], atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("nn_type", "base_cfg_name"),
+    [
+        ("alphazero", "galcon_sampled_gaz_64ch.cfg"),
+        ("muzero", "galcon_sampled_gmz_matched.cfg"),
+    ],
+)
+def test_rectangular_e2e_selfplay_dataloader_and_training(nn_type: str, base_cfg_name: str):
+    """Verify rectangular 12x8 C++ self-play -> DataLoader D2 symmetry alignment -> train.py optimization."""
+    import re
+
+    exe = MINIZERO_ROOT / "build" / "galcon" / "minizero_galcon"
+    assert exe.is_file()
+    W, H = 12, 8
+    N = W * H
+    A = N * N + 1
+
+    with tempfile.TemporaryDirectory(prefix=f"mz_rect_{nn_type}_") as td:
+        td_path = Path(td)
+        (td_path / "model").mkdir()
+        (td_path / "sgf").mkdir()
+        (td_path / "op.log").touch()
+        (td_path / "Training.log").touch()
+        cfg_file = td_path / "rect.cfg"
+        conf_str = (
+            "program_seed=42:program_auto_seed=false:"
+            "actor_num_simulation=6:actor_use_random_rotation_features=true:"
+            "actor_use_gumbel=true:actor_use_gumbel_noise=true:actor_gumbel_sample_size=4:"
+            "actor_use_sampled_actions=true:actor_sampled_action_size=8:"
+            "actor_select_action_by_count=true:actor_select_action_by_softmax_count=false:"
+            "actor_resign_threshold=-1.0:zero_disable_resign_ratio=1.0:"
+            "zero_num_threads=2:zero_num_parallel_games=2:zero_num_games_per_iteration=2:"
+            "zero_replay_buffer=4:learner_batch_size=64:learner_training_step=2:"
+            "learner_training_display_step=2:learner_num_thread=1:"
+            "nn_num_blocks=1:nn_num_hidden_channels=16:nn_num_value_hidden_channels=16:"
+            "nn_policy_head_type=factored_spatial:nn_policy_head_embed_dim=8:"
+            "env_board_size=12:env_galcon_grid_max_x=150.0:env_galcon_grid_max_y=100.0:"
+            "env_galcon_grid_square_size=25.0:env_galcon_enable_fleet_redirection=false:"
+            "env_galcon_max_episode_steps=16"
+        )
+        subprocess.run(
+            [str(exe), "-gen", str(cfg_file), "-conf_file", str(MINIZERO_ROOT / "cfg" / base_cfg_name), "-conf_str", conf_str],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        env_vars = os.environ.copy()
+        env_vars["PYTHONPATH"] = str(MINIZERO_ROOT)
+        env_vars["CUDA_VISIBLE_DEVICES"] = ""
+        env_vars["OMP_NUM_THREADS"] = "1"
+
+        subprocess.run(
+            [sys.executable, str(MINIZERO_ROOT / "minizero/learner/train.py"), "galcon", str(td_path), str(cfg_file)],
+            input='train "" -1 -1\nquit\n',
+            text=True,
+            capture_output=True,
+            env=env_vars,
+            check=True,
+        )
+        pt0 = td_path / "model" / "weight_iter_0.pt"
+        assert pt0.is_file()
+
+        sp_stderr = td_path / "sp.err"
+        with open(sp_stderr, "w") as err_f:
+            sp_proc = subprocess.Popen(
+                [str(exe), "-mode", "sp", "-conf_file", str(cfg_file), "-conf_str", f"nn_file_name={pt0}"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=err_f,
+                text=True,
+                env=env_vars,
+                bufsize=1,
+            )
+            sgf_lines = []
+            try:
+                assert sp_proc.stdin is not None and sp_proc.stdout is not None
+                sp_proc.stdin.write("start\n")
+                sp_proc.stdin.flush()
+                deadline = time.monotonic() + 60.0
+                while len(sgf_lines) < 2 and time.monotonic() < deadline:
+                    line = sp_proc.stdout.readline()
+                    if not line:
+                        break
+                    if line.startswith("SelfPlay ") and "(;GM[galcon" in line:
+                        sgf = line[line.index("(;GM[galcon") :]
+                        if sgf.rstrip().endswith("#"):
+                            sgf = sgf.rstrip()[:-1].rstrip()
+                        sgf_lines.append(sgf)
+                sp_proc.stdin.write("stop\n")
+                sp_proc.stdin.flush()
+                sp_proc.stdin.close()
+                sp_proc.terminate()
+                sp_proc.wait(timeout=10)
+            finally:
+                if sp_proc.poll() is None:
+                    sp_proc.kill()
+                    sp_proc.wait()
+
+        assert len(sgf_lines) >= 2, sp_stderr.read_text()[-1500:]
+        sgf_file = td_path / "sgf" / "1.sgf"
+        sgf_file.write_text("\n".join(sgf_lines) + "\n")
+
+        # Verify every sampled item aligns under one of the 4 D2 symmetries across features, policy, & action_features
+        assert mz_py.load_config_file(str(cfg_file))
+        dl = mz_py.DataLoader(str(cfg_file))
+        dl.initialize()
+        dl.load_data_from_file(str(sgf_file))
+
+        bs = mz_py.get_batch_size()
+        C = mz_py.get_nn_num_input_channels()
+        assert (mz_py.get_nn_input_channel_height(), mz_py.get_nn_input_channel_width()) == (H, W)
+        assert mz_py.get_nn_action_size() == A
+
+        features = np.zeros(bs * C * H * W, dtype=np.float32)
+        loss_scale = np.zeros(bs, dtype=np.float32)
+        sampled_index = np.zeros(bs * 2, dtype=np.int32)
+        if nn_type == "alphazero":
+            unroll = 0
+            action_features = np.empty(0, dtype=np.float32)
+            policy = np.zeros(bs * A, dtype=np.float32)
+            value = np.zeros(bs, dtype=np.float32)
+            reward = np.empty(0, dtype=np.float32)
+        else:
+            unroll = mz_py.get_muzero_unrolling_step()
+            a_ch = mz_py.get_nn_num_action_feature_channels()
+            action_features = np.zeros(bs * unroll * a_ch * H * W, dtype=np.float32)
+            policy = np.zeros(bs * (unroll + 1) * A, dtype=np.float32)
+            value = np.zeros(bs * (unroll + 1), dtype=np.float32)
+            reward = np.zeros(bs * unroll, dtype=np.float32)
+
+        dl.sample_data(features, action_features, policy, value, reward, loss_scale, sampled_index)
+
+        parsed_games = []
+        for s in sgf_lines:
+            seed = int(re.search(r"SD\[(\d+)\]", s).group(1))
+            moves = []
+            for m in re.finditer(r";([BW])\[(\d+)\]([^;)]*)", s):
+                act_id = int(m.group(2))
+                p_m = re.search(r"P\[([^\]]+)\]", m.group(3))
+                pol = {}
+                if p_m:
+                    for item in p_m.group(1).split(","):
+                        k, v = item.split(":")
+                        pol[int(k)] = float(v)
+                moves.append((act_id, pol))
+            parsed_games.append((seed, moves))
+
+        feat_4d = features.reshape(bs, C, H, W)
+        pol_3d = policy.reshape(bs, unroll + 1, A)
+        act_5d = action_features.reshape(bs, unroll, -1, H, W) if unroll > 0 else None
+
+        seen_effs = set()
+        for bi in range(bs):
+            g_idx = int(sampled_index[2 * bi])
+            pos = int(sampled_index[2 * bi + 1])
+            seed, moves = parsed_games[g_idx]
+            env = mz_py.Environment()
+            env.reset_seed(seed)
+            for mi in range(min(pos, len(moves))):
+                assert env.act(moves[mi][0])
+
+            matched = None
+            for eff in (0, 2, 4, 6):
+                if not np.allclose(feat_4d[bi], np.array(env.features(eff), dtype=np.float32), atol=1e-6):
+                    continue
+                ok = True
+                for u in range(unroll + 1):
+                    p_step = pos + u
+                    ref_p = np.zeros(A, dtype=np.float32)
+                    if p_step < len(moves):
+                        act_id, pol_dict = moves[p_step]
+                        if pol_dict:
+                            tot = sum(pol_dict.values())
+                            for aid, cnt in pol_dict.items():
+                                ref_p[env.rotate_action(aid, eff)] = cnt / tot
+                        else:
+                            ref_p[env.rotate_action(act_id, eff)] = 1.0
+                    else:
+                        ref_p[:] = 1.0 / A
+                    if not np.allclose(pol_3d[bi, u], ref_p, atol=1e-5):
+                        ok = False
+                        break
+                    if u < unroll:
+                        ref_af = (
+                            np.array(env.action_features(moves[p_step][0], eff), dtype=np.float32)
+                            if p_step < len(moves)
+                            else np.zeros_like(act_5d[bi, u])
+                        )
+                        if not np.allclose(act_5d[bi, u], ref_af, atol=1e-6):
+                            ok = False
+                            break
+                if ok:
+                    matched = eff
+                    break
+            assert matched is not None, f"Sample {bi} (game={g_idx}, pos={pos}) did not match any D2 symmetry"
+            seen_effs.add(matched)
+        assert seen_effs == {0, 2, 4, 6}, f"Expected all 4 D2 symmetries to be sampled, got {seen_effs}"
+
+        res_train = subprocess.run(
+            [sys.executable, str(MINIZERO_ROOT / "minizero/learner/train.py"), "galcon", str(td_path), str(cfg_file)],
+            input='train "weight_iter_0.pkl" 1 1\nquit\n',
+            text=True,
+            capture_output=True,
+            env=env_vars,
+            check=True,
+        )
+        assert "Optimization_Done 2" in res_train.stdout, res_train.stderr
+        assert (td_path / "model" / "weight_iter_2.pt").is_file()
+
+
+def test_non_divisible_grid_max_guard():
+    """Verify both C++ GalconEnv and ArenaSimSpec reject non-divisible or non-positive grid_max/grid_square_size."""
+    from tools.eval_galcon_bots import ArenaSimSpec
+
+    # Valid exact fractional square size (300/37.5 = 8, 150/37.5 = 4) must succeed
+    assert mz_py.load_config_string(
+        "env_galcon_grid_max_x=150.0:env_galcon_grid_max_y=75.0:env_galcon_grid_square_size=37.5"
+    )
+    env = mz_py.Environment()
+    assert env.input_shape()[1:] == [4, 8]
+
+    bad_cases = [
+        ("non-divisible X", 120.0, 100.0, 25.0),
+        ("non-divisible Y", 100.0, 80.0, 25.0),
+        ("both non-divisible", 120.0, 80.0, 25.0),
+        ("zero square size", 100.0, 100.0, 0.0),
+        ("negative max_x", -100.0, 100.0, 25.0),
+    ]
+    with tempfile.TemporaryDirectory(prefix="mz_bad_grid_") as td:
+        for label, mx, my, sq in bad_cases:
+            with pytest.raises(ValueError, match="env_galcon_grid"):
+                mz_py.load_config_string(
+                    f"env_galcon_grid_max_x={mx}:env_galcon_grid_max_y={my}:env_galcon_grid_square_size={sq}"
+                )
+            cfg_p = Path(td) / "bad.cfg"
+            cfg_p.write_text(
+                f"env_galcon_grid_max_x={mx}\nenv_galcon_grid_max_y={my}\nenv_galcon_grid_square_size={sq}\n"
+            )
+            with pytest.raises(ValueError, match="env_galcon_grid"):
+                ArenaSimSpec.from_cfg(cfg_p)
+
+        # Valid rectangular cfg parses cleanly in ArenaSimSpec
+        good_p = Path(td) / "good.cfg"
+        good_p.write_text(
+            "env_galcon_grid_max_x=150.0\nenv_galcon_grid_max_y=75.0\nenv_galcon_grid_square_size=37.5\n"
+        )
+        spec = ArenaSimSpec.from_cfg(good_p)
+        assert (spec.grid_w, spec.grid_h) == (8, 4)
+
+    # Recovery: loading a valid config file after rejected configs must succeed cleanly
+    assert mz_py.load_config_file(str(MINIZERO_ROOT / "cfg" / "galcon_gaz.cfg"))
+    assert mz_py.Environment().input_shape()[1:] == [8, 8]
+
+

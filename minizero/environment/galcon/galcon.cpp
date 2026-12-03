@@ -7,6 +7,7 @@
 #include <limits>
 #include <random>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -35,6 +36,33 @@ inline double g2PlanetRadius(double production)
 inline double round2(double v)
 {
     return std::round(v * 100.0) / 100.0;
+}
+
+int computeValidatedGridCells(double grid_max, double grid_square_size, const char* axis_param_name)
+{
+    if (!(grid_square_size > 0.0) || !std::isfinite(grid_square_size)) {
+        std::ostringstream oss;
+        oss << "env_galcon_grid_square_size must be finite and > 0 (got " << grid_square_size << ")";
+        throw std::invalid_argument(oss.str());
+    }
+    if (!(grid_max > 0.0) || !std::isfinite(grid_max)) {
+        std::ostringstream oss;
+        oss << axis_param_name << " must be finite and > 0 (got " << grid_max << ")";
+        throw std::invalid_argument(oss.str());
+    }
+    const double span = 2.0 * grid_max;
+    const double cells_exact = span / grid_square_size;
+    const double cells_rounded = std::round(cells_exact);
+    const double tol = 1e-5 * std::max(1.0, std::abs(cells_rounded));
+    if (cells_rounded < 1.0 || std::abs(cells_exact - cells_rounded) > tol) {
+        std::ostringstream oss;
+        oss << "2 * " << axis_param_name << " (" << span
+            << ") must be an exact positive integer multiple of env_galcon_grid_square_size ("
+            << grid_square_size << "), got ratio " << cells_exact
+            << " (partial trailing grid cells break reflection/rotation symmetry)";
+        throw std::invalid_argument(oss.str());
+    }
+    return static_cast<int>(cells_rounded);
 }
 
 } // namespace
@@ -103,17 +131,26 @@ std::string GalconAction::toConsoleString() const
 
 int GalconEnv::computeGridWidth()
 {
-    return static_cast<int>(std::ceil((2.0 * static_cast<double>(config::env_galcon_grid_max_x)) / static_cast<double>(config::env_galcon_grid_square_size)));
+    return computeValidatedGridCells(
+        static_cast<double>(config::env_galcon_grid_max_x),
+        static_cast<double>(config::env_galcon_grid_square_size),
+        "env_galcon_grid_max_x");
 }
 
 int GalconEnv::computeGridHeight()
 {
-    return static_cast<int>(std::ceil((2.0 * static_cast<double>(config::env_galcon_grid_max_y)) / static_cast<double>(config::env_galcon_grid_square_size)));
+    return computeValidatedGridCells(
+        static_cast<double>(config::env_galcon_grid_max_y),
+        static_cast<double>(config::env_galcon_grid_square_size),
+        "env_galcon_grid_max_y");
 }
 
 void GalconEnv::setUpEnv()
 {
-    config::env_board_size = computeGridWidth();
+    config::env_galcon_grid_square_size = 25.0f;
+    config::env_galcon_grid_max_x = 100.0f;
+    config::env_galcon_grid_max_y = 100.0f;
+    config::env_board_size = 8;
 }
 
 void GalconEnv::initConfig()
@@ -142,8 +179,8 @@ void GalconEnv::initConfig()
     max_fleet_radius_ = 500.0;
     max_expected_eta_ = 20.0;
 
-    grid_width_ = static_cast<int>(std::ceil((2.0 * grid_max_x_) / grid_square_size_));
-    grid_height_ = static_cast<int>(std::ceil((2.0 * grid_max_y_) / grid_square_size_));
+    grid_width_ = computeValidatedGridCells(grid_max_x_, grid_square_size_, "env_galcon_grid_max_x");
+    grid_height_ = computeValidatedGridCells(grid_max_y_, grid_square_size_, "env_galcon_grid_max_y");
     grid_cells_ = grid_width_ * grid_height_;
     pair_action_count_ = grid_cells_ * grid_cells_;
     total_num_actions_ = enable_fleet_redirection_ ? (2 * pair_action_count_ + 1) : (pair_action_count_ + 1);

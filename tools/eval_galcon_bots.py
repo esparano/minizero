@@ -79,12 +79,27 @@ class ArenaSimSpec:
                 return default
             return kv[key].lower() in ("1", "true", "yes", "on")
 
-        board_size = _i("env_board_size", 8)
         sq = _f("env_galcon_grid_square_size", 25.0)
         max_x = _f("env_galcon_grid_max_x", 100.0)
         max_y = _f("env_galcon_grid_max_y", 100.0)
-        grid_w = max(1, int(round((2.0 * max_x) / sq))) if sq > 0 else board_size
-        grid_h = max(1, int(round((2.0 * max_y) / sq))) if sq > 0 else board_size
+        if not math.isfinite(sq) or sq <= 0.0:
+            raise ValueError(f"env_galcon_grid_square_size must be finite and > 0 (got {sq})")
+
+        def _validated_cells(max_val: float, name: str) -> int:
+            if not math.isfinite(max_val) or max_val <= 0.0:
+                raise ValueError(f"{name} must be finite and > 0 (got {max_val})")
+            exact = (2.0 * max_val) / sq
+            rounded = round(exact)
+            tol = 1e-5 * max(1.0, abs(rounded))
+            if rounded < 1 or abs(exact - rounded) > tol:
+                raise ValueError(
+                    f"2 * {name} ({2.0 * max_val}) must be an exact positive integer multiple of "
+                    f"env_galcon_grid_square_size ({sq}), got ratio {exact}"
+                )
+            return int(rounded)
+
+        grid_w = _validated_cells(max_x, "env_galcon_grid_max_x")
+        grid_h = _validated_cells(max_y, "env_galcon_grid_max_y")
         return cls(
             grid_w=grid_w,
             grid_h=grid_h,
