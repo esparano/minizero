@@ -69,6 +69,7 @@ def _rotate_world_xy(rot: int, x: float, y: float) -> tuple[float, float]:
 def _load_galcon_config():
     cfg_path = MINIZERO_ROOT / "cfg" / "galcon_gaz.cfg"
     assert mz_py.load_config_file(str(cfg_path))
+    assert mz_py.load_config_string("env_galcon_num_send_pcts=1:nn_pct_head_hidden_dim=64")
 
 
 def _encode_arena_obs_mask(handle: EnvCppSimHandle, cur_player: int, fleet_top_k: int = 3):
@@ -1910,7 +1911,7 @@ def test_rectangular_e2e_selfplay_dataloader_and_training(nn_type: str, base_cfg
             "nn_policy_head_type=factored_spatial:nn_policy_head_embed_dim=8:"
             "env_board_size=12:env_galcon_grid_max_x=150.0:env_galcon_grid_max_y=100.0:"
             "env_galcon_grid_square_size=25.0:env_galcon_enable_fleet_redirection=false:"
-            "env_galcon_max_episode_steps=16"
+            "env_galcon_num_send_pcts=1:env_galcon_max_episode_steps=16"
         )
         subprocess.run(
             [str(exe), "-gen", str(cfg_file), "-conf_file", str(MINIZERO_ROOT / "cfg" / base_cfg_name), "-conf_str", conf_str],
@@ -2125,5 +2126,337 @@ def test_non_divisible_grid_max_guard():
     # Recovery: loading a valid config file after rejected configs must succeed cleanly
     assert mz_py.load_config_file(str(MINIZERO_ROOT / "cfg" / "galcon_gaz.cfg"))
     assert mz_py.Environment().input_shape()[1:] == [8, 8]
+
+
+def test_variable_send_percentages_env_and_cross_replay():
+    """Verify 5%..100% (20 increments) GalconEnv legality, physics, D4 action rotation, and cross-pct replay."""
+    cfg_pct = MINIZERO_ROOT / "cfg" / "galcon_sampled_gaz_64ch_pct5.cfg"
+    assert mz_py.load_config_file(str(cfg_pct))
+    env = mz_py.Environment()
+    assert env.num_send_pcts() == 20
+    assert env.pair_policy_size() == 4097
+    assert env.policy_size() == 1 + 20 * 4096
+
+    # Home P1=100 ships (all 20 pcts legal: 5..100), P2=10 ships (5% -> floor(0.5)=0 illegal; 10%..100% legal)
+    env.reset_with_planets(
+        p_id=[0, 1, 2, 3],
+        p_owner=[1, 2, 0, 0],
+        p_ships=[100.0, 10.0, 5.0, 5.0],
+        p_x=[-75.0, 75.0, 60.0, -60.0],
+        p_y=[-75.0, 75.0, -60.0, 60.0],
+        p_prod=[100.0, 100.0, 50.0, 50.0],
+        p_radius=[24.0, 24.0, 18.0, 18.0],
+        seed=42,
+    )
+    legal_pairs = env.legal_pair_actions()
+    assert 0 in legal_pairs
+    assert len(legal_pairs) == 1 + 3  # PASS + home -> 3 other planets
+
+    # Find P1 home cell and neutral cell
+    planets = {p["id"]: p for p in env.get_planets()}
+    src_cell = int(math.floor((planets[0]["y"] + 100.0) / 25.0)) * 8 + int(math.floor((planets[0]["x"] + 100.0) / 25.0))
+    dst_cell = int(math.floor((planets[2]["y"] + 100.0) / 25.0)) * 8 + int(math.floor((planets[2]["x"] + 100.0) / 25.0))
+    assert env.min_legal_pct_idx(src_cell) == 0  # 5% of 100 = 5 ships >= 1
+
+    # D4 rotation preserves pct layer while rotating src & dst
+    act_35 = 1 + 6 * 4096 + src_cell * 64 + dst_cell  # layer 6 => 35%
+    assert env.is_legal_action(act_35)
+    for rot in range(8):
+        rot_a = env.rotate_action(act_35, rot)
+        assert (rot_a - 1) // 4096 == 6
+        rem = (rot_a - 1) % 4096
+        assert rem // 64 == env.rotate_position(src_cell, rot)
+        assert rem % 64 == env.rotate_position(dst_cell, rot)
+
+    # Apply 35% send (35 ships launched from 100)
+    assert env.act(act_35)
+    fleets_after_p1 = env.get_fleets()
+    assert len(fleets_after_p1) == 1
+    assert abs(fleets_after_p1[0]["ships"] - 35.0) < 1e-6
+
+    # Now P2 has ~10.5 ships (10 + 0.5 prod from 1 tick): 5% = floor(0.525)=0 -> illegal; 10% = floor(1.05)=1 -> legal
+    p2_cell = int(math.floor((planets[1]["y"] + 100.0) / 25.0)) * 8 + int(math.floor((planets[1]["x"] + 100.0) / 25.0))
+    assert env.min_legal_pct_idx(p2_cell) == 1
+    assert not env.is_legal_action(1 + 0 * 4096 + p2_cell * 64 + dst_cell)
+    assert env.is_legal_action(1 + 1 * 4096 + p2_cell * 64 + dst_cell)
+    p2_ships_20 = [p["ships"] for p in env.get_planets()]
+
+    # Verify cross-percentage opponent replay in a legacy num_send_pcts=1 env matches bit-for-bit!
+    assert mz_py.load_config_file(str(MINIZERO_ROOT / "cfg" / "galcon_sampled_gaz_64ch.cfg"))
+    assert mz_py.load_config_string("env_galcon_num_send_pcts=1")
+    env_legacy = mz_py.Environment()
+    assert env_legacy.num_send_pcts() == 1
+    env_legacy.reset_with_planets(
+        p_id=[0, 1, 2, 3],
+        p_owner=[1, 2, 0, 0],
+        p_ships=[100.0, 10.0, 5.0, 5.0],
+        p_x=[-75.0, 75.0, 60.0, -60.0],
+        p_y=[-75.0, 75.0, -60.0, 60.0],
+        p_prod=[100.0, 100.0, 50.0, 50.0],
+        p_radius=[24.0, 24.0, 18.0, 18.0],
+        seed=42,
+    )
+    sx, sy = src_cell % 8, src_cell // 8
+    dx, dy = dst_cell % 8, dst_cell // 8
+    assert env_legacy.act_str(1, f"S{sx},{sy}->{dx},{dy}@35")
+    fleets_legacy = env_legacy.get_fleets()
+    assert len(fleets_legacy) == 1
+    assert abs(fleets_legacy[0]["ships"] - 35.0) < 1e-6
+    np.testing.assert_allclose([p["ships"] for p in env_legacy.get_planets()], p2_ships_20, atol=1e-9, rtol=0.0)
+
+
+def test_conditional_pct_head_d4_kl_and_jit():
+    """Verify ConditionalPercentageHead D4 equivariance, zero-init, exact KL chain rule, and TorchScript export."""
+    from minizero.network.py.create_network import create_network
+
+    torch.manual_seed(7)
+    net = create_network(
+        game_name="galcon_6p_8x8",
+        num_input_channels=78,
+        input_channel_height=8,
+        input_channel_width=8,
+        num_hidden_channels=32,
+        hidden_channel_height=8,
+        hidden_channel_width=8,
+        num_action_feature_channels=2,
+        num_blocks=2,
+        action_size=1 + 20 * 4096,
+        num_value_hidden_channels=32,
+        discrete_value_size=1,
+        network_type_name="alphazero",
+        norm_type="LN",
+        policy_head_type="factored_spatial",
+        policy_head_embed_dim=32,
+        block_type="resnet",
+        num_send_pcts=20,
+        pair_action_size=4097,
+        pct_head_hidden_dim=64,
+    )
+    net.eval()
+
+    x0 = torch.randn(2, 78, 8, 8)
+    x0[:, 76] = 1.0
+    x0[:, 77] = 0.0
+    src0 = torch.tensor([[3, 17, 50], [0, 29, 63]], dtype=torch.long)
+    dst0 = torch.tensor([[42, 8, 12], [63, 4, 1]], dtype=torch.long)
+
+    # 1. Zero-init -> exact uniform pct logits
+    with torch.no_grad():
+        out0 = net(x0)
+        assert out0["policy_logit"].shape == (2, 4097)
+        assert out0["pct_feat"].shape == (2, 32, 8, 8)
+        pct0 = net.score_pct(out0["pct_feat"], src0, dst0)
+        assert pct0.shape == (2, 3, 20)
+        torch.testing.assert_close(pct0, torch.zeros_like(pct0), atol=1e-7, rtol=0.0)
+
+    # Randomize zero-initialized heads so D4 equivariance and KL are non-trivial
+    with torch.no_grad():
+        for name, param in net.named_parameters():
+            if any(k in name for k in ("dst_proj", "src_bias_proj", "dst_bias_proj", "rel_dist_bias", "pass_fc2", "rel_dist_embed", "out_fc")):
+                param.normal_(0.0, 0.25)
+
+    # 2. Exact 8-fold D4 equivariance of ConditionalPercentageHead on spatial feature maps
+    assert mz_py.load_config_file(str(MINIZERO_ROOT / "cfg" / "galcon_sampled_gaz_64ch_pct5.cfg"))
+    env = mz_py.Environment()
+
+    def _rot_tensor_via_env(t: torch.Tensor, rot: int) -> torch.Tensor:
+        inv = REVERSED_ROT[rot]
+        src_map = torch.tensor([env.rotate_position(pos, inv) for pos in range(64)], dtype=torch.long)
+        return t.reshape(t.shape[0], t.shape[1], 64).index_select(2, src_map).reshape(t.shape)
+
+    with torch.no_grad():
+        base_out = net(x0)
+        base_feat = base_out["pct_feat"]
+        base_pct = net.score_pct(base_feat, src0, dst0)
+        for rot in range(8):
+            feat_r = _rot_tensor_via_env(base_feat, rot)
+            src_r = torch.tensor([[env.rotate_position(int(c), rot) for c in row] for row in src0], dtype=torch.long)
+            dst_r = torch.tensor([[env.rotate_position(int(c), rot) for c in row] for row in dst0], dtype=torch.long)
+            pct_r = net.score_pct(feat_r, src_r, dst_r)
+            torch.testing.assert_close(pct_r, base_pct, atol=1e-4, rtol=1e-4)
+
+        # 3. Exact chain-rule KL identity: factored KL == full 81,921-way KL
+        pair_log_p = torch.log_softmax(base_out["policy_logit"][0], dim=0)  # (4097,)
+        q_full = torch.zeros(1 + 20 * 4096, dtype=torch.float32)
+        q_pair = torch.zeros(4097, dtype=torch.float32)
+        active_rem = [int(src0[0, 0]) * 64 + int(dst0[0, 0]), int(src0[0, 1]) * 64 + int(dst0[0, 1])]
+        q_full[0] = 0.2
+        q_pair[0] = 0.2
+        # Split 0.5 across 3 pcts on pair 0, and 0.3 across 2 pcts on pair 1
+        q_full[1 + 2 * 4096 + active_rem[0]] = 0.1
+        q_full[1 + 9 * 4096 + active_rem[0]] = 0.25
+        q_full[1 + 19 * 4096 + active_rem[0]] = 0.15
+        q_pair[1 + active_rem[0]] = 0.5
+        q_full[1 + 4 * 4096 + active_rem[1]] = 0.1
+        q_full[1 + 14 * 4096 + active_rem[1]] = 0.2
+        q_pair[1 + active_rem[1]] = 0.3
+
+        # Compute full log_pi on the non-zero support
+        pct_lp_all = torch.log_softmax(base_pct[0, :2], dim=-1)  # (2, 20)
+        log_pi_full = torch.zeros_like(q_full)
+        log_pi_full[0] = pair_log_p[0]
+        for m, rem in enumerate(active_rem):
+            for k in range(20):
+                log_pi_full[1 + k * 4096 + rem] = pair_log_p[1 + rem] + pct_lp_all[m, k]
+        kl_full = torch.nn.functional.kl_div(log_pi_full, q_full, reduction="sum")
+
+        kl_pair = torch.nn.functional.kl_div(pair_log_p, q_pair, reduction="sum")
+        q_pct = torch.zeros(2, 20)
+        q_pct[0, 2], q_pct[0, 9], q_pct[0, 19] = 0.1 / 0.5, 0.25 / 0.5, 0.15 / 0.5
+        q_pct[1, 4], q_pct[1, 14] = 0.1 / 0.3, 0.2 / 0.3
+        weights = torch.tensor([0.5, 0.3])
+        kl_pct = (torch.nn.functional.kl_div(pct_lp_all, q_pct, reduction="none").sum(dim=-1) * weights).sum()
+        torch.testing.assert_close(kl_pair + kl_pct, kl_full, atol=1e-5, rtol=1e-5)
+
+    # 4. TorchScript export & weight dictionary check
+    scripted = torch.jit.script(net)
+    with tempfile.TemporaryDirectory(prefix="mz_galcon_pct5_") as td:
+        pt_path = Path(td) / "net_pct5.pt"
+        scripted.save(str(pt_path))
+        loaded = torch.jit.load(str(pt_path), map_location="cpu")
+        assert loaded.get_num_send_pcts() == 20
+        assert loaded.get_pair_action_size() == 4097
+        w = loaded.get_pct_head_weights()
+        assert set(w.keys()) == {"src_w", "dst_w", "glob_w", "glob_b", "rel_embed", "out_w", "out_b"}
+        with torch.no_grad():
+            out_j = loaded(x0)
+            pct_j = loaded.score_pct(out_j["pct_feat"], src0, dst0)
+            torch.testing.assert_close(pct_j, base_pct, atol=1e-5, rtol=1e-5)
+
+
+def test_variable_pct_e2e_console_cross_match_and_dataloader():
+    """End-to-end C++ LibTorch console (P=20 vs P=1 zero-desync match) + sparse DataLoader sample_data_pct."""
+    from minizero.network.py.create_network import create_network
+    from tools.eval_galcon_bots import ArenaSimSpec, MiniZeroConsolePlayer, token_to_action_id
+
+    cfg_20 = MINIZERO_ROOT / "cfg" / "galcon_sampled_gaz_64ch_pct5.cfg"
+    cfg_1 = MINIZERO_ROOT / "cfg" / "galcon_sampled_gaz_64ch.cfg"
+
+    with tempfile.TemporaryDirectory(prefix="mz_galcon_pct5_e2e_") as td:
+        td_path = Path(td)
+        # Export tiny 1-block models for fast CPU console test (both P=20 and P=1)
+        net20 = create_network(
+            game_name="galcon_6p_8x8",
+            num_input_channels=78,
+            input_channel_height=8,
+            input_channel_width=8,
+            num_hidden_channels=16,
+            hidden_channel_height=8,
+            hidden_channel_width=8,
+            num_action_feature_channels=2,
+            num_blocks=1,
+            action_size=1 + 20 * 4096,
+            num_value_hidden_channels=16,
+            discrete_value_size=1,
+            network_type_name="alphazero",
+            norm_type="LN",
+            policy_head_type="factored_spatial",
+            policy_head_embed_dim=16,
+            block_type="resnet",
+            num_send_pcts=20,
+            pair_action_size=4097,
+            pct_head_hidden_dim=32,
+        )
+        net1 = create_network(
+            game_name="galcon_6p_8x8",
+            num_input_channels=78,
+            input_channel_height=8,
+            input_channel_width=8,
+            num_hidden_channels=16,
+            hidden_channel_height=8,
+            hidden_channel_width=8,
+            num_action_feature_channels=2,
+            num_blocks=1,
+            action_size=4097,
+            num_value_hidden_channels=16,
+            discrete_value_size=1,
+            network_type_name="alphazero",
+            norm_type="LN",
+            policy_head_type="factored_spatial",
+            policy_head_embed_dim=16,
+            block_type="resnet",
+            num_send_pcts=1,
+            pair_action_size=4097,
+        )
+        pt20 = td_path / "m20.pt"
+        pt1 = td_path / "m1.pt"
+        torch.jit.script(net20.eval()).save(str(pt20))
+        torch.jit.script(net1.eval()).save(str(pt1))
+
+        # 1. Cross-percentage console match (P=20 vs P=1) for 16 plies on fixed seed
+        assert mz_py.load_config_file(str(cfg_20))
+        env = mz_py.Environment()
+        env.reset_seed(777)
+        spec20 = ArenaSimSpec.from_cfg(cfg_20)
+        p20 = MiniZeroConsolePlayer(pt20, cfg_20, simulations=8, gpu_id=-1)
+        p1 = MiniZeroConsolePlayer(pt1, cfg_1, simulations=8, gpu_id=-1)
+        try:
+            p20.reset_seed(777)
+            p1.reset_seed(777)
+            for _ in range(16):
+                if env.is_terminal():
+                    break
+                cur = env.turn()
+                if cur == 1:
+                    tok = p20.genmove_token(cur)
+                    p1.play_token(cur, tok)
+                else:
+                    tok = p1.genmove_token(cur)
+                    p20.play_token(cur, tok)
+                aid = token_to_action_id(tok, spec20)
+                assert env.act(aid), f"Illegal cross-pct move {tok} -> {aid}"
+        finally:
+            p20.close()
+            p1.close()
+
+        # 2. Sparse DataLoader sample_data_pct test (write temp cfg with bs=4 since DataLoader reloads cfg)
+        cfg_dl = td_path / "dl_pct5.cfg"
+        cfg_text = cfg_20.read_text(encoding="utf-8")
+        cfg_text = cfg_text.replace("learner_batch_size=256", "learner_batch_size=4").replace("learner_num_thread=8", "learner_num_thread=2")
+        cfg_dl.write_text(cfg_text, encoding="utf-8")
+        assert mz_py.load_config_file(str(cfg_dl))
+        env = mz_py.Environment()
+        env.reset_seed(123)
+        legal_pairs = [p for p in env.legal_pair_actions() if p > 0]
+        rem0 = legal_pairs[0] - 1
+        a_10 = 1 + 1 * 4096 + rem0   # 10%
+        a_75 = 1 + 14 * 4096 + rem0  # 75%
+        sgf_path = td_path / "1.sgf"
+        sgf_path.write_text(
+            f"(;GM[galcon_6p_8x8]SD[123]SZ[8]RE[1]DLEN[0-0];B[{a_75}]P[0:0.25,{a_10}:0.25,{a_75}:0.50]V[0.5])\n",
+            encoding="utf-8",
+        )
+        dl = mz_py.DataLoader(str(cfg_dl))
+        dl.initialize()
+        dl.load_data_from_file(str(sgf_path))
+
+        bs = 4
+        max_pairs = 16
+        features = np.zeros(bs * 78 * 64, dtype=np.float32)
+        action_features = np.empty(0, dtype=np.float32)
+        policy = np.zeros(bs * 4097, dtype=np.float32)
+        value = np.zeros(bs, dtype=np.float32)
+        reward = np.empty(0, dtype=np.float32)
+        loss_scale = np.zeros(bs, dtype=np.float32)
+        sampled_index = np.zeros(bs * 2, dtype=np.int32)
+        pct_idx = np.zeros(bs * max_pairs, dtype=np.int32)
+        pct_w = np.zeros(bs * max_pairs, dtype=np.float32)
+        pct_t = np.zeros(bs * max_pairs * 20, dtype=np.float32)
+
+        dl.sample_data_pct(
+            features, action_features, policy, value, reward, loss_scale, sampled_index,
+            pct_idx, pct_w, pct_t, max_pairs,
+        )
+        pol_mat = policy.reshape(bs, 4097)
+        w_mat = pct_w.reshape(bs, max_pairs)
+        t_mat = pct_t.reshape(bs, max_pairs, 20)
+        for b in range(bs):
+            assert abs(float(pol_mat[b].sum()) - 1.0) < 1e-5
+            assert abs(float(pol_mat[b, 0]) - 0.25) < 1e-5
+            assert abs(float(w_mat[b, 0]) - 0.75) < 1e-5
+            assert abs(float(w_mat[b, 1:].sum())) < 1e-6
+            assert abs(float(t_mat[b, 0, 1]) - (1.0 / 3.0)) < 1e-5
+            assert abs(float(t_mat[b, 0, 14]) - (2.0 / 3.0)) < 1e-5
+            assert abs(float(t_mat[b, 0].sum()) - 1.0) < 1e-5
 
 

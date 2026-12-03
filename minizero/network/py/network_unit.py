@@ -1,4 +1,5 @@
 import math
+from typing import Dict, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -143,6 +144,9 @@ class PolicyNetwork(nn.Module):
         x = self.fc(x)
         return x
 
+    def forward_with_features(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        return self.forward(x), x
+
 
 class FactoredSpatialPolicyNetwork(nn.Module):
     """Factored spatial (src, dst) policy head for 2D grid games (e.g. Galcon).
@@ -217,7 +221,7 @@ class FactoredSpatialPolicyNetwork(nn.Module):
         nn.init.zeros_(self.pass_fc2.weight)
         nn.init.zeros_(self.pass_fc2.bias)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward_with_features(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         batch_size = x.shape[0]
         p = F.relu(self.norm(self.conv(x)))
 
@@ -242,7 +246,101 @@ class FactoredSpatialPolicyNetwork(nn.Module):
         pass_h = F.relu(self.pass_norm(self.pass_fc1(torch.cat([mean_pool, max_pool], dim=-1))))
         pass_logit = self.pass_fc2(pass_h)
 
-        return torch.cat([pass_logit, send_logits], dim=-1)
+        return torch.cat([pass_logit, send_logits], dim=-1), p
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        logits, _ = self.forward_with_features(x)
+        return logits
+
+
+class ConditionalPercentageHead(nn.Module):
+    """Conditional send-percentage head P(pct | state, src, dst) for Galcon.
+
+    Given spatial policy trunk features p (B, C_p, H, W) and query cell indices
+    src_idx, dst_idx (B, M), computes logits (B, M, num_send_pcts) from:
+        ReLU(W_src p_src + W_dst p_dst + W_glob [mean(p), max(p)] + E_dist(|dy|, |dx|) + b1) -> W2 + b2.
+    On square grids (H == W), E_dist is symmetrized (0.5 * (E + E^T)) for exact 8-fold D4 equivariance.
+    """
+
+    def __init__(
+        self,
+        policy_head_channels: int,
+        channel_height: int,
+        channel_width: int,
+        num_send_pcts: int,
+        hidden_dim: int = 64,
+    ):
+        super(ConditionalPercentageHead, self).__init__()
+        self.policy_head_channels = int(policy_head_channels)
+        self.channel_height = int(channel_height)
+        self.channel_width = int(channel_width)
+        self.num_cells = self.channel_height * self.channel_width
+        self.num_send_pcts = int(num_send_pcts)
+        self.hidden_dim = int(hidden_dim)
+        self.is_square = (self.channel_height == self.channel_width)
+
+        self.src_fc = nn.Linear(self.policy_head_channels, self.hidden_dim, bias=False)
+        self.dst_fc = nn.Linear(self.policy_head_channels, self.hidden_dim, bias=False)
+        self.glob_fc = nn.Linear(2 * self.policy_head_channels, self.hidden_dim, bias=True)
+        self.rel_dist_embed = nn.Parameter(torch.zeros(self.hidden_dim, self.channel_height, self.channel_width))
+        self.out_fc = nn.Linear(self.hidden_dim, self.num_send_pcts)
+
+        ys = torch.arange(self.channel_height, dtype=torch.long)
+        xs = torch.arange(self.channel_width, dtype=torch.long)
+        grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
+        cell_y = grid_y.reshape(self.num_cells)
+        cell_x = grid_x.reshape(self.num_cells)
+        rel_dy = (cell_y[:, None] - cell_y[None, :]).abs()
+        rel_dx = (cell_x[:, None] - cell_x[None, :]).abs()
+        rel_flat_idx = (rel_dy * self.channel_width + rel_dx).reshape(-1)
+        self.register_buffer("rel_flat_idx", rel_flat_idx, persistent=True)
+
+        # Zero-init output projection & relative distance embedding so initial conditional
+        # percentage distribution is exact uniform without a zero-gradient saddle point.
+        nn.init.zeros_(self.rel_dist_embed)
+        nn.init.zeros_(self.out_fc.weight)
+        nn.init.zeros_(self.out_fc.bias)
+
+    def forward(self, p: torch.Tensor, src_idx: torch.Tensor, dst_idx: torch.Tensor) -> torch.Tensor:
+        batch_size = p.shape[0]
+        num_queries = src_idx.shape[1]
+        p_flat = p.reshape(batch_size, self.policy_head_channels, self.num_cells).transpose(1, 2)
+
+        src_g = src_idx.to(torch.long).unsqueeze(-1).expand(-1, -1, self.policy_head_channels)
+        dst_g = dst_idx.to(torch.long).unsqueeze(-1).expand(-1, -1, self.policy_head_channels)
+        p_src = torch.gather(p_flat, 1, src_g)
+        p_dst = torch.gather(p_flat, 1, dst_g)
+
+        mean_pool = p.mean(dim=(-2, -1))
+        max_pool = p.amax(dim=(-2, -1))
+        glob_h = self.glob_fc(torch.cat([mean_pool, max_pool], dim=-1)).unsqueeze(1)
+
+        rel_map = self.rel_dist_embed
+        if self.is_square:
+            rel_map = 0.5 * (rel_map + rel_map.transpose(-2, -1))
+        pair_flat = (src_idx.to(torch.long) * self.num_cells + dst_idx.to(torch.long)).reshape(-1)
+        rel_idx = self.rel_flat_idx.index_select(0, pair_flat)
+        rel_vec = rel_map.reshape(self.hidden_dim, -1).index_select(1, rel_idx).transpose(0, 1).reshape(
+            batch_size, num_queries, self.hidden_dim
+        )
+
+        h = F.relu(self.src_fc(p_src) + self.dst_fc(p_dst) + glob_h + rel_vec)
+        return self.out_fc(h)
+
+    @torch.jit.export
+    def get_weights(self) -> Dict[str, torch.Tensor]:
+        rel_map = self.rel_dist_embed
+        if self.is_square:
+            rel_map = 0.5 * (rel_map + rel_map.transpose(-2, -1))
+        return {
+            "src_w": self.src_fc.weight.detach(),
+            "dst_w": self.dst_fc.weight.detach(),
+            "glob_w": self.glob_fc.weight.detach(),
+            "glob_b": self.glob_fc.bias.detach(),
+            "rel_embed": rel_map.detach(),
+            "out_w": self.out_fc.weight.detach(),
+            "out_b": self.out_fc.bias.detach(),
+        }
 
 
 class ValueNetwork(nn.Module):

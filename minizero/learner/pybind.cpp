@@ -133,6 +133,14 @@ PYBIND11_MODULE(minizero_py, m)
     m.def("get_nn_block_type", []() { return config::nn_block_type; });
     m.def("get_nn_policy_head_type", []() { return config::nn_policy_head_type; });
     m.def("get_nn_policy_head_embed_dim", []() { return config::nn_policy_head_embed_dim; });
+    m.def("get_nn_pct_head_hidden_dim", []() { return config::nn_pct_head_hidden_dim; });
+#if GALCON
+    m.def("get_nn_num_send_pcts", []() { return getEnvInstance().getNumSendPcts(); });
+    m.def("get_nn_pair_action_size", []() { return getEnvInstance().getPairPolicySize(); });
+#else
+    m.def("get_nn_num_send_pcts", []() { return 1; });
+    m.def("get_nn_pair_action_size", []() { return getEnvInstance().getPolicySize(); });
+#endif
     m.def("get_grad_clip_value", []() { return config::learner_grad_clip_value; });
 
     py::class_<Environment>(m, "Environment", "MiniZero environment for the compiled GAME_TYPE.")
@@ -222,6 +230,14 @@ PYBIND11_MODULE(minizero_py, m)
         .def("map_seed", &Environment::getMapSeed)
         .def("step_count", &Environment::getStepCount)
         .def("obs_channels", &Environment::getObsChannels)
+        .def("num_send_pcts", &Environment::getNumSendPcts)
+        .def("pair_policy_size", &Environment::getPairPolicySize)
+        .def("legal_pair_actions", &Environment::getLegalPairActions)
+        .def("min_legal_pct_idx", &Environment::getMinLegalPctIdx, py::arg("src_cell"))
+        .def("act_str", [](Environment& env, int player, const std::string& tok) {
+            std::string p_str = (player == 1) ? "B" : "W";
+            return env.act(std::vector<std::string>{p_str, tok});
+        }, py::arg("player"), py::arg("token"))
         .def("get_planets", [](const Environment& env) {
             SimStateView view;
             sim_get_state_view(env.getSimState(), &view);
@@ -289,6 +305,26 @@ PYBIND11_MODULE(minizero_py, m)
                 data_ptr->reward_ = static_cast<float*>(reward.request().ptr);
                 data_ptr->loss_scale_ = static_cast<float*>(loss_scale.request().ptr);
                 data_ptr->sampled_index_ = static_cast<int*>(sampled_index.request().ptr);
+                data_ptr->pct_pair_idx_ = nullptr;
+                data_ptr->pct_pair_weight_ = nullptr;
+                data_ptr->pct_target_ = nullptr;
+                data_ptr->pct_max_pairs_ = 0;
+                data_loader.startSampleData();
+            })
+        .def(
+            "start_sample_data_pct", [](learner::DataLoader& data_loader, py::array_t<float>& features, py::array_t<float>& action_features, py::array_t<float>& policy, py::array_t<float>& value, py::array_t<float>& reward, py::array_t<float>& loss_scale, py::array_t<int>& sampled_index, py::array_t<int>& pct_pair_idx, py::array_t<float>& pct_pair_weight, py::array_t<float>& pct_target, int pct_max_pairs) {
+                auto data_ptr = data_loader.getSharedData()->getDataPtr();
+                data_ptr->features_ = static_cast<float*>(features.request().ptr);
+                data_ptr->action_features_ = static_cast<float*>(action_features.request().ptr);
+                data_ptr->policy_ = static_cast<float*>(policy.request().ptr);
+                data_ptr->value_ = static_cast<float*>(value.request().ptr);
+                data_ptr->reward_ = static_cast<float*>(reward.request().ptr);
+                data_ptr->loss_scale_ = static_cast<float*>(loss_scale.request().ptr);
+                data_ptr->sampled_index_ = static_cast<int*>(sampled_index.request().ptr);
+                data_ptr->pct_pair_idx_ = static_cast<int*>(pct_pair_idx.request().ptr);
+                data_ptr->pct_pair_weight_ = static_cast<float*>(pct_pair_weight.request().ptr);
+                data_ptr->pct_target_ = static_cast<float*>(pct_target.request().ptr);
+                data_ptr->pct_max_pairs_ = pct_max_pairs;
                 data_loader.startSampleData();
             })
         .def(
@@ -315,6 +351,37 @@ PYBIND11_MODULE(minizero_py, m)
                 data_ptr->reward_ = static_cast<float*>(reward_buf.ptr);
                 data_ptr->loss_scale_ = static_cast<float*>(loss_scale_buf.ptr);
                 data_ptr->sampled_index_ = static_cast<int*>(sampled_index_buf.ptr);
+                data_ptr->pct_pair_idx_ = nullptr;
+                data_ptr->pct_pair_weight_ = nullptr;
+                data_ptr->pct_target_ = nullptr;
+                data_ptr->pct_max_pairs_ = 0;
+                py::gil_scoped_release release;
+                data_loader.sampleData();
+            })
+        .def(
+            "sample_data_pct", [](learner::DataLoader& data_loader, py::array_t<float>& features, py::array_t<float>& action_features, py::array_t<float>& policy, py::array_t<float>& value, py::array_t<float>& reward, py::array_t<float>& loss_scale, py::array_t<int>& sampled_index, py::array_t<int>& pct_pair_idx, py::array_t<float>& pct_pair_weight, py::array_t<float>& pct_target, int pct_max_pairs) {
+                auto features_buf = features.request();
+                auto action_features_buf = action_features.request();
+                auto policy_buf = policy.request();
+                auto value_buf = value.request();
+                auto reward_buf = reward.request();
+                auto loss_scale_buf = loss_scale.request();
+                auto sampled_index_buf = sampled_index.request();
+                auto pct_idx_buf = pct_pair_idx.request();
+                auto pct_w_buf = pct_pair_weight.request();
+                auto pct_t_buf = pct_target.request();
+                auto data_ptr = data_loader.getSharedData()->getDataPtr();
+                data_ptr->features_ = static_cast<float*>(features_buf.ptr);
+                data_ptr->action_features_ = static_cast<float*>(action_features_buf.ptr);
+                data_ptr->policy_ = static_cast<float*>(policy_buf.ptr);
+                data_ptr->value_ = static_cast<float*>(value_buf.ptr);
+                data_ptr->reward_ = static_cast<float*>(reward_buf.ptr);
+                data_ptr->loss_scale_ = static_cast<float*>(loss_scale_buf.ptr);
+                data_ptr->sampled_index_ = static_cast<int*>(sampled_index_buf.ptr);
+                data_ptr->pct_pair_idx_ = static_cast<int*>(pct_idx_buf.ptr);
+                data_ptr->pct_pair_weight_ = static_cast<float*>(pct_w_buf.ptr);
+                data_ptr->pct_target_ = static_cast<float*>(pct_t_buf.ptr);
+                data_ptr->pct_max_pairs_ = pct_max_pairs;
                 py::gil_scoped_release release;
                 data_loader.sampleData();
             });

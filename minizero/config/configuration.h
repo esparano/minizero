@@ -84,6 +84,7 @@ extern std::string nn_norm_type;
 extern std::string nn_block_type;
 extern std::string nn_policy_head_type;
 extern int nn_policy_head_embed_dim;
+extern int nn_pct_head_hidden_dim;
 
 // environment parameters
 extern int env_board_size;
@@ -100,6 +101,7 @@ extern int env_galcon_max_episode_steps;
 extern float env_galcon_tick_seconds;
 extern float env_galcon_fleet_speed;
 extern float env_galcon_send_ratio;
+extern int env_galcon_num_send_pcts;
 extern float env_galcon_min_send_ships;
 extern float env_galcon_home_distance_fraction;
 extern float env_galcon_neutral_min_cost;

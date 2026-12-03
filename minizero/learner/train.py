@@ -23,6 +23,11 @@ class MinizeroDadaLoader:
         self.data_loader.initialize()
         self.data_list = []
         self.value_accumulator = np.ones(1) if py.get_nn_discrete_value_size() == 1 else np.arange(-int(py.get_nn_discrete_value_size() / 2), int(py.get_nn_discrete_value_size() / 2) + 1)
+        self.num_send_pcts = py.get_nn_num_send_pcts() if hasattr(py, "get_nn_num_send_pcts") else 1
+        self.pair_action_size = py.get_nn_pair_action_size() if hasattr(py, "get_nn_pair_action_size") else py.get_nn_action_size()
+        self.use_pct_head = (self.num_send_pcts > 1 and py.get_nn_type_name() == "alphazero")
+        sampled_k = py.get_sampled_action_size() if hasattr(py, "get_sampled_action_size") else 16
+        self.pct_max_pairs = max(16, int(sampled_k))
 
         # Double-buffered host arrays allow the C++ DataLoader slave threads to fill slot (1 - s)
         # asynchronously while the main thread transfers/trains on slot s (zero Python threads,
@@ -40,17 +45,24 @@ class MinizeroDadaLoader:
         self.value = slot0["value"]
         self.reward = slot0["reward"]
 
-    @staticmethod
-    def _alloc_sample_buffers():
+    def _alloc_sample_buffers(self):
         bs = py.get_batch_size()
         sampled_index = np.zeros(bs * 2, dtype=np.int32)
         features = np.zeros(bs * py.get_nn_num_input_channels() * py.get_nn_input_channel_height() * py.get_nn_input_channel_width(), dtype=np.float32)
         loss_scale = np.zeros(bs, dtype=np.float32)
+        pct_pair_idx = None
+        pct_pair_weight = None
+        pct_target = None
         if py.get_nn_type_name() == "alphazero":
             action_features = None
-            policy = np.zeros(bs * py.get_nn_action_size(), dtype=np.float32)
+            pol_dim = self.pair_action_size if self.use_pct_head else py.get_nn_action_size()
+            policy = np.zeros(bs * pol_dim, dtype=np.float32)
             value = np.zeros(bs * py.get_nn_discrete_value_size(), dtype=np.float32)
             reward = None
+            if self.use_pct_head:
+                pct_pair_idx = np.zeros(bs * self.pct_max_pairs, dtype=np.int32)
+                pct_pair_weight = np.zeros(bs * self.pct_max_pairs, dtype=np.float32)
+                pct_target = np.zeros(bs * self.pct_max_pairs * self.num_send_pcts, dtype=np.float32)
         else:
             action_features = np.zeros(bs * py.get_muzero_unrolling_step() * py.get_nn_num_action_feature_channels()
                                        * py.get_nn_hidden_channel_height() * py.get_nn_hidden_channel_width(), dtype=np.float32)
@@ -65,6 +77,9 @@ class MinizeroDadaLoader:
             "policy": policy,
             "value": value,
             "reward": reward,
+            "pct_pair_idx": pct_pair_idx,
+            "pct_pair_weight": pct_pair_weight,
+            "pct_target": pct_target,
         }
 
     def close(self):
@@ -103,10 +118,30 @@ class MinizeroDadaLoader:
         )
 
     def _sample_raw(self, slot_idx):
+        if self.use_pct_head:
+            buf = self._buffer_slots[slot_idx]
+            self.data_loader.sample_data_pct(
+                *self._slot_args(slot_idx),
+                buf["pct_pair_idx"],
+                buf["pct_pair_weight"],
+                buf["pct_target"],
+                self.pct_max_pairs,
+            )
+            return buf
         self.data_loader.sample_data(*self._slot_args(slot_idx))
         return self._buffer_slots[slot_idx]
 
     def _start_sample_raw(self, slot_idx):
+        if self.use_pct_head:
+            buf = self._buffer_slots[slot_idx]
+            self.data_loader.start_sample_data_pct(
+                *self._slot_args(slot_idx),
+                buf["pct_pair_idx"],
+                buf["pct_pair_weight"],
+                buf["pct_target"],
+                self.pct_max_pairs,
+            )
+            return
         self.data_loader.start_sample_data(*self._slot_args(slot_idx))
 
     def _pack_batch(self, buf, device):
@@ -121,13 +156,20 @@ class MinizeroDadaLoader:
             (bs, -1, py.get_nn_num_action_feature_channels(), py.get_nn_hidden_channel_height(), py.get_nn_hidden_channel_width()),
             device,
         )
-        policy = self._to_device(buf["policy"], (bs, -1, py.get_nn_action_size()), device)
+        pol_dim = self.pair_action_size if self.use_pct_head else py.get_nn_action_size()
+        policy = self._to_device(buf["policy"], (bs, -1, pol_dim), device)
         value = self._to_device(buf["value"], (bs, -1, py.get_nn_discrete_value_size()), device)
         reward = None if buf["reward"] is None else self._to_device(buf["reward"], (bs, -1, py.get_nn_discrete_value_size()), device)
         scaled_loss = (buf["loss_scale"] / np.amax(buf["loss_scale"])).astype(np.float32, copy=False)
         loss_scale = self._to_device(scaled_loss, (bs,), device)
         sampled_index = buf["sampled_index"].copy()
-        return features, action_features, policy, value, reward, loss_scale, sampled_index
+        pct_batch = None
+        if self.use_pct_head:
+            pct_pair_idx = self._to_device(buf["pct_pair_idx"], (bs, self.pct_max_pairs), device)
+            pct_pair_weight = self._to_device(buf["pct_pair_weight"], (bs, self.pct_max_pairs), device)
+            pct_target = self._to_device(buf["pct_target"], (bs, self.pct_max_pairs, self.num_send_pcts), device)
+            pct_batch = (pct_pair_idx, pct_pair_weight, pct_target)
+        return features, action_features, policy, value, reward, loss_scale, sampled_index, pct_batch
 
     def sample_data(self, device='cpu'):
         return self._pack_batch(self._sample_raw(0), device)
@@ -199,7 +241,10 @@ class Model:
                                       norm_type=py.get_nn_norm_type(),
                                       policy_head_type=py.get_nn_policy_head_type(),
                                       policy_head_embed_dim=py.get_nn_policy_head_embed_dim(),
-                                      block_type=py.get_nn_block_type() if hasattr(py, "get_nn_block_type") else "resnet")
+                                      block_type=py.get_nn_block_type() if hasattr(py, "get_nn_block_type") else "resnet",
+                                      num_send_pcts=py.get_nn_num_send_pcts() if hasattr(py, "get_nn_num_send_pcts") else 1,
+                                      pair_action_size=py.get_nn_pair_action_size() if hasattr(py, "get_nn_pair_action_size") else 0,
+                                      pct_head_hidden_dim=py.get_nn_pct_head_hidden_dim() if hasattr(py, "get_nn_pct_head_hidden_dim") else 64)
         self.network.to(self.device)
         use_fused = (self.device.type == "cuda")
         if py.get_optimizer().lower() == "adam":
@@ -330,6 +375,46 @@ def calculate_policy_and_value_diagnostics(network_output, label_policy, label_v
     return result
 
 
+def calculate_pct_loss_and_diagnostics(base_net, pct_feat, pct_batch, loss_scale, num_cells):
+    pct_pair_idx, pct_pair_weight, pct_target = pct_batch
+    src_idx = torch.div(pct_pair_idx, num_cells, rounding_mode="floor")
+    dst_idx = pct_pair_idx % num_cells
+    pct_logits = base_net.score_pct(pct_feat, src_idx, dst_idx)
+    pct_log_probs = nn.functional.log_softmax(pct_logits, dim=-1)
+    if py.use_gumbel():
+        per_pair = nn.functional.kl_div(pct_log_probs, pct_target, reduction="none").sum(dim=-1)
+    else:
+        per_pair = -(pct_target * pct_log_probs).sum(dim=-1)
+    loss_pct = ((per_pair * pct_pair_weight).sum(dim=-1) * loss_scale).mean()
+
+    with torch.no_grad():
+        w = pct_pair_weight.detach()
+        w_sum = w.sum().clamp_min(1e-8)
+        probs = pct_log_probs.detach().exp()
+        pred_ent = -(probs * pct_log_probs.detach()).sum(dim=-1)
+        policy_pct_entropy = (pred_ent * w).sum() / w_sum
+
+        tp = pct_target.detach().clamp_min(0.0)
+        safe_tlog = torch.where(tp > 0, torch.log(tp.clamp_min(1e-12)), torch.zeros_like(tp))
+        tgt_ent = -(tp * safe_tlog).sum(dim=-1)
+        target_pct_entropy = (tgt_ent * w).sum() / w_sum
+
+        num_pcts = pct_logits.shape[-1]
+        pct_grid = torch.arange(1, num_pcts + 1, device=pct_logits.device, dtype=pct_logits.dtype) / float(num_pcts)
+        policy_mean_send_pct = ((probs * pct_grid).sum(dim=-1) * w).sum() / w_sum
+        target_mean_send_pct = ((tp * pct_grid).sum(dim=-1) * w).sum() / w_sum
+        accuracy_policy_pct = ((pct_logits.detach().argmax(dim=-1) == tp.argmax(dim=-1)).float() * w).sum() / w_sum
+
+    return loss_pct, {
+        "loss_policy_pct": loss_pct,
+        "policy_pct_entropy": policy_pct_entropy.float(),
+        "target_pct_entropy": target_pct_entropy.float(),
+        "policy_mean_send_pct": policy_mean_send_pct.float(),
+        "target_mean_send_pct": target_mean_send_pct.float(),
+        "accuracy_policy_pct": accuracy_policy_pct.float(),
+    }
+
+
 def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
     if start_iter == -1:
         model.save_model(training_dir)
@@ -343,16 +428,28 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
 
     training_info = {}
     use_prefetch = (not py.use_per()) and os.environ.get("MINIZERO_PREFETCH", "1") != "0"
+    num_cells = py.get_nn_hidden_channel_height() * py.get_nn_hidden_channel_width()
+    base_net = model.network.module if isinstance(model.network, nn.DataParallel) else model.network
     for i, batch in enumerate(
         data_loader.iter_batches(py.get_training_step(), model.device, prefetch=use_prefetch),
         start=1,
     ):
         model.optimizer.zero_grad(set_to_none=True)
-        features, action_features, label_policy, label_value, label_reward, loss_scale, sampled_index = batch
+        features, action_features, label_policy, label_value, label_reward, loss_scale, sampled_index, pct_batch = batch
 
         if py.get_nn_type_name() == "alphazero":
             network_output = model.network(features)
-            loss_policy, loss_value, _ = calculate_loss(network_output, label_policy[:, 0], label_value[:, 0], None, loss_scale)
+            loss_policy_pair, loss_value, _ = calculate_loss(network_output, label_policy[:, 0], label_value[:, 0], None, loss_scale)
+            if pct_batch is not None and "pct_feat" in network_output:
+                loss_policy_pct, pct_diag = calculate_pct_loss_and_diagnostics(
+                    base_net, network_output["pct_feat"], pct_batch, loss_scale, num_cells
+                )
+                loss_policy = loss_policy_pair + loss_policy_pct
+                add_training_info(training_info, 'loss_policy_pair', loss_policy_pair)
+                for pk, pv in pct_diag.items():
+                    add_training_info(training_info, pk, pv)
+            else:
+                loss_policy = loss_policy_pair
             loss = loss_policy + py.get_value_loss_scale() * loss_value
 
             # accumulate metrics as detached on-device scalars (synced once per display window)

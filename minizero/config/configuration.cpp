@@ -82,6 +82,7 @@ std::string nn_norm_type = "BN";
 std::string nn_block_type = "resnet";
 std::string nn_policy_head_type = "flat";
 int nn_policy_head_embed_dim = 32;
+int nn_pct_head_hidden_dim = 64;
 
 // environment parameters
 int env_board_size = 0;
@@ -96,6 +97,7 @@ int env_galcon_max_episode_steps = 100;
 float env_galcon_tick_seconds = 0.25f;
 float env_galcon_fleet_speed = 40.0f;
 float env_galcon_send_ratio = 0.5f;
+int env_galcon_num_send_pcts = 1;
 float env_galcon_min_send_ships = 1.0f;
 float env_galcon_home_distance_fraction = 0.8f;
 float env_galcon_neutral_min_cost = 0.0f;
@@ -200,6 +202,7 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("nn_block_type", nn_block_type, "residual block architecture: resnet, global_pool, or se", "Network");
     cl.addParameter("nn_policy_head_type", nn_policy_head_type, "policy head architecture: flat or factored_spatial", "Network");
     cl.addParameter("nn_policy_head_embed_dim", nn_policy_head_embed_dim, "embedding dim for factored_spatial policy head", "Network");
+    cl.addParameter("nn_pct_head_hidden_dim", nn_pct_head_hidden_dim, "hidden dim for conditional send-percentage policy head", "Network");
 
     // environment parameters
     cl.addParameter("env_board_size", env_board_size, "the size of board", "Environment");
@@ -223,7 +226,8 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("env_galcon_max_episode_steps", env_galcon_max_episode_steps, "maximum ticks per Galcon game", "Environment");
     cl.addParameter("env_galcon_tick_seconds", env_galcon_tick_seconds, "seconds per simulation tick", "Environment");
     cl.addParameter("env_galcon_fleet_speed", env_galcon_fleet_speed, "fleet travel speed in world units/sec", "Environment");
-    cl.addParameter("env_galcon_send_ratio", env_galcon_send_ratio, "fraction of planet ships launched per send", "Environment");
+    cl.addParameter("env_galcon_send_ratio", env_galcon_send_ratio, "fraction of planet ships launched per send (used when env_galcon_num_send_pcts=1)", "Environment");
+    cl.addParameter("env_galcon_num_send_pcts", env_galcon_num_send_pcts, "number of uniform send percentage increments (1 = fixed env_galcon_send_ratio; 20 = 5%..100% in 5% steps)", "Environment");
     cl.addParameter("env_galcon_min_send_ships", env_galcon_min_send_ships, "minimum ships required to launch a fleet", "Environment");
     cl.addParameter("env_galcon_home_distance_fraction", env_galcon_home_distance_fraction, "home planet distance fraction along map ellipse", "Environment");
     cl.addParameter("env_galcon_neutral_min_cost", env_galcon_neutral_min_cost, "minimum initial ships on neutral planets", "Environment");

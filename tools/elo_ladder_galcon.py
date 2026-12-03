@@ -49,7 +49,14 @@ from tools.benchmark_pool import (
     env_signature_slug,
     fit_1d_elo_against_fixed_rungs,
 )
-from tools.eval_galcon_bots import ArenaSimSpec, MiniZeroConsolePlayer, MiniZeroPolicyPlayer, _bot_pick_action
+from tools.eval_galcon_bots import (
+    ArenaSimSpec,
+    MiniZeroConsolePlayer,
+    MiniZeroPolicyPlayer,
+    _bot_pick_action,
+    action_id_to_token,
+    token_to_action_id,
+)
 from tools.galcon_behavior_metrics import (
     GalconBehaviorTracker,
     GalconMetricsConfig,
@@ -248,6 +255,7 @@ def _play_single_game(
         elif kind == "bot" and obj is not None and hasattr(obj, "reset"):
             obj.reset()
 
+    spec = sim_spec or ArenaSimSpec()
     rng = np.random.RandomState(rng_seed)
     while not env.is_terminal():
         cur = env.turn()
@@ -258,19 +266,26 @@ def _play_single_game(
             act_kind, act_obj, act_name = p2_kind, p2_obj, p2_name
             other_kind, other_obj = p1_kind, p1_obj
 
+        move_token: Optional[str] = None
         if act_kind == "console":
-            act_id = act_obj.genmove(cur)
+            move_token = act_obj.genmove_token(cur)
+            act_id = token_to_action_id(move_token, spec)
         elif act_kind == "policy":
             act_id = act_obj.pick_action(env)
         else:
-            act_id = _bot_pick_action(act_obj, act_name, env, cur, rng, sim_spec=sim_spec)
+            act_id = _bot_pick_action(act_obj, act_name, env, cur, rng, sim_spec=spec)
 
         if other_kind == "console" and other_obj is not None:
-            other_obj.play(cur, act_id)
+            if move_token is not None and other_obj.sim_spec.num_send_pcts != spec.num_send_pcts:
+                other_obj.play_token(cur, move_token)
+            elif other_obj.sim_spec.num_send_pcts != spec.num_send_pcts:
+                other_obj.play_token(cur, action_id_to_token(act_id, spec))
+            else:
+                other_obj.play(cur, act_id)
 
         if tracker is not None:
             tracker.before_action(env, cur, act_id)
-        assert env.act(act_id), f"Illegal action {act_id} by player {cur} ({act_name})"
+        assert env.act(act_id), f"Illegal action {act_id} (token={move_token}) by player {cur} ({act_name})"
         if tracker is not None:
             tracker.after_step(env)
 
@@ -699,6 +714,20 @@ class MiniZeroEloDaemon:
                 continue
             if "loss_policy" in row:
                 self.learner_tb.add_scalar("learner_iter/policy_loss_avg", row["loss_policy"], step)
+            if "loss_policy_pair" in row:
+                self.learner_tb.add_scalar("learner_iter/policy_pair_loss_avg", row["loss_policy_pair"], step)
+            if "loss_policy_pct" in row:
+                self.learner_tb.add_scalar("learner_iter/policy_pct_loss_avg", row["loss_policy_pct"], step)
+            if "policy_pct_entropy" in row:
+                self.learner_tb.add_scalar("learner_iter/policy_pct_entropy_avg", row["policy_pct_entropy"], step)
+            if "target_pct_entropy" in row:
+                self.learner_tb.add_scalar("learner_iter/target_pct_entropy_avg", row["target_pct_entropy"], step)
+            if "policy_mean_send_pct" in row:
+                self.learner_tb.add_scalar("learner_iter/policy_mean_send_pct_avg", row["policy_mean_send_pct"], step)
+            if "target_mean_send_pct" in row:
+                self.learner_tb.add_scalar("learner_iter/target_mean_send_pct_avg", row["target_mean_send_pct"], step)
+            if "accuracy_policy_pct" in row:
+                self.learner_tb.add_scalar("learner_iter/policy_pct_accuracy_avg", row["accuracy_policy_pct"], step)
             if "loss_value" in row:
                 self.learner_tb.add_scalar("learner_iter/value_loss_avg", row["loss_value"], step)
             if "loss_total" in row:
@@ -863,7 +892,7 @@ class MiniZeroEloDaemon:
             opp_kind, opp_obj = self._get_player("opp", opp_pt, cfg_path=opp_cfg, simulations=rung.simulations)
             res = play_paired_match(
                 self.env, seeds, cand_kind, cand_obj, candidate_id, opp_kind, opp_obj, rung.rung_id,
-                tracker=self._behavior_tracker,
+                tracker=self._behavior_tracker, sim_spec=self._sim_spec,
             )
         w, d, l = int(res["wins_a"]), int(res["draws"]), int(res["losses_a"])
         wr = (w + 0.5 * d) / max(1, w + d + l)

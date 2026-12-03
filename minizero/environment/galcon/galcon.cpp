@@ -80,12 +80,18 @@ GalconAction::GalconAction(const std::vector<std::string>& action_string_args)
         return;
     }
 
-    // Accept numeric action_id directly or formatted "S<sx>,<sy>-><dx>,<dy>" / "R<sx>,<sy>-><dx>,<dy>"
+    // Accept numeric action_id directly or formatted "S<sx>,<sy>-><dx>,<dy>[@<pct>]" / "R<sx>,<sy>-><dx>,<dy>"
     if ((tok[0] == 'S' || tok[0] == 's' || tok[0] == 'R' || tok[0] == 'r') && tok.find("->") != std::string::npos) {
         const bool is_redir = (tok[0] == 'R' || tok[0] == 'r');
         const size_t arrow = tok.find("->");
         const std::string src_part = tok.substr(1, arrow - 1);
-        const std::string dst_part = tok.substr(arrow + 2);
+        std::string dst_part = tok.substr(arrow + 2);
+        double pct_val = -1.0;
+        const size_t at_pos = dst_part.find('@');
+        if (at_pos != std::string::npos) {
+            pct_val = std::stod(dst_part.substr(at_pos + 1));
+            dst_part = dst_part.substr(0, at_pos);
+        }
         const size_t sc = src_part.find(',');
         const size_t dc = dst_part.find(',');
         assert(sc != std::string::npos && dc != std::string::npos);
@@ -99,7 +105,18 @@ GalconAction::GalconAction(const std::vector<std::string>& action_string_args)
         const int src_cell = sy * w + sx;
         const int dst_cell = dy * w + dx;
         const int pair_count = cells * cells;
-        action_id_ = (is_redir ? (pair_count + 1) : 1) + src_cell * cells + dst_cell;
+        const int num_pcts = std::max(1, config::env_galcon_num_send_pcts);
+        if (is_redir) {
+            action_id_ = 1 + num_pcts * pair_count + src_cell * cells + dst_cell;
+        } else if (num_pcts == 1) {
+            action_id_ = 1 + src_cell * cells + dst_cell;
+        } else {
+            int pct_idx = (pct_val >= 0.0)
+                              ? (static_cast<int>(std::llround(pct_val * static_cast<double>(num_pcts) / 100.0)) - 1)
+                              : (static_cast<int>(std::llround(static_cast<double>(config::env_galcon_send_ratio) * static_cast<double>(num_pcts))) - 1);
+            pct_idx = std::max(0, std::min(num_pcts - 1, pct_idx));
+            action_id_ = 1 + pct_idx * pair_count + src_cell * cells + dst_cell;
+        }
     } else {
         action_id_ = std::stoi(tok);
     }
@@ -112,20 +129,24 @@ std::string GalconAction::toConsoleString() const
     const int h = GalconEnv::computeGridHeight();
     const int cells = w * h;
     const int pair_count = cells * cells;
-    int offset = action_id_ - 1;
-    char prefix = 'S';
-    if (offset >= pair_count) {
-        prefix = 'R';
-        offset -= pair_count;
-    }
-    const int src_cell = offset / cells;
-    const int dst_cell = offset % cells;
+    const int num_pcts = std::max(1, config::env_galcon_num_send_pcts);
+    const int offset = action_id_ - 1;
+    const int layer = offset / pair_count;
+    const int rem = offset % pair_count;
+    const bool is_redir = (layer >= num_pcts);
+    const char prefix = is_redir ? 'R' : 'S';
+    const int src_cell = rem / cells;
+    const int dst_cell = rem % cells;
     const int sx = src_cell % w;
     const int sy = src_cell / w;
     const int dx = dst_cell % w;
     const int dy = dst_cell / w;
     std::ostringstream oss;
     oss << prefix << sx << "," << sy << "->" << dx << "," << dy;
+    if (!is_redir && num_pcts > 1) {
+        const int pct_int = static_cast<int>(std::llround(static_cast<double>(layer + 1) * 100.0 / static_cast<double>(num_pcts)));
+        oss << "@" << pct_int;
+    }
     return oss.str();
 }
 
@@ -161,6 +182,7 @@ void GalconEnv::initConfig()
     fleet_top_k_ = config::env_galcon_fleet_top_k;
     landing_bucket_mode_ = config::env_galcon_landing_buckets;
     enable_fleet_redirection_ = config::env_galcon_enable_fleet_redirection;
+    num_send_pcts_ = std::max(1, config::env_galcon_num_send_pcts);
 
     grid_square_size_ = static_cast<double>(config::env_galcon_grid_square_size);
     grid_max_x_ = static_cast<double>(config::env_galcon_grid_max_x);
@@ -183,7 +205,8 @@ void GalconEnv::initConfig()
     grid_height_ = computeValidatedGridCells(grid_max_y_, grid_square_size_, "env_galcon_grid_max_y");
     grid_cells_ = grid_width_ * grid_height_;
     pair_action_count_ = grid_cells_ * grid_cells_;
-    total_num_actions_ = enable_fleet_redirection_ ? (2 * pair_action_count_ + 1) : (pair_action_count_ + 1);
+    pair_policy_size_ = enable_fleet_redirection_ ? (2 * pair_action_count_ + 1) : (pair_action_count_ + 1);
+    total_num_actions_ = 1 + (num_send_pcts_ + (enable_fleet_redirection_ ? 1 : 0)) * pair_action_count_;
 
     if (landing_bucket_mode_ == 3) {
         bucket_lowers_ = {0.0, 1.0, 2.0};
@@ -221,10 +244,12 @@ GalconEnv::GalconEnv(const GalconEnv& other)
       fleet_top_k_(other.fleet_top_k_),
       landing_bucket_mode_(other.landing_bucket_mode_),
       enable_fleet_redirection_(other.enable_fleet_redirection_),
+      num_send_pcts_(other.num_send_pcts_),
       grid_width_(other.grid_width_),
       grid_height_(other.grid_height_),
       grid_cells_(other.grid_cells_),
       pair_action_count_(other.pair_action_count_),
+      pair_policy_size_(other.pair_policy_size_),
       total_num_actions_(other.total_num_actions_),
       obs_channels_(other.obs_channels_),
       grid_square_size_(other.grid_square_size_),
@@ -251,7 +276,8 @@ GalconEnv::GalconEnv(const GalconEnv& other)
       next_fleet_id_(other.next_fleet_id_),
       done_(other.done_),
       winner_(other.winner_),
-      legal_mask_(other.legal_mask_)
+      pair_legal_mask_(other.pair_legal_mask_),
+      cell_min_legal_pct_(other.cell_min_legal_pct_)
 {
 }
 
@@ -265,10 +291,12 @@ GalconEnv& GalconEnv::operator=(const GalconEnv& other)
     fleet_top_k_ = other.fleet_top_k_;
     landing_bucket_mode_ = other.landing_bucket_mode_;
     enable_fleet_redirection_ = other.enable_fleet_redirection_;
+    num_send_pcts_ = other.num_send_pcts_;
     grid_width_ = other.grid_width_;
     grid_height_ = other.grid_height_;
     grid_cells_ = other.grid_cells_;
     pair_action_count_ = other.pair_action_count_;
+    pair_policy_size_ = other.pair_policy_size_;
     total_num_actions_ = other.total_num_actions_;
     obs_channels_ = other.obs_channels_;
     grid_square_size_ = other.grid_square_size_;
@@ -304,7 +332,8 @@ GalconEnv& GalconEnv::operator=(const GalconEnv& other)
     next_fleet_id_ = other.next_fleet_id_;
     done_ = other.done_;
     winner_ = other.winner_;
-    legal_mask_ = other.legal_mask_;
+    pair_legal_mask_ = other.pair_legal_mask_;
+    cell_min_legal_pct_ = other.cell_min_legal_pct_;
     return *this;
 }
 
@@ -316,10 +345,12 @@ GalconEnv::GalconEnv(GalconEnv&& other) noexcept
       fleet_top_k_(other.fleet_top_k_),
       landing_bucket_mode_(other.landing_bucket_mode_),
       enable_fleet_redirection_(other.enable_fleet_redirection_),
+      num_send_pcts_(other.num_send_pcts_),
       grid_width_(other.grid_width_),
       grid_height_(other.grid_height_),
       grid_cells_(other.grid_cells_),
       pair_action_count_(other.pair_action_count_),
+      pair_policy_size_(other.pair_policy_size_),
       total_num_actions_(other.total_num_actions_),
       obs_channels_(other.obs_channels_),
       grid_square_size_(other.grid_square_size_),
@@ -346,7 +377,8 @@ GalconEnv::GalconEnv(GalconEnv&& other) noexcept
       next_fleet_id_(other.next_fleet_id_),
       done_(other.done_),
       winner_(other.winner_),
-      legal_mask_(std::move(other.legal_mask_))
+      pair_legal_mask_(std::move(other.pair_legal_mask_)),
+      cell_min_legal_pct_(std::move(other.cell_min_legal_pct_))
 {
     other.sim_state_ = nullptr;
 }
@@ -362,10 +394,12 @@ GalconEnv& GalconEnv::operator=(GalconEnv&& other) noexcept
     fleet_top_k_ = other.fleet_top_k_;
     landing_bucket_mode_ = other.landing_bucket_mode_;
     enable_fleet_redirection_ = other.enable_fleet_redirection_;
+    num_send_pcts_ = other.num_send_pcts_;
     grid_width_ = other.grid_width_;
     grid_height_ = other.grid_height_;
     grid_cells_ = other.grid_cells_;
     pair_action_count_ = other.pair_action_count_;
+    pair_policy_size_ = other.pair_policy_size_;
     total_num_actions_ = other.total_num_actions_;
     obs_channels_ = other.obs_channels_;
     grid_square_size_ = other.grid_square_size_;
@@ -393,7 +427,8 @@ GalconEnv& GalconEnv::operator=(GalconEnv&& other) noexcept
     next_fleet_id_ = other.next_fleet_id_;
     done_ = other.done_;
     winner_ = other.winner_;
-    legal_mask_ = std::move(other.legal_mask_);
+    pair_legal_mask_ = std::move(other.pair_legal_mask_);
+    cell_min_legal_pct_ = std::move(other.cell_min_legal_pct_);
     return *this;
 }
 
@@ -594,23 +629,44 @@ int32_t GalconEnv::findPlanetIdxAtCell(int32_t cell, int32_t owner_filter) const
     return -1;
 }
 
+void GalconEnv::applySendWithRatio(int32_t src_cell, int32_t dst_cell, int32_t cur_player, double ratio)
+{
+    const int32_t dst_idx = findPlanetIdxAtCell(dst_cell, -1);
+    if (dst_idx < 0) { return; }
+    const int32_t src_idx = findPlanetIdxAtCell(src_cell, cur_player);
+    if (src_idx < 0 || src_idx == dst_idx) { return; }
+
+    SimStateView view;
+    sim_get_state_view(sim_state_, &view);
+    const double ships = view.p_ships[src_idx];
+    if (ships <= 0.0) { return; }
+    const double clamped_ratio = std::max(0.0, std::min(1.0, ratio));
+    const double scaled = ships * clamped_ratio;
+    const double to_send = std::floor(ships < scaled ? ships : scaled);
+    if (to_send < min_send_ships_ || to_send <= 0.0) { return; }
+
+    const int32_t rc = sim_spawn_fleet_exact(
+        sim_state_, cur_player, src_idx, dst_idx, to_send, next_fleet_id_,
+        nullptr, nullptr, nullptr, nullptr);
+    if (rc == 0) { ++next_fleet_id_; }
+}
+
 void GalconEnv::applyAction(int action_id, int32_t cur_player)
 {
     if (action_id <= 0 || action_id >= total_num_actions_) { return; }
 
-    int offset = action_id - 1;
-    const bool is_redirect = (offset >= pair_action_count_);
-    if (is_redirect) {
-        if (!enable_fleet_redirection_) { return; }
-        offset -= pair_action_count_;
-    }
+    const int offset = action_id - 1;
+    const int layer = offset / pair_action_count_;
+    const int rem = offset % pair_action_count_;
+    const bool is_redirect = (layer >= num_send_pcts_);
+    if (is_redirect && !enable_fleet_redirection_) { return; }
 
-    const int32_t src_cell = offset / grid_cells_;
-    const int32_t dst_cell = offset % grid_cells_;
-    const int32_t dst_idx = findPlanetIdxAtCell(dst_cell, -1);
-    if (dst_idx < 0) { return; }
+    const int32_t src_cell = rem / grid_cells_;
+    const int32_t dst_cell = rem % grid_cells_;
 
     if (is_redirect) {
+        const int32_t dst_idx = findPlanetIdxAtCell(dst_cell, -1);
+        if (dst_idx < 0) { return; }
         SimStateView view;
         sim_get_state_view(sim_state_, &view);
         if (view.n_fleets <= 0) { return; }
@@ -628,22 +684,8 @@ void GalconEnv::applyAction(int action_id, int32_t cur_player)
         return;
     }
 
-    // Planet send action
-    const int32_t src_idx = findPlanetIdxAtCell(src_cell, cur_player);
-    if (src_idx < 0 || src_idx == dst_idx) { return; }
-
-    SimStateView view;
-    sim_get_state_view(sim_state_, &view);
-    const double ships = view.p_ships[src_idx];
-    if (ships <= 0.0) { return; }
-    const double scaled = ships * send_ratio_;
-    const double to_send = std::floor(ships < scaled ? ships : scaled);
-    if (to_send < min_send_ships_ || to_send <= 0.0) { return; }
-
-    const int32_t rc = sim_spawn_fleet_exact(
-        sim_state_, cur_player, src_idx, dst_idx, to_send, next_fleet_id_,
-        nullptr, nullptr, nullptr, nullptr);
-    if (rc == 0) { ++next_fleet_id_; }
+    // Planet send action with layer-specific percentage
+    applySendWithRatio(src_cell, dst_cell, cur_player, getSendRatioForPctIdx(layer));
 }
 
 void GalconEnv::updateTerminalState()
@@ -713,23 +755,50 @@ void GalconEnv::updateTerminalState()
 
 void GalconEnv::updateLegalMask()
 {
-    legal_mask_.assign(static_cast<size_t>(total_num_actions_), 0);
+    pair_legal_mask_.assign(static_cast<size_t>(pair_policy_size_), 0);
+    cell_min_legal_pct_.assign(static_cast<size_t>(grid_cells_), static_cast<int8_t>(-1));
     if (done_ || !sim_state_) { return; }
     const int32_t cur_player = (turn_ == Player::kPlayer1 ? 1 : 2);
+    // When num_send_pcts_ > 1, a (src, dst) pair is legal iff at least 100% can send >= min_send_ships_.
+    const double mask_ratio = (num_send_pcts_ > 1) ? 1.0 : send_ratio_;
     const int32_t rc = sim_encode_obs_and_mask(
         sim_state_, cur_player,
         grid_width_, grid_height_,
         grid_max_x_, grid_max_y_, grid_square_size_,
         fleet_top_k_,
         max_expected_ships_, max_expected_production_, max_fleet_radius_, max_expected_eta_,
-        send_ratio_, min_send_ships_,
+        mask_ratio, min_send_ships_,
         enable_fleet_redirection_ ? 1 : 0,
         static_cast<int32_t>(bucket_lowers_.size()),
         bucket_lowers_.data(), bucket_uppers_.data(),
         nullptr /* out_obs */,
-        legal_mask_.data());
+        pair_legal_mask_.data());
     assert(rc == 0);
     (void)rc;
+
+    SimStateView view;
+    sim_get_state_view(sim_state_, &view);
+    for (int32_t i = 0; i < view.n_planets; ++i) {
+        if (view.p_owner[i] != cur_player) { continue; }
+        const double ships = view.p_ships[i];
+        if (ships <= 0.0) { continue; }
+        int min_pct = -1;
+        for (int k = 0; k < num_send_pcts_; ++k) {
+            const double ratio = getSendRatioForPctIdx(k);
+            const double scaled = ships * ratio;
+            const double to_send = std::floor(ships < scaled ? ships : scaled);
+            if (to_send >= min_send_ships_ && to_send > 0.0) {
+                min_pct = k;
+                break;
+            }
+        }
+        if (min_pct >= 0) {
+            const int32_t cell = worldToCell(view.p_x[i], view.p_y[i]);
+            if (cell_min_legal_pct_[cell] < 0 || min_pct < cell_min_legal_pct_[cell]) {
+                cell_min_legal_pct_[cell] = static_cast<int8_t>(min_pct);
+            }
+        }
+    }
 }
 
 bool GalconEnv::act(const GalconAction& action)
@@ -751,13 +820,131 @@ bool GalconEnv::act(const GalconAction& action)
     return true;
 }
 
+bool GalconEnv::actWithExactSendRatio(Player player, int32_t src_cell, int32_t dst_cell, double ratio)
+{
+    if (done_ || player != turn_) { return false; }
+    if (src_cell < 0 || src_cell >= grid_cells_ || dst_cell < 0 || dst_cell >= grid_cells_) { return false; }
+    const int32_t cur_player = (player == Player::kPlayer1 ? 1 : 2);
+    const int32_t src_idx = findPlanetIdxAtCell(src_cell, cur_player);
+    const int32_t dst_idx = findPlanetIdxAtCell(dst_cell, -1);
+    if (src_idx < 0 || dst_idx < 0 || src_idx == dst_idx) { return false; }
+
+    SimStateView view;
+    sim_get_state_view(sim_state_, &view);
+    const double ships = view.p_ships[src_idx];
+    const double clamped_ratio = std::max(0.0, std::min(1.0, ratio));
+    const double scaled = ships * clamped_ratio;
+    const double to_send = std::floor(ships < scaled ? ships : scaled);
+    if (to_send < min_send_ships_ || to_send <= 0.0) { return false; }
+
+    int recorded_id = 1 + src_cell * grid_cells_ + dst_cell;
+    if (num_send_pcts_ > 1) {
+        int pct_idx = static_cast<int>(std::llround(clamped_ratio * static_cast<double>(num_send_pcts_))) - 1;
+        pct_idx = std::max(0, std::min(num_send_pcts_ - 1, pct_idx));
+        recorded_id = 1 + pct_idx * pair_action_count_ + src_cell * grid_cells_ + dst_cell;
+    }
+    actions_.emplace_back(recorded_id, player);
+    applySendWithRatio(src_cell, dst_cell, cur_player, clamped_ratio);
+
+    sim_step_ticks(sim_state_, 1);
+    ++step_count_;
+    updateTerminalState();
+
+    turn_ = getNextPlayer(player, kGalconNumPlayer);
+    updateLegalMask();
+    return true;
+}
+
+bool GalconEnv::act(const std::vector<std::string>& action_string_args)
+{
+    // Support exact-percentage opponent replay "play B S<sx>,<sy>-><dx>,<dy>@<pct>" even when
+    // this model uses num_send_pcts == 1 (e.g., frozen 50%-only model playing against 5%..100% model).
+    if (action_string_args.size() == 2 && action_string_args[0].size() == 1) {
+        const std::string& tok = action_string_args[1];
+        if ((tok[0] == 'S' || tok[0] == 's') && tok.find("->") != std::string::npos && tok.find('@') != std::string::npos) {
+            const Player player = charToPlayer(action_string_args[0][0]);
+            const size_t arrow = tok.find("->");
+            const std::string src_part = tok.substr(1, arrow - 1);
+            const std::string rest = tok.substr(arrow + 2);
+            const size_t at_pos = rest.find('@');
+            const std::string dst_part = rest.substr(0, at_pos);
+            const double pct_val = std::stod(rest.substr(at_pos + 1));
+            const size_t sc = src_part.find(',');
+            const size_t dc = dst_part.find(',');
+            if (sc != std::string::npos && dc != std::string::npos) {
+                const int sx = std::stoi(src_part.substr(0, sc));
+                const int sy = std::stoi(src_part.substr(sc + 1));
+                const int dx = std::stoi(dst_part.substr(0, dc));
+                const int dy = std::stoi(dst_part.substr(dc + 1));
+                const int32_t src_cell = sy * grid_width_ + sx;
+                const int32_t dst_cell = dy * grid_width_ + dx;
+                return actWithExactSendRatio(player, src_cell, dst_cell, pct_val / 100.0);
+            }
+        }
+    }
+    return act(GalconAction(action_string_args));
+}
+
+std::vector<int> GalconEnv::getLegalPairActions() const
+{
+    std::vector<int> legal;
+    if (done_) { return legal; }
+    legal.reserve(64);
+    for (int id = 0; id < pair_policy_size_; ++id) {
+        if (pair_legal_mask_[id]) { legal.push_back(id); }
+    }
+    return legal;
+}
+
+int GalconEnv::getMinLegalPctIdx(int src_cell) const
+{
+    if (src_cell < 0 || src_cell >= grid_cells_) { return -1; }
+    return static_cast<int>(cell_min_legal_pct_[src_cell]);
+}
+
+int GalconEnv::getRotatePairAction(int pair_action_id, utils::Rotation rotation) const
+{
+    assert(pair_action_id >= 0 && pair_action_id < pair_policy_size_);
+    if (pair_action_id == 0) { return 0; }
+    const int offset = pair_action_id - 1;
+    const int layer = offset / pair_action_count_;
+    const int rem = offset % pair_action_count_;
+    const int src = rem / grid_cells_;
+    const int dst = rem % grid_cells_;
+    const int rot_src = getRotatePosition(src, rotation);
+    const int rot_dst = getRotatePosition(dst, rotation);
+    return 1 + layer * pair_action_count_ + rot_src * grid_cells_ + rot_dst;
+}
+
 std::vector<GalconAction> GalconEnv::getLegalActions() const
 {
     std::vector<GalconAction> legal;
     if (done_) { return legal; }
-    legal.reserve(64);
-    for (int id = 0; id < total_num_actions_; ++id) {
-        if (legal_mask_[id]) { legal.emplace_back(id, turn_); }
+    if (num_send_pcts_ == 1) {
+        legal.reserve(64);
+        for (int id = 0; id < pair_policy_size_; ++id) {
+            if (pair_legal_mask_[id]) { legal.emplace_back(id, turn_); }
+        }
+        return legal;
+    }
+
+    legal.reserve(static_cast<size_t>(num_send_pcts_) * 32 + 16);
+    if (pair_legal_mask_[0]) { legal.emplace_back(0, turn_); }
+    for (int rem = 0; rem < pair_action_count_; ++rem) {
+        if (!pair_legal_mask_[1 + rem]) { continue; }
+        const int src_cell = rem / grid_cells_;
+        const int min_pct = static_cast<int>(cell_min_legal_pct_[src_cell]);
+        if (min_pct < 0) { continue; }
+        for (int k = min_pct; k < num_send_pcts_; ++k) {
+            legal.emplace_back(1 + k * pair_action_count_ + rem, turn_);
+        }
+    }
+    if (enable_fleet_redirection_) {
+        for (int rem = 0; rem < pair_action_count_; ++rem) {
+            if (pair_legal_mask_[1 + pair_action_count_ + rem]) {
+                legal.emplace_back(1 + num_send_pcts_ * pair_action_count_ + rem, turn_);
+            }
+        }
     }
     return legal;
 }
@@ -768,7 +955,20 @@ bool GalconEnv::isLegalAction(const GalconAction& action) const
     if (action.getPlayer() != turn_) { return false; }
     const int id = action.getActionID();
     if (id < 0 || id >= total_num_actions_) { return false; }
-    return legal_mask_[id] != 0;
+    if (id == 0) { return pair_legal_mask_[0] != 0; }
+    const int offset = id - 1;
+    const int layer = offset / pair_action_count_;
+    const int rem = offset % pair_action_count_;
+    if (layer < num_send_pcts_) {
+        if (!pair_legal_mask_[1 + rem]) { return false; }
+        const int src_cell = rem / grid_cells_;
+        const int min_pct = static_cast<int>(cell_min_legal_pct_[src_cell]);
+        return (min_pct >= 0 && layer >= min_pct);
+    }
+    if (enable_fleet_redirection_ && layer == num_send_pcts_) {
+        return pair_legal_mask_[1 + pair_action_count_ + rem] != 0;
+    }
+    return false;
 }
 
 float GalconEnv::getEvalScore(bool is_resign) const
@@ -995,7 +1195,7 @@ std::vector<float> GalconEnv::getActionFeatures(const GalconAction& action, util
         const int rem = offset % pair_action_count_;
         const int src = rem / grid_cells_;
         const int dst = rem % grid_cells_;
-        const int ch_base = layer * 2;
+        const int ch_base = (layer >= num_send_pcts_) ? 2 : 0;
         if (ch_base + 1 < n_ch) {
             feat[ch_base * grid_cells_ + src] = 1.0f;
             feat[(ch_base + 1) * grid_cells_ + dst] = 1.0f;
@@ -1080,6 +1280,7 @@ std::vector<float> GalconEnvLoader::getActionFeatures(const int pos, utils::Rota
     const int h = GalconEnv::computeGridHeight();
     const int cells = w * h;
     const int pair_count = cells * cells;
+    const int num_pcts = std::max(1, config::env_galcon_num_send_pcts);
     const int n_ch = config::env_galcon_enable_fleet_redirection ? 4 : 2;
     std::vector<float> feat(static_cast<size_t>(n_ch) * static_cast<size_t>(cells), 0.0f);
     if (pos < static_cast<int>(action_pairs_.size())) {
@@ -1090,7 +1291,7 @@ std::vector<float> GalconEnvLoader::getActionFeatures(const int pos, utils::Rota
             const int rem = offset % pair_count;
             const int src = rem / cells;
             const int dst = rem % cells;
-            const int ch_base = layer * 2;
+            const int ch_base = (layer >= num_pcts) ? 2 : 0;
             if (ch_base + 1 < n_ch) {
                 feat[ch_base * cells + src] = 1.0f;
                 feat[(ch_base + 1) * cells + dst] = 1.0f;
@@ -1104,7 +1305,43 @@ int GalconEnvLoader::getPolicySize() const
 {
     const int cells = GalconEnv::computeGridWidth() * GalconEnv::computeGridHeight();
     const int pair_count = cells * cells;
+    const int num_pcts = std::max(1, config::env_galcon_num_send_pcts);
+    return 1 + (num_pcts + (config::env_galcon_enable_fleet_redirection ? 1 : 0)) * pair_count;
+}
+
+int GalconEnvLoader::getPairPolicySize() const
+{
+    const int cells = GalconEnv::computeGridWidth() * GalconEnv::computeGridHeight();
+    const int pair_count = cells * cells;
     return config::env_galcon_enable_fleet_redirection ? (2 * pair_count + 1) : (pair_count + 1);
+}
+
+void GalconEnvLoader::getSparsePolicy(const int pos, utils::Rotation rotation, std::vector<std::pair<int, float>>& out_entries) const
+{
+    out_entries.clear();
+    if (pos >= static_cast<int>(action_pairs_.size())) { return; }
+    const auto it = action_pairs_[pos].second.find("P");
+    const std::string policy_distribution = (it != action_pairs_[pos].second.end()) ? it->second : "";
+    if (policy_distribution.empty()) {
+        out_entries.emplace_back(getRotateAction(action_pairs_[pos].first.getActionID(), rotation), 1.0f);
+        return;
+    }
+    std::string tmp;
+    float total = 0.0f;
+    std::istringstream iss(policy_distribution);
+    while (std::getline(iss, tmp, ',')) {
+        const size_t colon = tmp.find(':');
+        if (colon == std::string::npos) { continue; }
+        const int rot_action = getRotateAction(std::stoi(tmp.substr(0, colon)), rotation);
+        const float count = std::stof(tmp.substr(colon + 1));
+        if (count <= 0.0f) { continue; }
+        out_entries.emplace_back(rot_action, count);
+        total += count;
+    }
+    if (total > 0.0f) {
+        const float inv = 1.0f / total;
+        for (auto& kv : out_entries) { kv.second *= inv; }
+    }
 }
 
 int GalconEnvLoader::getRotatePosition(int position, utils::Rotation rotation) const

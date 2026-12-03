@@ -35,6 +35,7 @@ class GalconMetricsConfig:
     grid_max_x: float = 100.0
     grid_max_y: float = 100.0
     send_ratio: float = 0.5
+    num_send_pcts: int = 1
     min_send_ships: float = 1.0
     enable_fleet_redirection: bool = False
 
@@ -56,9 +57,8 @@ class GalconMetricsConfig:
 
     @property
     def total_num_actions(self) -> int:
-        if self.enable_fleet_redirection:
-            return 2 * self.pair_action_count + 1
-        return self.pair_action_count + 1
+        layers = max(1, self.num_send_pcts) + (1 if self.enable_fleet_redirection else 0)
+        return layers * self.pair_action_count + 1
 
     @classmethod
     def from_cfg_file(cls, cfg_path: Optional[Path]) -> "GalconMetricsConfig":
@@ -90,6 +90,7 @@ class GalconMetricsConfig:
             grid_max_x=_float("env_galcon_grid_max_x", 100.0),
             grid_max_y=_float("env_galcon_grid_max_y", 100.0),
             send_ratio=_float("env_galcon_send_ratio", 0.5),
+            num_send_pcts=max(1, _int("env_galcon_num_send_pcts", 1)),
             min_send_ships=_float("env_galcon_min_send_ships", 1.0),
             enable_fleet_redirection=_bool("env_galcon_enable_fleet_redirection", False),
         )
@@ -236,15 +237,16 @@ class GalconBehaviorTracker:
 
         offset = act - 1
         pair_count = self.cfg.pair_action_count
-        is_redirect = offset >= pair_count
-        if is_redirect:
-            if not self.cfg.enable_fleet_redirection:
-                return
-            offset -= pair_count
+        num_pcts = max(1, self.cfg.num_send_pcts)
+        layer = offset // pair_count
+        rem = offset % pair_count
+        is_redirect = layer >= num_pcts
+        if is_redirect and not self.cfg.enable_fleet_redirection:
+            return
 
         cells = self.cfg.grid_cells
-        src_cell = offset // cells
-        dst_cell = offset % cells
+        src_cell = rem // cells
+        dst_cell = rem % cells
 
         planets = env.get_planets()
         target = None
@@ -288,7 +290,8 @@ class GalconBehaviorTracker:
         src_ships = float(source["ships"])
         if src_ships <= 0.0:
             return
-        scaled = src_ships * self.cfg.send_ratio
+        send_ratio = self.cfg.send_ratio if num_pcts <= 1 else (layer + 1) / float(num_pcts)
+        scaled = src_ships * send_ratio
         ships_to_send = float(math.floor(src_ships if src_ships < scaled else scaled))
         if ships_to_send < self.cfg.min_send_ships or ships_to_send <= 0.0:
             return

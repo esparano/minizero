@@ -4,7 +4,10 @@
 #include "network.h"
 #include "utils.h"
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -16,6 +19,7 @@ namespace minizero::network {
 struct AlphaZeroBatchBuffers {
     torch::Tensor policy;
     torch::Tensor policy_logits;
+    torch::Tensor pct_feat;
 };
 
 class AlphaZeroNetworkOutput : public NetworkOutput {
@@ -23,6 +27,7 @@ public:
     float value_;
     FloatView policy_;
     FloatView policy_logits_;
+    FloatView pct_feat_;
     std::shared_ptr<AlphaZeroBatchBuffers> batch_buffers_;
 
     AlphaZeroNetworkOutput(int policy_size)
@@ -37,10 +42,12 @@ public:
     AlphaZeroNetworkOutput(float value,
                            FloatView policy,
                            FloatView policy_logits,
-                           std::shared_ptr<AlphaZeroBatchBuffers> batch_buffers)
+                           std::shared_ptr<AlphaZeroBatchBuffers> batch_buffers,
+                           FloatView pct_feat = FloatView())
         : value_(value),
           policy_(policy),
           policy_logits_(policy_logits),
+          pct_feat_(pct_feat),
           batch_buffers_(std::move(batch_buffers))
     {
     }
@@ -56,6 +63,10 @@ public:
     {
         feature_size_ = 0;
         input_capacity_ = 0;
+        num_send_pcts_ = 1;
+        pair_action_size_ = 0;
+        pct_feat_channels_ = 0;
+        pct_hidden_dim_ = 0;
         clear();
     }
 
@@ -66,7 +77,130 @@ public:
         feature_size_ = getNumInputChannels() * getInputChannelHeight() * getInputChannelWidth();
         input_capacity_ = std::max(64, std::min(kReserved_batch_size, config::zero_num_parallel_games + 16));
         input_buffer_.resize(static_cast<size_t>(input_capacity_) * static_cast<size_t>(feature_size_));
+
+        num_send_pcts_ = 1;
+        pair_action_size_ = getActionSize();
+        pct_feat_channels_ = 0;
+        pct_hidden_dim_ = 0;
+        pct_src_w_.clear();
+        pct_dst_w_.clear();
+        pct_glob_w_.clear();
+        pct_glob_b_.clear();
+        pct_rel_embed_.clear();
+        pct_out_w_.clear();
+        pct_out_b_.clear();
+
+        if (network_.find_method("get_num_send_pcts")) {
+            std::vector<torch::jit::IValue> dummy;
+            num_send_pcts_ = std::max(1, static_cast<int>(network_.get_method("get_num_send_pcts")(dummy).toInt()));
+            if (network_.find_method("get_pair_action_size")) {
+                pair_action_size_ = static_cast<int>(network_.get_method("get_pair_action_size")(dummy).toInt());
+            }
+            if (num_send_pcts_ > 1) {
+                auto copy_vec = [](const torch::Tensor& t, std::vector<float>& dst) {
+                    torch::Tensor c = t.to(at::kCPU).to(torch::kFloat32).contiguous();
+                    dst.assign(c.data_ptr<float>(), c.data_ptr<float>() + c.numel());
+                };
+                auto wdict = network_.get_method("get_pct_head_weights")(dummy).toGenericDict();
+                torch::Tensor src_w = wdict.at("src_w").toTensor();
+                pct_hidden_dim_ = static_cast<int>(src_w.size(0));
+                pct_feat_channels_ = static_cast<int>(src_w.size(1));
+                copy_vec(src_w, pct_src_w_);
+                copy_vec(wdict.at("dst_w").toTensor(), pct_dst_w_);
+                copy_vec(wdict.at("glob_w").toTensor(), pct_glob_w_);
+                copy_vec(wdict.at("glob_b").toTensor(), pct_glob_b_);
+                copy_vec(wdict.at("rel_embed").toTensor(), pct_rel_embed_);
+                copy_vec(wdict.at("out_w").toTensor(), pct_out_w_);
+                copy_vec(wdict.at("out_b").toTensor(), pct_out_b_);
+            }
+        }
         clear();
+    }
+
+    inline bool hasPctHead() const { return num_send_pcts_ > 1; }
+    inline int getNumSendPcts() const { return num_send_pcts_; }
+    inline int getPairActionSize() const { return (num_send_pcts_ > 1) ? pair_action_size_ : getActionSize(); }
+    inline int getPctFeatChannels() const { return pct_feat_channels_; }
+    inline int getPctHiddenDim() const { return pct_hidden_dim_; }
+
+    void computePctGlobalProj(FloatView pct_feat, std::vector<float>& out_glob_proj) const
+    {
+        const int c_p = pct_feat_channels_;
+        const int h_dim = pct_hidden_dim_;
+        const int n_cells = getHiddenChannelHeight() * getHiddenChannelWidth();
+        assert(static_cast<int>(pct_feat.size()) == c_p * n_cells);
+
+        std::vector<float> g(static_cast<size_t>(2 * c_p), 0.0f);
+        const float inv_n = 1.0f / static_cast<float>(n_cells);
+        for (int c = 0; c < c_p; ++c) {
+            const float* plane = pct_feat.data() + static_cast<size_t>(c) * static_cast<size_t>(n_cells);
+            float sum = 0.0f;
+            float mx = -std::numeric_limits<float>::infinity();
+            for (int i = 0; i < n_cells; ++i) {
+                const float v = plane[i];
+                sum += v;
+                if (v > mx) { mx = v; }
+            }
+            g[c] = sum * inv_n;
+            g[c_p + c] = mx;
+        }
+
+        out_glob_proj.resize(static_cast<size_t>(h_dim));
+        const int g_dim = 2 * c_p;
+        for (int j = 0; j < h_dim; ++j) {
+            const float* wrow = pct_glob_w_.data() + static_cast<size_t>(j) * static_cast<size_t>(g_dim);
+            float acc = pct_glob_b_[j];
+            for (int k = 0; k < g_dim; ++k) { acc += wrow[k] * g[k]; }
+            out_glob_proj[j] = acc;
+        }
+    }
+
+    void evalPctLogits(FloatView pct_feat,
+                       const std::vector<float>& glob_proj,
+                       int rot_src_cell,
+                       int rot_dst_cell,
+                       std::vector<float>& out_logits) const
+    {
+        const int c_p = pct_feat_channels_;
+        const int h_dim = pct_hidden_dim_;
+        const int grid_h = getHiddenChannelHeight();
+        const int grid_w = getHiddenChannelWidth();
+        const int n_cells = grid_h * grid_w;
+        const int num_pcts = num_send_pcts_;
+
+        const int dy = std::abs((rot_src_cell / grid_w) - (rot_dst_cell / grid_w));
+        const int dx = std::abs((rot_src_cell % grid_w) - (rot_dst_cell % grid_w));
+        const int rel_off = dy * grid_w + dx;
+
+        // Small stack/thread-local style scratch on stack for typical C_p<=64, H<=128
+        float p_src[128];
+        float p_dst[128];
+        float hidden[256];
+        assert(c_p <= 128 && h_dim <= 256);
+        const float* base_ptr = pct_feat.data();
+        for (int c = 0; c < c_p; ++c) {
+            const float* plane = base_ptr + static_cast<size_t>(c) * static_cast<size_t>(n_cells);
+            p_src[c] = plane[rot_src_cell];
+            p_dst[c] = plane[rot_dst_cell];
+        }
+
+        for (int j = 0; j < h_dim; ++j) {
+            const float* sw = pct_src_w_.data() + static_cast<size_t>(j) * static_cast<size_t>(c_p);
+            const float* dw = pct_dst_w_.data() + static_cast<size_t>(j) * static_cast<size_t>(c_p);
+            float acc = glob_proj[j] + pct_rel_embed_[static_cast<size_t>(j) * static_cast<size_t>(n_cells) + static_cast<size_t>(rel_off)];
+            for (int c = 0; c < c_p; ++c) {
+                acc += sw[c] * p_src[c] + dw[c] * p_dst[c];
+            }
+            hidden[j] = (acc > 0.0f) ? acc : 0.0f;
+        }
+
+        out_logits.resize(static_cast<size_t>(num_pcts));
+        for (int p = 0; p < num_pcts; ++p) {
+            const float* ow = pct_out_w_.data() + static_cast<size_t>(p) * static_cast<size_t>(h_dim);
+            float acc = pct_out_b_[p];
+            for (int j = 0; j < h_dim; ++j) { acc += ow[j] * hidden[j]; }
+            out_logits[p] = acc;
+        }
     }
 
     std::string toString() const override
@@ -126,16 +260,25 @@ public:
         auto forward_result = network_.forward(std::vector<torch::jit::IValue>{batch_input}).toGenericDict();
 
         auto buffers = std::make_shared<AlphaZeroBatchBuffers>();
+        const int policy_size = getPairActionSize();
         if (need_policy) {
             buffers->policy = forward_result.at("policy").toTensor().to(at::kCPU).contiguous();
-            assert(buffers->policy.numel() == batch_size_ * getActionSize());
+            assert(buffers->policy.numel() == batch_size_ * policy_size);
         }
         buffers->policy_logits = forward_result.at("policy_logit").toTensor().to(at::kCPU).contiguous();
         auto value_output = forward_result.at("value").toTensor().to(at::kCPU).contiguous();
-        assert(buffers->policy_logits.numel() == batch_size_ * getActionSize());
+        assert(buffers->policy_logits.numel() == batch_size_ * policy_size);
         assert(value_output.numel() == batch_size_ * getDiscreteValueSize());
 
-        const int policy_size = getActionSize();
+        const float* pct_feat_ptr = nullptr;
+        size_t pct_feat_stride = 0;
+        if (hasPctHead()) {
+            buffers->pct_feat = forward_result.at("pct_feat").toTensor().to(at::kCPU).contiguous();
+            pct_feat_stride = static_cast<size_t>(pct_feat_channels_) * static_cast<size_t>(getHiddenChannelHeight()) * static_cast<size_t>(getHiddenChannelWidth());
+            assert(buffers->pct_feat.numel() == static_cast<int64_t>(batch_size_) * static_cast<int64_t>(pct_feat_stride));
+            pct_feat_ptr = buffers->pct_feat.data_ptr<float>();
+        }
+
         const int discrete_value_size = getDiscreteValueSize();
         const float* policy_ptr = need_policy ? buffers->policy.data_ptr<float>() : nullptr;
         const float* logits_ptr = buffers->policy_logits.data_ptr<float>();
@@ -158,7 +301,10 @@ public:
                                         ? FloatView(policy_ptr + static_cast<size_t>(i) * static_cast<size_t>(policy_size), static_cast<size_t>(policy_size))
                                         : FloatView();
             FloatView logits_view(logits_ptr + static_cast<size_t>(i) * static_cast<size_t>(policy_size), static_cast<size_t>(policy_size));
-            network_outputs.emplace_back(std::make_shared<AlphaZeroNetworkOutput>(val, policy_view, logits_view, buffers));
+            FloatView pct_view = pct_feat_ptr
+                                     ? FloatView(pct_feat_ptr + static_cast<size_t>(i) * pct_feat_stride, pct_feat_stride)
+                                     : FloatView();
+            network_outputs.emplace_back(std::make_shared<AlphaZeroNetworkOutput>(val, policy_view, logits_view, buffers, pct_view));
         }
 
         clear();
@@ -177,6 +323,17 @@ protected:
     int batch_size_;
     int feature_size_;
     int input_capacity_;
+    int num_send_pcts_;
+    int pair_action_size_;
+    int pct_feat_channels_;
+    int pct_hidden_dim_;
+    std::vector<float> pct_src_w_;
+    std::vector<float> pct_dst_w_;
+    std::vector<float> pct_glob_w_;
+    std::vector<float> pct_glob_b_;
+    std::vector<float> pct_rel_embed_;
+    std::vector<float> pct_out_w_;
+    std::vector<float> pct_out_b_;
     std::mutex mutex_;
     std::vector<float> input_buffer_;
     std::vector<torch::Tensor> overflow_inputs_;
