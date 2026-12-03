@@ -58,14 +58,14 @@ def _cell_of(x: float, y: float, grid_w: int = 8, grid_h: int = 8, max_x: float 
     return gy * grid_w + gx
 
 
-def _build_arena_sim(env: mz_py.Environment) -> GalconSim:
+def _build_arena_sim(env: mz_py.Environment, max_x: float = 100.0, max_y: float = 100.0) -> GalconSim:
     planets = [
         ArenaPlanet(
             id=int(p["id"]),
             owner=int(p["owner"]),
             ships=float(p["ships"]),
-            x=float(p["x"]),
-            y=float(p["y"]),
+            x=float(p["x"]) + max_x,
+            y=float(p["y"]) + max_y,
             production=float(p["production"]),
             radius=float(p["radius"]),
         )
@@ -76,8 +76,8 @@ def _build_arena_sim(env: mz_py.Environment) -> GalconSim:
             id=int(f["id"]),
             owner=int(f["owner"]),
             ships=float(f["ships"]),
-            x=float(f["x"]),
-            y=float(f["y"]),
+            x=float(f["x"]) + max_x,
+            y=float(f["y"]) + max_y,
             source=int(f["source"]),
             target=int(f["target_id"]),
             radius=float(f["radius"]),
@@ -88,12 +88,12 @@ def _build_arena_sim(env: mz_py.Environment) -> GalconSim:
     return GalconSim(
         planets,
         fleets,
-        width=200.0,
-        height=200.0,
+        width=2.0 * max_x,
+        height=2.0 * max_y,
         fleet_speed=40.0,
         tick_dt=0.25,
         max_ticks=100,
-        tick=env.step_count(),
+        tick=env.step_count() // 2,
         allow_redirect=False,
         physics_substeps=5,
         use_cpp=False,
@@ -110,7 +110,9 @@ def _bot_pick_action(bot, bot_name: str, env: mz_py.Environment, player: int, rn
         non_pass = [a for a in legal if a > 0]
         return int(non_pass[rng.randint(len(non_pass))]) if non_pass else 0
 
-    sim = _build_arena_sim(env)
+    max_x = 100.0
+    max_y = 100.0
+    sim = _build_arena_sim(env, max_x=max_x, max_y=max_y)
     orders = bot.act(sim, player)
     if not orders:
         return 0
@@ -122,8 +124,8 @@ def _bot_pick_action(bot, bot_name: str, env: mz_py.Environment, player: int, rn
             dst_p = sim.planets.get(order.dst_id)
             if src_p is None or dst_p is None:
                 continue
-            src_cell = _cell_of(src_p.x, src_p.y)
-            dst_cell = _cell_of(dst_p.x, dst_p.y)
+            src_cell = _cell_of(src_p.x - max_x, src_p.y - max_y, max_x=max_x, max_y=max_y)
+            dst_cell = _cell_of(dst_p.x - max_x, dst_p.y - max_y, max_x=max_x, max_y=max_y)
             act_id = 1 + src_cell * 64 + dst_cell
             if act_id in legal_set:
                 return act_id

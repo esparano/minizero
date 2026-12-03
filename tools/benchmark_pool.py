@@ -101,8 +101,26 @@ def env_signature_slug(sig: Dict[str, object]) -> str:
     return slug
 
 
+def find_canonical_arena_ladder_for_cfg(cfg_path: Path) -> Optional[Path]:
+    """Return the exact ruleset-matched canonical ``galcon-bot-arena`` ladder JSON, or None."""
+    try:
+        from galcon_bot_arena.ladders import find_ladder_for_config, sim_config_from_minizero_cfg
+    except Exception:
+        return None
+    return find_ladder_for_config(sim_config_from_minizero_cfg(cfg_path))
+
+
 def default_pool_path_for_cfg(cfg_path: Path, pool_root: Path = DEFAULT_BENCHMARK_POOL_DIR) -> Path:
-    """Return the canonical benchmark_pool.json path keyed by the cfg's Galcon ruleset."""
+    """Return the canonical ladder / benchmark pool JSON path keyed by the cfg's Galcon ruleset.
+
+    Always prefers ``galcon-bot-arena/ladders/`` as the single non-overridable source of truth
+    when using the default pool root, falling back to ``pool_root/<slug>/benchmark_pool.json``
+    only when no canonical arena ladder exists or an explicit custom ``pool_root`` is passed.
+    """
+    if Path(pool_root).resolve() == DEFAULT_BENCHMARK_POOL_DIR.resolve():
+        arena_ladder = find_canonical_arena_ladder_for_cfg(cfg_path)
+        if arena_ladder is not None:
+            return arena_ladder
     sig = env_signature_from_cfg(cfg_path)
     return (pool_root / env_signature_slug(sig) / "benchmark_pool.json").resolve()
 
@@ -215,6 +233,8 @@ class FrozenBenchmarkPool:
         description: str = "",
         version: int = 1,
         env_signature: Optional[Dict[str, object]] = None,
+        arena_sim_config: Optional[Dict[str, object]] = None,
+        is_canonical_arena_ladder: bool = False,
     ) -> None:
         self.pool_path = pool_path.resolve()
         self.pool_dir = self.pool_path.parent
@@ -227,9 +247,29 @@ class FrozenBenchmarkPool:
         self.version = int(version)
         self.env_signature: Optional[Dict[str, object]] = dict(env_signature) if env_signature is not None else None
         self.env_slug: Optional[str] = env_signature_slug(self.env_signature) if self.env_signature is not None else None
+        self.arena_sim_config: Optional[Dict[str, object]] = (
+            dict(arena_sim_config) if arena_sim_config is not None else None
+        )
+        self.is_canonical_arena_ladder: bool = bool(is_canonical_arena_ladder)
 
     def validate_compatible(self, cfg_path: Path) -> None:
         """Verify that a run's .cfg matches this pool's Galcon ruleset (redirect, planets, grid, ticks)."""
+        if self.arena_sim_config is not None:
+            from galcon_bot_arena.ladders import normalize_sim_config, sim_config_from_minizero_cfg
+
+            expected_cfg = normalize_sim_config(self.arena_sim_config)
+            run_cfg = sim_config_from_minizero_cfg(cfg_path)
+            mismatches = [
+                f"{k}: arena={expected_cfg[k]!r} vs run={run_cfg[k]!r}"
+                for k in expected_cfg
+                if expected_cfg[k] != run_cfg.get(k)
+            ]
+            if mismatches:
+                raise ValueError(
+                    f"Canonical galcon-bot-arena ladder '{self.pool_path}' is incompatible with "
+                    f"run config '{cfg_path}': " + "; ".join(mismatches)
+                )
+            return
         if self.env_signature is None:
             return
         run_sig = env_signature_from_cfg(cfg_path)
@@ -243,7 +283,7 @@ class FrozenBenchmarkPool:
                 f"Benchmark pool '{self.pool_path}' (env={self.env_slug}) is incompatible with "
                 f"run config '{cfg_path}' (env={env_signature_slug(run_sig)}): "
                 + "; ".join(mismatches)
-                + ". Use a ruleset-matched pool or create one via 'tools/benchmark_pool.py init-bots --cfg <cfg>'."
+                + ". Use a ruleset-matched canonical galcon-bot-arena ladder."
             )
 
     @property
@@ -369,6 +409,12 @@ class FrozenBenchmarkPool:
         }
 
     def save(self, path: Optional[Path] = None) -> Path:
+        if self.is_canonical_arena_ladder and (path is None or Path(path).resolve() == self.pool_path):
+            raise RuntimeError(
+                f"Refusing to overwrite canonical galcon-bot-arena ladder '{self.pool_path}'. "
+                "Bot ratings are owned strictly by galcon-bot-arena; register external neural "
+                "checkpoints via galcon_bot_arena.ladders.register_external_checkpoint()."
+            )
         target = (path or self.pool_path).resolve()
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_suffix(".json.tmp")
@@ -380,6 +426,39 @@ class FrozenBenchmarkPool:
     def load(cls, path: Path) -> "FrozenBenchmarkPool":
         p = path.resolve()
         data = json.loads(p.read_text())
+        if isinstance(data, dict) and (
+            data.get("schema") == "galcon_bot_arena_ladder_v1" or ("ladder" in data and "rungs" not in data)
+        ):
+            from galcon_bot_arena.ladders import load_canonical_ladder
+
+            canon = load_canonical_ladder(p)
+            rungs = [
+                BenchmarkRung(
+                    rung_id=r.player_id,
+                    kind=r.kind,
+                    elo=round(float(r.elo), 2),
+                    elo_std=round(float(r.elo_std), 2) if math.isfinite(r.elo_std) else 0.0,
+                    bot_type=r.bot_type,
+                    model_path=r.model_path,
+                    cfg_path=r.config_path,
+                    simulations=int(r.simulations),
+                    notes=r.notes or r.version,
+                )
+                for r in canon.rungs
+                if r.active and r.kind in ("bot", "minizero")
+            ]
+            return cls(
+                pool_path=p,
+                rungs=rungs,
+                anchor_id=canon.anchor_id,
+                anchor_elo=canon.anchor_elo,
+                eval_seed_base=800000,
+                description=f"Canonical galcon-bot-arena ladder ({p.name})",
+                version=1,
+                env_signature=None,
+                arena_sim_config=canon.sim_config,
+                is_canonical_arena_ladder=True,
+            )
         rungs = [BenchmarkRung(**r) for r in data["rungs"]]
         return cls(
             pool_path=p,
@@ -691,6 +770,12 @@ def sync_arena_bots(
 
     pool = FrozenBenchmarkPool.load(pool_path)
     pool.validate_compatible(cfg_path)
+    if pool.is_canonical_arena_ladder:
+        raise RuntimeError(
+            f"'{pool_path}' is a canonical galcon-bot-arena ladder. Arena bots and their Elo "
+            "ratings are inherited read-only from galcon-bot-arena and must NEVER be re-calibrated "
+            "or overridden by MiniZero. Update bots via 'python -m galcon_bot_arena ladder calibrate'."
+        )
     target_bots = resolve_arena_bots(bots)
     missing = [b for b in target_bots if f"bot:{b}" not in pool.rung_map]
     if not missing:
@@ -910,6 +995,34 @@ def add_calibrated_rung(
     elo, elo_std = fit_1d_elo_against_fixed_rungs(bt_inputs)
     print(f"Calibrated {rung_id}: Elo={elo:.1f} ± {elo_std:.1f} ({time.time() - t0:.1f}s)", flush=True)
 
+    note_text = notes or f"Calibrated against {[o.rung_id for o in opps]} ({games_per_opponent}g/opp)"
+    if pool.is_canonical_arena_ladder:
+        from galcon_bot_arena.ladders import register_external_checkpoint
+
+        reg = register_external_checkpoint(
+            pool.pool_path,
+            player_id=rung_id,
+            kind="minizero",
+            elo=elo,
+            elo_std=elo_std,
+            model_path=model_pt,
+            config_path=cfg_path,
+            simulations=simulations,
+            notes=note_text,
+            copy_artifacts=True,
+            overwrite=False,
+        )
+        return BenchmarkRung(
+            rung_id=reg.player_id,
+            kind="minizero",
+            elo=reg.elo,
+            elo_std=reg.elo_std,
+            model_path=reg.model_path,
+            cfg_path=reg.config_path,
+            simulations=reg.simulations,
+            notes=reg.notes,
+        )
+
     models_dir = pool.pool_dir / "models"
     models_dir.mkdir(parents=True, exist_ok=True)
     safe = rung_id.replace(":", "_")
@@ -926,7 +1039,7 @@ def add_calibrated_rung(
         model_path=f"models/{dst_pt.name}",
         cfg_path=f"models/{dst_cfg.name}",
         simulations=simulations,
-        notes=notes or f"Calibrated against {[o.rung_id for o in opps]} ({games_per_opponent}g/opp)",
+        notes=note_text,
     )
     updated = FrozenBenchmarkPool(
         pool_path=pool.pool_path,

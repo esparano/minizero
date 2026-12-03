@@ -415,10 +415,15 @@ def resolve_benchmark_pool_arg(
             if keyed.is_file():
                 return keyed
             slug = env_signature_slug(env_signature_from_cfg(cfg_path))
+            try:
+                from galcon_bot_arena.ladders import calibrate_cli_hint, sim_config_from_minizero_cfg
+
+                hint = calibrate_cli_hint(sim_config_from_minizero_cfg(cfg_path))
+            except Exception:
+                hint = "python -m galcon_bot_arena ladder calibrate ..."
             print(
-                f"[BenchElo] No frozen benchmark pool found for env '{slug}' at {keyed}; "
-                f"falling back to self-play ladder (run 'PYTHONPATH=. python3 tools/benchmark_pool.py "
-                f"init-bots --cfg {cfg_path}' to create a frozen pool for this ruleset).",
+                f"[BenchElo] No canonical galcon-bot-arena ladder found for env '{slug}' at {keyed}; "
+                f"falling back to self-play ladder (calibrate one in galcon-bot-arena via: {hint}).",
                 flush=True,
             )
             return None
@@ -504,6 +509,53 @@ class MiniZeroEloDaemon:
         self.benchmark_best_step: Optional[int] = None
         self.benchmark_history: List[Dict[str, object]] = []
 
+        def _lock_canonical_arena_bot_elos(lad: EloLadder) -> bool:
+            """Pin bot Elos strictly to galcon-bot-arena so MiniZero never overrides them."""
+            import types as _types
+            from galcon_bot_arena.elo import fit_bradley_terry_elo_fixed_anchors
+            from galcon_bot_arena.ladders import (
+                find_ladder_for_config,
+                load_canonical_ladder,
+                sim_config_from_minizero_cfg,
+            )
+
+            arena_path = find_ladder_for_config(sim_config_from_minizero_cfg(self.cfg_path))
+            if arena_path is None:
+                return False
+            canon = load_canonical_ladder(arena_path)
+            fixed_map = canon.fixed_elos(kinds=["bot"])
+            if not fixed_map:
+                return False
+            for r in canon.bot_rungs:
+                if r.player_id not in lad.players:
+                    lad.register_player(
+                        PlayerEntry(
+                            player_id=r.player_id,
+                            kind="bot",
+                            bot_type=r.bot_type,
+                            is_anchor=(r.player_id == lad.anchor_id),
+                            active=True,
+                        )
+                    )
+
+            def _fit_fixed(self_lad: EloLadder):
+                self_lad.estimates = fit_bradley_terry_elo_fixed_anchors(
+                    player_ids=list(self_lad.players.keys()),
+                    matches=self_lad.matches,
+                    fixed_elos=fixed_map,
+                    anchor_id=self_lad.anchor_id,
+                    anchor_elo=self_lad.anchor_elo,
+                    prior_draws=self_lad.prior_draws,
+                    l2_reg=self_lad.l2_reg,
+                )
+                if self_lad.best_player_id is not None and self_lad.best_player_id in self_lad.estimates:
+                    self_lad.best_elo = float(self_lad.estimates[self_lad.best_player_id].elo)
+                return self_lad.estimates
+
+            lad.fit_ratings = _types.MethodType(_fit_fixed, lad)  # type: ignore[method-assign]
+            lad.fit_ratings()
+            return True
+
         if self.state_path.is_file():
             data = json.loads(self.state_path.read_text())
             self.last_eval_step: int = int(data.get("last_eval_step", -1))
@@ -520,6 +572,7 @@ class MiniZeroEloDaemon:
             if self.enable_self_play_elo:
                 if data.get("ladder") is not None:
                     self.ladder = EloLadder.from_dict(data["ladder"])
+                    _lock_canonical_arena_bot_elos(self.ladder)
                 else:
                     self.ladder = EloLadder(
                         anchor_bots=anchor_bots,
@@ -530,7 +583,8 @@ class MiniZeroEloDaemon:
                         promotion_elo_margin=promotion_elo_margin,
                         prior_draws=prior_draws,
                     )
-                    _seed_anchor_bot_matches(self.env, self.ladder)
+                    if not _lock_canonical_arena_bot_elos(self.ladder):
+                        _seed_anchor_bot_matches(self.env, self.ladder)
                     self._save_state()
             print(f"[EloLadder] Resumed from {self.state_path} (last_eval_step={self.last_eval_step})", flush=True)
         else:
@@ -547,7 +601,8 @@ class MiniZeroEloDaemon:
                     promotion_elo_margin=promotion_elo_margin,
                     prior_draws=prior_draws,
                 )
-                _seed_anchor_bot_matches(self.env, self.ladder)
+                if not _lock_canonical_arena_bot_elos(self.ladder):
+                    _seed_anchor_bot_matches(self.env, self.ladder)
             self._save_state()
 
         self._cand_console: Optional[MiniZeroConsolePlayer] = None
