@@ -2727,4 +2727,65 @@ def test_entity_mode_env_cross_mode_match_and_dataloader():
             assert np.isfinite(features.reshape(bs, 32, 164)[b]).all()
 
 
+def test_galcon_single_owner_3s_rule_in_minizero_env():
+    """Verify GalconEnv terminates after 3.0s (12 ticks) of <=1 planet owner in both grid & entity modes."""
+    cfg_ent = MINIZERO_ROOT / "cfg" / "galcon_entity_transformer_64d_redir_pct5.cfg"
+    cfg_grid_base = MINIZERO_ROOT / "cfg" / "galcon_sampled_gaz_64ch.cfg"
+    with tempfile.TemporaryDirectory(prefix="mz_galcon_3s_test_") as td:
+        cfg_grid_redir = Path(td) / "grid_redir.cfg"
+        cfg_grid_redir.write_text(
+            cfg_grid_base.read_text(encoding="utf-8")
+            .replace("env_galcon_enable_fleet_redirection=false", "env_galcon_enable_fleet_redirection=true"),
+            encoding="utf-8",
+        )
+        for label, cfg_path in (("grid_redir", cfg_grid_redir), ("entity_redir", cfg_ent)):
+            assert mz_py.load_config_file(str(cfg_path))
+            env = mz_py.Environment()
+            # P1 at (-60, 0) with 25 ships, P2 at (+60, 0) with 60 ships, neutral fortress at (0, +80) with 500 ships,
+            # neutral fortress at (0, -80) with 500 ships.
+            env.reset_with_planets(
+                [0, 1, 2, 3],
+                [1, 2, 0, 0],
+                [25.0, 60.0, 500.0, 500.0],
+                [-60.0, 60.0, 0.0, 0.0],
+                [0.0, 0.0, 80.0, -80.0],
+                [50.0, 50.0, 50.0, 50.0],
+                [16.0, 16.0, 16.0, 16.0],
+                seed=777,
+            )
+            # P1 sends 20 ships to P2's home (1); P2 evacuates all 60 ships toward neutral (2) so P2's home has ~0.25 ships.
+            assert env.act_str(1, "PS0->1@80")
+            assert env.act_str(2, "PS1->2@100")
+
+            # Keep redirecting P2's 60-ship fleet between neutral (2) and neutral (3) so P2 kites indefinitely with 0 planets
+            # (and MORE ships in space than P1!) after P1 captures planet 1.
+            single_owner_ticks = 0
+            steps = 2
+            while not env.is_terminal() and steps < 60:
+                cur = env.turn()
+                fleets = env.get_fleets()
+                p2_fleets = [f for f in fleets if int(f["owner"]) == 2]
+                if cur == 2 and p2_fleets:
+                    fl = p2_fleets[0]
+                    new_tgt = 3 if int(fl["target_idx"]) != 3 else 2
+                    assert env.act_str(2, f"PF{int(fl['id'])}->{new_tgt}")
+                else:
+                    assert env.act(0)
+                steps += 1
+                owners = {int(p["owner"]) for p in env.get_planets() if int(p["owner"]) > 0}
+                if len(owners) <= 1:
+                    single_owner_ticks += 1
+                else:
+                    single_owner_ticks = 0
+
+            assert env.is_terminal(), f"{label}: expected termination under 3s rule (steps={steps})"
+            assert single_owner_ticks == 12, f"{label}: expected exactly 12 ticks (3.0s), got {single_owner_ticks}"
+            # P1 owns planets (prod=100) while P2 has 0 planets (prod=0, 60 ships kiting) -> P1 MUST win!
+            assert float(env.eval_score(False)) == 1.0, f"{label}: expected P1 win, got {env.eval_score(False)}"
+            assert len([f for f in env.get_fleets() if int(f["owner"]) == 2]) > 0, (
+                f"{label}: expected P2 kiting fleet to still be alive when 3s rule triggered"
+            )
+
+
+
 

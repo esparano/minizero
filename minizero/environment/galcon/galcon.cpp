@@ -895,6 +895,18 @@ void GalconEnv::updateTerminalState()
     SimStateView view;
     sim_get_state_view(sim_state_, &view);
 
+    if (view.done != 0) {
+        done_ = true;
+        if (view.winner == 1) {
+            winner_ = Player::kPlayer1;
+        } else if (view.winner == 2) {
+            winner_ = Player::kPlayer2;
+        } else {
+            winner_ = Player::kPlayerNone;
+        }
+        return;
+    }
+
     bool p1_alive = false;
     bool p2_alive = false;
     double p1_prod = 0.0, p2_prod = 0.0;
