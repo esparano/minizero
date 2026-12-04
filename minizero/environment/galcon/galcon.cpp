@@ -267,6 +267,14 @@ void GalconEnv::initConfig()
     entity_tokens_ = max_planets_ + 2 * max_fleets_per_side_;
 
     num_planets_ = config::env_galcon_num_planets;
+    min_planets_ = config::env_galcon_min_planets;
+    max_planets_gen_ = std::min(max_planets_, config::env_galcon_max_planets_gen);
+    min_density_ = static_cast<double>(config::env_galcon_min_density);
+    max_density_ = static_cast<double>(config::env_galcon_max_density);
+    min_aspect_ratio_ = static_cast<double>(config::env_galcon_min_aspect_ratio);
+    max_aspect_ratio_ = static_cast<double>(config::env_galcon_max_aspect_ratio);
+    dynamic_horizon_ = config::env_galcon_dynamic_horizon;
+    dynamic_gamma_ = config::env_galcon_dynamic_gamma;
     max_episode_steps_ = config::env_galcon_max_episode_steps;
     physics_substeps_ = std::max(1, config::env_galcon_physics_substeps);
     fleet_top_k_ = config::env_galcon_fleet_top_k;
@@ -291,14 +299,23 @@ void GalconEnv::initConfig()
     max_fleet_radius_ = 500.0;
     max_expected_eta_ = 20.0;
 
-    if (landing_bucket_mode_ == 3) {
+    if (landing_bucket_mode_ == 10) {
+        // 10 granular ETA buckets covering 6p..48p flight horizons (0.5s .. 15s+)
+        bucket_lowers_ = {0.0, 0.5, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 11.0, 15.0};
+        bucket_uppers_ = {0.5, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 11.0, 15.0, std::numeric_limits<double>::infinity()};
+    } else if (landing_bucket_mode_ == 3) {
         bucket_lowers_ = {0.0, 1.0, 2.0};
         bucket_uppers_ = {1.0, 2.0, std::numeric_limits<double>::infinity()};
     } else {
-        // Default full 7 landing buckets matching current Galcon build
+        // Default full 7 landing buckets matching Phase 1 Galcon build
         bucket_lowers_ = {0.0, 1.0, 2.0, 4.0, 6.0, 8.0, 10.0};
         bucket_uppers_ = {1.0, 2.0, 4.0, 6.0, 8.0, 10.0, std::numeric_limits<double>::infinity()};
     }
+
+    episode_half_x_ = grid_max_x_;
+    episode_half_y_ = grid_max_y_;
+    episode_max_steps_ = max_episode_steps_;
+    episode_gamma_ = config::actor_mcts_reward_discount;
 
     if (is_entity_mode_) {
         // Keep grid_width_/grid_height_ best-effort for optional grid-token interoperability
@@ -314,7 +331,8 @@ void GalconEnv::initConfig()
         redir_action_count_ = max_fleets_per_side_ * max_planets_;
         pair_policy_size_ = 1 + pair_action_count_ + (enable_fleet_redirection_ ? redir_action_count_ : 0);
         total_num_actions_ = 1 + num_send_pcts_ * pair_action_count_ + (enable_fleet_redirection_ ? redir_action_count_ : 0);
-        obs_channels_ = 30;
+        // 16 non-bucket planet channels + 2 * n_buckets incoming channels (min 20 for fleet token layout)
+        obs_channels_ = std::max(20, 16 + 2 * static_cast<int>(bucket_lowers_.size()));
     } else {
         grid_width_ = computeValidatedGridCells(grid_max_x_, grid_square_size_, "env_galcon_grid_max_x");
         grid_height_ = computeValidatedGridCells(grid_max_y_, grid_square_size_, "env_galcon_grid_max_y");
@@ -351,6 +369,14 @@ GalconEnv::GalconEnv(const GalconEnv& other)
       max_fleets_per_side_(other.max_fleets_per_side_),
       entity_tokens_(other.entity_tokens_),
       num_planets_(other.num_planets_),
+      min_planets_(other.min_planets_),
+      max_planets_gen_(other.max_planets_gen_),
+      min_density_(other.min_density_),
+      max_density_(other.max_density_),
+      min_aspect_ratio_(other.min_aspect_ratio_),
+      max_aspect_ratio_(other.max_aspect_ratio_),
+      dynamic_horizon_(other.dynamic_horizon_),
+      dynamic_gamma_(other.dynamic_gamma_),
       max_episode_steps_(other.max_episode_steps_),
       physics_substeps_(other.physics_substeps_),
       fleet_top_k_(other.fleet_top_k_),
@@ -385,6 +411,10 @@ GalconEnv::GalconEnv(const GalconEnv& other)
       bucket_uppers_(other.bucket_uppers_),
       sim_state_(other.sim_state_ ? sim_clone(other.sim_state_) : nullptr),
       map_seed_(other.map_seed_),
+      episode_half_x_(other.episode_half_x_),
+      episode_half_y_(other.episode_half_y_),
+      episode_max_steps_(other.episode_max_steps_),
+      episode_gamma_(other.episode_gamma_),
       step_count_(other.step_count_),
       next_fleet_id_(other.next_fleet_id_),
       done_(other.done_),
@@ -403,6 +433,14 @@ GalconEnv& GalconEnv::operator=(const GalconEnv& other)
     max_fleets_per_side_ = other.max_fleets_per_side_;
     entity_tokens_ = other.entity_tokens_;
     num_planets_ = other.num_planets_;
+    min_planets_ = other.min_planets_;
+    max_planets_gen_ = other.max_planets_gen_;
+    min_density_ = other.min_density_;
+    max_density_ = other.max_density_;
+    min_aspect_ratio_ = other.min_aspect_ratio_;
+    max_aspect_ratio_ = other.max_aspect_ratio_;
+    dynamic_horizon_ = other.dynamic_horizon_;
+    dynamic_gamma_ = other.dynamic_gamma_;
     max_episode_steps_ = other.max_episode_steps_;
     physics_substeps_ = other.physics_substeps_;
     fleet_top_k_ = other.fleet_top_k_;
@@ -446,6 +484,10 @@ GalconEnv& GalconEnv::operator=(const GalconEnv& other)
         sim_state_ = nullptr;
     }
     map_seed_ = other.map_seed_;
+    episode_half_x_ = other.episode_half_x_;
+    episode_half_y_ = other.episode_half_y_;
+    episode_max_steps_ = other.episode_max_steps_;
+    episode_gamma_ = other.episode_gamma_;
     step_count_ = other.step_count_;
     next_fleet_id_ = other.next_fleet_id_;
     done_ = other.done_;
@@ -462,6 +504,14 @@ GalconEnv::GalconEnv(GalconEnv&& other) noexcept
       max_fleets_per_side_(other.max_fleets_per_side_),
       entity_tokens_(other.entity_tokens_),
       num_planets_(other.num_planets_),
+      min_planets_(other.min_planets_),
+      max_planets_gen_(other.max_planets_gen_),
+      min_density_(other.min_density_),
+      max_density_(other.max_density_),
+      min_aspect_ratio_(other.min_aspect_ratio_),
+      max_aspect_ratio_(other.max_aspect_ratio_),
+      dynamic_horizon_(other.dynamic_horizon_),
+      dynamic_gamma_(other.dynamic_gamma_),
       max_episode_steps_(other.max_episode_steps_),
       physics_substeps_(other.physics_substeps_),
       fleet_top_k_(other.fleet_top_k_),
@@ -496,6 +546,10 @@ GalconEnv::GalconEnv(GalconEnv&& other) noexcept
       bucket_uppers_(std::move(other.bucket_uppers_)),
       sim_state_(other.sim_state_),
       map_seed_(other.map_seed_),
+      episode_half_x_(other.episode_half_x_),
+      episode_half_y_(other.episode_half_y_),
+      episode_max_steps_(other.episode_max_steps_),
+      episode_gamma_(other.episode_gamma_),
       step_count_(other.step_count_),
       next_fleet_id_(other.next_fleet_id_),
       done_(other.done_),
@@ -516,6 +570,14 @@ GalconEnv& GalconEnv::operator=(GalconEnv&& other) noexcept
     max_fleets_per_side_ = other.max_fleets_per_side_;
     entity_tokens_ = other.entity_tokens_;
     num_planets_ = other.num_planets_;
+    min_planets_ = other.min_planets_;
+    max_planets_gen_ = other.max_planets_gen_;
+    min_density_ = other.min_density_;
+    max_density_ = other.max_density_;
+    min_aspect_ratio_ = other.min_aspect_ratio_;
+    max_aspect_ratio_ = other.max_aspect_ratio_;
+    dynamic_horizon_ = other.dynamic_horizon_;
+    dynamic_gamma_ = other.dynamic_gamma_;
     max_episode_steps_ = other.max_episode_steps_;
     physics_substeps_ = other.physics_substeps_;
     fleet_top_k_ = other.fleet_top_k_;
@@ -551,6 +613,10 @@ GalconEnv& GalconEnv::operator=(GalconEnv&& other) noexcept
     sim_state_ = other.sim_state_;
     other.sim_state_ = nullptr;
     map_seed_ = other.map_seed_;
+    episode_half_x_ = other.episode_half_x_;
+    episode_half_y_ = other.episode_half_y_;
+    episode_max_steps_ = other.episode_max_steps_;
+    episode_gamma_ = other.episode_gamma_;
     step_count_ = other.step_count_;
     next_fleet_id_ = other.next_fleet_id_;
     done_ = other.done_;
@@ -568,27 +634,83 @@ GalconEnv::~GalconEnv()
     }
 }
 
-void GalconEnv::generateAndSettleMap(uint32_t seed, std::vector<GalconPlanetInit>& out_planets) const
+void GalconEnv::resolveEpisodeMapSpec(uint32_t seed, int& out_num_planets, double& out_half_x, double& out_half_y, double& out_neutral_max_cost) const
 {
-    assert(num_planets_ >= 2 && num_planets_ % 2 == 0);
+    out_num_planets = num_planets_;
+    out_half_x = grid_max_x_;
+    out_half_y = grid_max_y_;
+    out_neutral_max_cost = neutral_max_cost_;
+
+    const bool var_planets = (min_planets_ > 0 && max_planets_gen_ > min_planets_);
+    const bool var_density = (min_density_ > 0.0 && max_density_ >= min_density_);
+    const bool var_aspect = (min_aspect_ratio_ > 0.0 && max_aspect_ratio_ >= min_aspect_ratio_);
+    if (!var_planets && !var_density && !var_aspect) { return; }
+
+    std::mt19937 spec_rng(seed ^ 0x9E3779B9u);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+
+    if (var_planets) {
+        const int lo = std::max(2, (min_planets_ / 2) * 2);
+        const int hi = std::max(lo, std::min(max_planets_, (max_planets_gen_ / 2) * 2));
+        const double log_p = std::log(static_cast<double>(lo)) + u01(spec_rng) * (std::log(static_cast<double>(hi)) - std::log(static_cast<double>(lo)));
+        int sampled = static_cast<int>(std::llround(std::exp(log_p) / 2.0)) * 2;
+        out_num_planets = std::max(lo, std::min(hi, sampled));
+    }
+
+    if (var_density || var_aspect || var_planets) {
+        const double density = var_density
+            ? (min_density_ + (max_density_ - min_density_) * u01(spec_rng))
+            : 9800.0;
+        double ar = var_aspect
+            ? (min_aspect_ratio_ + (max_aspect_ratio_ - min_aspect_ratio_) * u01(spec_rng))
+            : 1.5;
+        if (u01(spec_rng) < 0.5) {
+            ar = 1.0 / std::max(1e-3, ar);
+        }
+        const double area = density * static_cast<double>(out_num_planets);
+        const double width = std::max(200.0, std::sqrt(area * ar));
+        const double height = std::max(200.0, std::sqrt(area / ar));
+        out_half_x = 0.5 * width;
+        out_half_y = 0.5 * height;
+    }
+
+    if (var_planets && neutral_max_cost_ > 10.0) {
+        const double u_cost = u01(spec_rng);
+        if (out_num_planets <= 8) {
+            // Mix 6p-style light neutrals (0..10) and fuller G2 neutrals (0..45)
+            out_neutral_max_cost = (u_cost < 0.5) ? 10.0 : (10.0 + (neutral_max_cost_ - 10.0) * u01(spec_rng));
+        } else {
+            // Standard G2 0..45 neutrals on larger maps with occasional lighter maps
+            out_neutral_max_cost = (u_cost < 0.85) ? neutral_max_cost_ : (10.0 + (neutral_max_cost_ - 10.0) * u01(spec_rng));
+        }
+    }
+}
+
+void GalconEnv::generateAndSettleMap(uint32_t seed, std::vector<GalconPlanetInit>& out_planets, double& out_half_x, double& out_half_y) const
+{
+    int ep_num_planets = num_planets_;
+    double ep_neutral_max_cost = neutral_max_cost_;
+    resolveEpisodeMapSpec(seed, ep_num_planets, out_half_x, out_half_y, ep_neutral_max_cost);
+    assert(ep_num_planets >= 2 && ep_num_planets % 2 == 0);
+
     std::mt19937 rng(seed);
     std::uniform_real_distribution<double> u01(0.0, 1.0);
 
     const double angle = u01(rng) * 2.0 * kPi;
-    const double home_x = grid_max_x_ * home_distance_fraction_ * std::cos(angle);
-    const double home_y = grid_max_y_ * home_distance_fraction_ * std::sin(angle);
+    const double home_x = out_half_x * home_distance_fraction_ * std::cos(angle);
+    const double home_y = out_half_y * home_distance_fraction_ * std::sin(angle);
 
     out_planets.clear();
-    out_planets.reserve(static_cast<size_t>(num_planets_));
+    out_planets.reserve(static_cast<size_t>(ep_num_planets));
     out_planets.push_back({0, 1, 100.0, home_x, home_y, 100.0, 24.0});
     out_planets.push_back({1, 2, 100.0, -home_x, -home_y, 100.0, 24.0});
 
-    const int neutral_pairs = (num_planets_ - 2) / 2;
+    const int neutral_pairs = (ep_num_planets - 2) / 2;
     int32_t next_id = 2;
     for (int k = 0; k < neutral_pairs; ++k) {
-        const double x = -grid_max_x_ + (2.0 * grid_max_x_) * u01(rng);
-        const double y = -grid_max_y_ + (2.0 * grid_max_y_) * u01(rng);
-        const double ships = neutral_min_cost_ + (neutral_max_cost_ - neutral_min_cost_) * u01(rng);
+        const double x = -out_half_x + (2.0 * out_half_x) * u01(rng);
+        const double y = -out_half_y + (2.0 * out_half_y) * u01(rng);
+        const double ships = neutral_min_cost_ + (ep_neutral_max_cost - neutral_min_cost_) * u01(rng);
         const double prod = neutral_min_production_ + (neutral_max_production_ - neutral_min_production_) * u01(rng);
         const double rad = g2PlanetRadius(prod);
         out_planets.push_back({next_id++, 0, ships, x, y, prod, rad});
@@ -603,8 +725,8 @@ void GalconEnv::generateAndSettleMap(uint32_t seed, std::vector<GalconPlanetInit
     for (size_t i = 0; i < n; i += 2) {
         auto& p = out_planets[i];
         const double margin = p.radius + kShipRadius;
-        p.x = std::max(-grid_max_x_ + margin, std::min(grid_max_x_ - margin, p.x));
-        p.y = std::max(-grid_max_y_ + margin, std::min(grid_max_y_ - margin, p.y));
+        p.x = std::max(-out_half_x + margin, std::min(out_half_x - margin, p.x));
+        p.y = std::max(-out_half_y + margin, std::min(out_half_y - margin, p.y));
         out_planets[i + 1].x = -p.x;
         out_planets[i + 1].y = -p.y;
     }
@@ -650,8 +772,8 @@ void GalconEnv::generateAndSettleMap(uint32_t seed, std::vector<GalconPlanetInit
             p.x += disp_x[i];
             p.y += disp_y[i];
             const double margin = p.radius + kShipRadius;
-            p.x = std::max(-grid_max_x_ + margin, std::min(grid_max_x_ - margin, p.x));
-            p.y = std::max(-grid_max_y_ + margin, std::min(grid_max_y_ - margin, p.y));
+            p.x = std::max(-out_half_x + margin, std::min(out_half_x - margin, p.x));
+            p.y = std::max(-out_half_y + margin, std::min(out_half_y - margin, p.y));
             out_planets[i + 1].x = -p.x;
             out_planets[i + 1].y = -p.y;
         }
@@ -672,11 +794,13 @@ void GalconEnv::reset()
 void GalconEnv::reset(uint32_t map_seed)
 {
     std::vector<GalconPlanetInit> planets;
-    generateAndSettleMap(map_seed, planets);
-    resetWithPlanets(planets, map_seed);
+    double ep_half_x = grid_max_x_;
+    double ep_half_y = grid_max_y_;
+    generateAndSettleMap(map_seed, planets, ep_half_x, ep_half_y);
+    resetWithPlanets(planets, map_seed, ep_half_x, ep_half_y);
 }
 
-void GalconEnv::resetWithPlanets(const std::vector<GalconPlanetInit>& planets, uint32_t map_seed)
+void GalconEnv::resetWithPlanets(const std::vector<GalconPlanetInit>& planets, uint32_t map_seed, double half_x, double half_y)
 {
     std::vector<GalconPlanetInit> sorted = planets;
     std::sort(sorted.begin(), sorted.end(), [](const GalconPlanetInit& a, const GalconPlanetInit& b) {
@@ -686,6 +810,9 @@ void GalconEnv::resetWithPlanets(const std::vector<GalconPlanetInit>& planets, u
     const int32_t np = static_cast<int32_t>(sorted.size());
     assert(np > 0 && np <= 64);
 
+    double max_abs_x = 0.0;
+    double max_abs_y = 0.0;
+    double d_max = 0.0;
     std::vector<int32_t> p_id(np), p_owner(np);
     std::vector<double> p_ships(np), p_x(np), p_y(np), p_prod(np), p_radius(np);
     for (int32_t i = 0; i < np; ++i) {
@@ -696,6 +823,27 @@ void GalconEnv::resetWithPlanets(const std::vector<GalconPlanetInit>& planets, u
         p_y[i] = sorted[i].y;
         p_prod[i] = sorted[i].production;
         p_radius[i] = sorted[i].radius;
+        max_abs_x = std::max(max_abs_x, std::abs(p_x[i]) + p_radius[i] + kShipRadius);
+        max_abs_y = std::max(max_abs_y, std::abs(p_y[i]) + p_radius[i] + kShipRadius);
+        for (int32_t j = 0; j < i; ++j) {
+            const double d = std::hypot(p_x[i] - p_x[j], p_y[i] - p_y[j]);
+            if (d > d_max) { d_max = d; }
+        }
+    }
+
+    episode_half_x_ = (half_x > 0.0) ? half_x : std::max(grid_max_x_, max_abs_x);
+    episode_half_y_ = (half_y > 0.0) ? half_y : std::max(grid_max_y_, max_abs_y);
+    if (dynamic_horizon_) {
+        const double step_dist = std::max(1e-6, fleet_speed_ * tick_seconds_);
+        const double t_cross = d_max / step_dist;
+        episode_max_steps_ = std::max(80, std::min(600, static_cast<int>(std::llround(4.5 * t_cross + 2.0 * static_cast<double>(np)))));
+    } else {
+        episode_max_steps_ = max_episode_steps_;
+    }
+    if (dynamic_gamma_) {
+        episode_gamma_ = static_cast<float>(std::pow(0.60, 1.0 / static_cast<double>(std::max(1, episode_max_steps_))));
+    } else {
+        episode_gamma_ = config::actor_mcts_reward_discount;
     }
 
     if (sim_state_) {
@@ -704,12 +852,12 @@ void GalconEnv::resetWithPlanets(const std::vector<GalconPlanetInit>& planets, u
             p_x.data(), p_y.data(), p_prod.data(), p_radius.data(),
             fleet_speed_, tick_seconds_, physics_substeps_, 1 /* clear_fleets */);
         assert(rc == 0);
-    (void)rc;
+        (void)rc;
     } else {
         sim_state_ = sim_create(
             np, p_id.data(), p_owner.data(), p_ships.data(),
             p_x.data(), p_y.data(), p_prod.data(), p_radius.data(),
-            2.0 * grid_max_x_, 2.0 * grid_max_y_,
+            2.0 * episode_half_x_, 2.0 * episode_half_y_,
             fleet_speed_, tick_seconds_, kSimMaxTicksSentinel, physics_substeps_,
             kShipRadius, kSepStiffness, kMaxSepPush, kSepModePerShipCap,
             enable_fleet_redirection_ ? 1 : 0, kObstacleEscapeEps,
@@ -791,10 +939,17 @@ void GalconEnv::collectSortedFleets(int32_t cur_player, std::vector<FleetSnapsho
     sim_read_fleets(sim_state_, fl_id.data(), fl_owner.data(), fl_src.data(), fl_tgt.data(),
                     fl_us.data(), fl_uc.data(), fl_ships.data(), fl_cx.data(), fl_cy.data(), fl_rad.data());
 
+    const double speed = std::max(1e-6, fleet_speed_);
     out_friendly.reserve(static_cast<size_t>(view.n_fleets));
     out_enemy.reserve(static_cast<size_t>(view.n_fleets));
     for (int32_t f = 0; f < view.n_fleets; ++f) {
-        FleetSnapshot snap{fl_id[f], fl_owner[f], fl_src[f], fl_tgt[f], fl_ships[f], fl_cx[f], fl_cy[f], fl_rad[f]};
+        double eta_sec = 0.0;
+        const int32_t tgt = fl_tgt[f];
+        if (tgt >= 0 && tgt < view.n_planets) {
+            const double dist = std::hypot(view.p_x[tgt] - fl_cx[f], view.p_y[tgt] - fl_cy[f]);
+            eta_sec = std::max(0.0, dist - view.p_radius[tgt] - kShipRadius) / speed;
+        }
+        FleetSnapshot snap{fl_id[f], fl_owner[f], fl_src[f], fl_tgt[f], fl_ships[f], fl_cx[f], fl_cy[f], fl_rad[f], eta_sec};
         if (fl_owner[f] == cur_player) {
             out_friendly.push_back(snap);
         } else {
@@ -802,12 +957,30 @@ void GalconEnv::collectSortedFleets(int32_t cur_player, std::vector<FleetSnapsho
         }
     }
 
-    auto cmp = [](const FleetSnapshot& a, const FleetSnapshot& b) {
+    auto cmp_ships = [](const FleetSnapshot& a, const FleetSnapshot& b) {
         if (a.ships != b.ships) { return a.ships > b.ships; }
         return a.id < b.id;
     };
-    std::sort(out_friendly.begin(), out_friendly.end(), cmp);
-    std::sort(out_enemy.begin(), out_enemy.end(), cmp);
+    auto cmp_urgency = [](const FleetSnapshot& a, const FleetSnapshot& b) {
+        const double ua = a.ships / (a.eta_sec + 1.0);
+        const double ub = b.ships / (b.eta_sec + 1.0);
+        if (ua != ub) { return ua > ub; }
+        if (a.ships != b.ships) { return a.ships > b.ships; }
+        return a.id < b.id;
+    };
+    auto rank_side = [&](std::vector<FleetSnapshot>& vec) {
+        std::sort(vec.begin(), vec.end(), cmp_ships);
+        // When a side exceeds max_fleets_per_side_ (50), reserve 35 largest + 15 most urgent
+        if (static_cast<int>(vec.size()) > max_fleets_per_side_) {
+            const int n_largest = std::min(35, max_fleets_per_side_);
+            if (n_largest < max_fleets_per_side_) {
+                std::sort(vec.begin() + n_largest, vec.end(), cmp_urgency);
+            }
+            vec.resize(static_cast<size_t>(max_fleets_per_side_));
+        }
+    };
+    rank_side(out_friendly);
+    rank_side(out_enemy);
 }
 
 std::vector<int32_t> GalconEnv::getSortedFriendlyFleetIds(int32_t player) const
@@ -944,7 +1117,7 @@ void GalconEnv::updateTerminalState()
     } else if (!p1_alive && !p2_alive) {
         done_ = true;
         winner_ = Player::kPlayerNone;
-    } else if (step_count_ >= max_episode_steps_) {
+    } else if (step_count_ >= episode_max_steps_) {
         done_ = true;
         const double p1_prod_r = round2(p1_prod);
         const double p2_prod_r = round2(p2_prod);
@@ -1576,9 +1749,9 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
         }
     }
 
-    const int n_buckets = std::min(7, static_cast<int>(bucket_lowers_.size()));
-    std::vector<double> inc_fr(static_cast<size_t>(np) * 7, 0.0);
-    std::vector<double> inc_en(static_cast<size_t>(np) * 7, 0.0);
+    const int n_buckets = static_cast<int>(bucket_lowers_.size());
+    std::vector<double> inc_fr(static_cast<size_t>(np) * static_cast<size_t>(n_buckets), 0.0);
+    std::vector<double> inc_en(static_cast<size_t>(np) * static_cast<size_t>(n_buckets), 0.0);
     const double speed = std::max(1e-6, fleet_speed_);
     const double pos_scale = 1.0 / (4.0 * speed);
 
@@ -1598,9 +1771,9 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
                 for (int b = 0; b < n_buckets; ++b) {
                     if (eta >= bucket_lowers_[static_cast<size_t>(b)] && eta < bucket_uppers_[static_cast<size_t>(b)]) {
                         if (is_friendly) {
-                            inc_fr[static_cast<size_t>(f.tgt_idx) * 7 + static_cast<size_t>(b)] += f.ships;
+                            inc_fr[static_cast<size_t>(f.tgt_idx) * static_cast<size_t>(n_buckets) + static_cast<size_t>(b)] += f.ships;
                         } else {
-                            inc_en[static_cast<size_t>(f.tgt_idx) * 7 + static_cast<size_t>(b)] += f.ships;
+                            inc_en[static_cast<size_t>(f.tgt_idx) * static_cast<size_t>(n_buckets) + static_cast<size_t>(b)] += f.ships;
                         }
                         break;
                     }
@@ -1615,7 +1788,7 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
     const float inv_all_prod = static_cast<float>(1.0 / std::max(total_all_prod, 1.0));
     const float my_ships_share = static_cast<float>(total_my_ships / std::max(total_my_ships + total_en_ships, 1.0));
     const float my_prod_share = static_cast<float>(total_my_prod / std::max(total_my_prod + total_en_prod, 1.0));
-    const float step_frac = static_cast<float>(step_count_) / static_cast<float>(std::max(1, max_episode_steps_));
+    const float step_frac = static_cast<float>(step_count_) / static_cast<float>(std::max(1, episode_max_steps_));
     const float num_planets_log = static_cast<float>(std::log(static_cast<double>(std::max(2, np))) / std::log(64.0));
 
     // Planet tokens: 0 .. np - 1
@@ -1625,7 +1798,7 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
         const int32_t own = view.p_owner[i];
         const double ships = std::max(0.0, view.p_ships[i]);
         const double prod = std::max(0.0, view.p_prod[i]);
-        const double wall_clear = std::max(0.0, std::min(grid_max_x_ - std::abs(view.p_x[i]), grid_max_y_ - std::abs(view.p_y[i]))) / speed;
+        const double wall_clear = std::max(0.0, std::min(episode_half_x_ - std::abs(view.p_x[i]), episode_half_y_ - std::abs(view.p_y[i]))) / speed;
 
         set(0, i, 1.0f);
         set(1, i, rx);
@@ -1643,9 +1816,9 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
         set(13, i, my_prod_share);
         set(14, i, num_planets_log);
         set(15, i, static_cast<float>(std::log1p(wall_clear) / 3.0));
-        for (int b = 0; b < 7; ++b) {
-            set(16 + b, i, static_cast<float>(std::log1p(inc_fr[static_cast<size_t>(i) * 7 + static_cast<size_t>(b)] / 25.0) / 3.0));
-            set(23 + b, i, static_cast<float>(std::log1p(inc_en[static_cast<size_t>(i) * 7 + static_cast<size_t>(b)] / 25.0) / 3.0));
+        for (int b = 0; b < n_buckets; ++b) {
+            set(16 + b, i, static_cast<float>(std::log1p(inc_fr[static_cast<size_t>(i) * static_cast<size_t>(n_buckets) + static_cast<size_t>(b)] / 25.0) / 3.0));
+            set(16 + n_buckets + b, i, static_cast<float>(std::log1p(inc_en[static_cast<size_t>(i) * static_cast<size_t>(n_buckets) + static_cast<size_t>(b)] / 25.0) / 3.0));
         }
     }
 
@@ -1834,7 +2007,8 @@ std::string GalconEnv::toString() const
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(2);
     oss << "Galcon(seed=" << map_seed_
-        << ", step=" << step_count_ << "/" << max_episode_steps_
+        << ", step=" << step_count_ << "/" << episode_max_steps_
+        << ", gamma=" << episode_gamma_
         << ", turn=" << playerToChar(turn_)
         << ", done=" << (done_ ? 1 : 0)
         << ", winner=" << playerToChar(winner_) << ")\n";
@@ -1862,11 +2036,31 @@ std::string GalconEnv::toString() const
     return oss.str();
 }
 
+void GalconEnvLoader::reset()
+{
+    BaseEnvLoader<GalconAction, GalconEnv>::reset();
+    episode_gamma_ = config::actor_mcts_reward_discount;
+}
+
+bool GalconEnvLoader::loadFromString(const std::string& content)
+{
+    const bool ok = BaseEnvLoader<GalconAction, GalconEnv>::loadFromString(content);
+    if (ok && config::env_galcon_dynamic_gamma) {
+        GalconEnv env;
+        env.reset(getMapSeed());
+        episode_gamma_ = env.getRewardDiscount();
+    } else {
+        episode_gamma_ = config::actor_mcts_reward_discount;
+    }
+    return ok;
+}
+
 void GalconEnvLoader::loadFromEnvironment(const GalconEnv& env, const std::vector<std::vector<std::pair<std::string, std::string>>>& action_info_history)
 {
     BaseEnvLoader<GalconAction, GalconEnv>::loadFromEnvironment(env, action_info_history);
     addTag("SD", std::to_string(env.getMapSeed()));
     addTag("SZ", std::to_string(env.getGridWidth()));
+    episode_gamma_ = env.getRewardDiscount();
 }
 
 uint32_t GalconEnvLoader::getMapSeed() const
@@ -1879,7 +2073,7 @@ uint32_t GalconEnvLoader::getMapSeed() const
 std::vector<float> GalconEnvLoader::getValue(const int pos) const
 {
     const float ret = getReturn();
-    const float discount = config::actor_mcts_reward_discount;
+    const float discount = config::env_galcon_dynamic_gamma ? episode_gamma_ : config::actor_mcts_reward_discount;
     if (discount >= 1.0f || ret == 0.0f) { return {ret}; }
     const int steps_to_end = std::max(0, static_cast<int>(action_pairs_.size()) - pos);
     const double scale = std::pow(static_cast<double>(discount), steps_to_end);

@@ -134,6 +134,12 @@ public:
     virtual float getReward() const = 0;
 
     /**
+     * Get the discount factor used for MCTS backup and value targets on this episode.
+     * Defaults to config::actor_mcts_reward_discount.
+     */
+    virtual float getRewardDiscount() const { return config::actor_mcts_reward_discount; }
+
+    /**
      * Get the current game result or score.
      * In two-player games, a positive value favors Player 1 and a negative value favors Player 2.
      *

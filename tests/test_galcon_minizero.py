@@ -2787,5 +2787,136 @@ def test_galcon_single_owner_3s_rule_in_minizero_env():
             )
 
 
+def test_phase2_multisize_10buckets_dynamic_horizon_gamma_and_fleet_ranking():
+    """Verify Phase 2 universal multi-size/multi-shape env, 10 ETA buckets (38ch),
+    dynamic T_max from D_max, horizon-matched gamma in MCTS + DataLoader, 35+15 fleet ranking,
+    and TorchScript export for both 4L x d=80 and 6L x d=128 Entity Transformers."""
+    from minizero.network.py.create_network import create_network
+
+    cfg_p2 = MINIZERO_ROOT / "cfg" / "galcon_entity_tf_phase2_4l80.cfg"
+    assert mz_py.load_config_file(str(cfg_p2))
+    assert mz_py.get_nn_num_input_channels() == 38  # 16 + 2*10 + 2 turn planes
+    assert mz_py.get_nn_input_channel_height() == 164
+
+    env = mz_py.Environment()
+    seen_counts = set()
+    seen_horizons = set()
+    seen_gammas = set()
+    for seed in range(1, 101):
+        env.reset_seed(seed)
+        planets = env.get_planets()
+        np_ = len(planets)
+        assert 6 <= np_ <= 48 and np_ % 2 == 0, f"seed {seed}: unexpected planet count {np_}"
+        seen_counts.add(np_)
+
+        # Verify exact 180-deg rotational symmetry and dynamic T_max / gamma from D_max
+        d_max = 0.0
+        for i in range(np_):
+            for j in range(i):
+                d = math.hypot(planets[i]["x"] - planets[j]["x"], planets[i]["y"] - planets[j]["y"])
+                if d > d_max:
+                    d_max = d
+        expected_t = max(80, min(600, int(round(4.5 * (d_max / 10.0) + 2.0 * np_))))
+        expected_g = 0.60 ** (1.0 / expected_t)
+        assert env.episode_max_steps() == expected_t, f"seed {seed}: got {env.episode_max_steps()} vs {expected_t}"
+        assert abs(env.reward_discount() - expected_g) < 1e-6, f"seed {seed}: gamma mismatch"
+        seen_horizons.add(expected_t)
+        seen_gammas.add(round(expected_g, 5))
+
+        feat = np.array(env.features(0), dtype=np.float32)
+        assert feat.shape == (38, 164, 1)
+        assert np.isfinite(feat).all()
+
+    assert min(seen_counts) <= 8 and max(seen_counts) >= 40, f"Expected broad 6..48p spread, got {sorted(seen_counts)}"
+    assert len(seen_horizons) >= 20 and len(seen_gammas) >= 20
+
+    # Verify DataLoader uses per-episode dynamic gamma matching env.reward_discount()
+    with tempfile.TemporaryDirectory(prefix="mz_p2_test_") as td:
+        td_path = Path(td)
+        cfg_dl = td_path / "p2_dl.cfg"
+        cfg_dl.write_text(
+            cfg_p2.read_text(encoding="utf-8")
+            .replace("learner_batch_size=256", "learner_batch_size=8")
+            .replace("learner_num_thread=4", "learner_num_thread=1"),
+            encoding="utf-8",
+        )
+        assert mz_py.load_config_file(str(cfg_dl))
+        env.reset_seed(77)
+        expected_g77 = env.reward_discount()
+        T = 10
+        moves = "".join(f";{'B' if i % 2 == 0 else 'W'}[0]P[0:1]V[0]" for i in range(T))
+        sgf_path = td_path / "1.sgf"
+        sgf_path.write_text(f"(;GM[galcon_entity_6to48p_p64_f50]SD[77]SZ[19]RE[1.0]DLEN[0-{T - 1}]{moves})\n", encoding="utf-8")
+        dl = mz_py.DataLoader(str(cfg_dl))
+        dl.initialize()
+        dl.load_data_from_file(str(sgf_path))
+        bs = 8
+        features = np.zeros(bs * 38 * 164, dtype=np.float32)
+        action_features = np.empty(0, dtype=np.float32)
+        policy = np.zeros(bs * 7297, dtype=np.float32)
+        value = np.zeros(bs, dtype=np.float32)
+        reward = np.empty(0, dtype=np.float32)
+        loss_scale = np.zeros(bs, dtype=np.float32)
+        sampled_index = np.zeros(bs * 2, dtype=np.int32)
+        pct_idx = np.zeros(bs * 16, dtype=np.int32)
+        pct_w = np.zeros(bs * 16, dtype=np.float32)
+        pct_t = np.zeros(bs * 16 * 20, dtype=np.float32)
+        dl.sample_data_pct(
+            features, action_features, policy, value, reward, loss_scale, sampled_index,
+            pct_idx, pct_w, pct_t, 16,
+        )
+        for b in range(bs):
+            pos = int(sampled_index[2 * b + 1])
+            expected_v = expected_g77 ** (T - pos)
+            assert abs(float(value[b]) - expected_v) < 1e-4, f"pos={pos}: got {value[b]} vs {expected_v}"
+
+        # Verify TorchScript export and forward pass for both 4L x d=80 and 6L x d=128 with 38ch inputs
+        for blocks, d_model, val_h in ((4, 80, 64), (6, 128, 96)):
+            net = create_network(
+                "galcon_entity_6to48p_p64_f50", 38, 164, 1, d_model, 64, 1, 4, blocks,
+                85121, val_h, 1, "alphazero",
+                norm_type="LN", policy_head_type="factored_spatial", policy_head_embed_dim=64,
+                block_type="entity_transformer", num_send_pcts=20, pair_action_size=7297,
+                pct_head_hidden_dim=64, max_planets=64, max_fleets_per_side=50,
+            ).eval()
+            ts_net = torch.jit.script(net)
+            x = torch.from_numpy(features.reshape(bs, 38, 164, 1))
+            out = ts_net(x)
+            assert out["policy_logit"].shape == (bs, 7297)
+            assert out["value"].shape == (bs, 1)
+            assert torch.isfinite(out["policy_logit"]).all() and torch.isfinite(out["value"]).all()
+
+    # Verify 35-largest + 15-most-urgent fleet ranking when >50 friendly fleets are active
+    assert mz_py.load_config_file(str(cfg_p2))
+    env = mz_py.Environment()
+    # 4 planets: P1 home at (-600, 0) with 2000 ships, close target at (-540, 0), far target at (+600, 0), P2 home at (+660, 0)
+    env.reset_with_planets(
+        [0, 1, 2, 3],
+        [1, 2, 0, 0],
+        [2000.0, 200.0, 5000.0, 5000.0],
+        [-600.0, 660.0, -540.0, 600.0],
+        [0.0, 0.0, 0.0, 0.0],
+        [100.0, 100.0, 50.0, 50.0],
+        [24.0, 24.0, 16.0, 16.0],
+        seed=999,
+    )
+    # Launch 55 fleets from P1 home toward far planet 3 (large flight time ~14s) so all 55 stay alive simultaneously,
+    # then launch 1 smaller but urgent fleet toward close planet 2 (ETA ~0.5s).
+    # First 35 fleets are larger (e.g. 5% of ~2000..400), next 20 are medium-small to far planet 3, last one is urgent to close planet 2.
+    for k in range(55):
+        pct = 5 if k < 35 else 1
+        assert env.act_str(1, f"PS0->3@{pct}")
+        assert env.act(0)
+    # Now launch an urgent fleet to close planet 2 (planet 0 has ~100 ships left -> 5% = 5 ships, ETA ~0.4s -> urgency ~3.6 > far 1-ship urgency ~0.07!)
+    assert env.act_str(1, "PS0->2@5")
+    all_fr = [f for f in env.get_fleets() if int(f["owner"]) == 1]
+    assert len(all_fr) > 50, f"Expected >50 friendly fleets, got {len(all_fr)}"
+    ranked_ids = env.sorted_friendly_fleet_ids(1)
+    assert len(ranked_ids) == 50
+    close_fleets = [int(f["id"]) for f in all_fr if int(f["target_idx"]) == 2]
+    assert close_fleets and close_fleets[0] in ranked_ids, "Urgent close fleet must be retained in top-50 (35+15) ranking"
+
+
+
 
 

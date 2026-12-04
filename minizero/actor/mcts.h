@@ -21,8 +21,8 @@ public:
     void reset() override;
     virtual void add(float value, float weight = 1.0f);
     virtual void remove(float value, float weight = 1.0f);
-    virtual float getNormalizedMean(const std::map<float, int>& tree_value_bound) const;
-    virtual float getNormalizedPUCTScore(int total_simulation, const std::map<float, int>& tree_value_bound, float init_q_value = -1.0f) const;
+    virtual float getNormalizedMean(const std::map<float, int>& tree_value_bound, float reward_discount = config::actor_mcts_reward_discount) const;
+    virtual float getNormalizedPUCTScore(int total_simulation, const std::map<float, int>& tree_value_bound, float init_q_value = -1.0f, float reward_discount = config::actor_mcts_reward_discount) const;
     std::string toString() const override;
     bool displayInTreeLog() const override { return count_ > 0; }
 
@@ -86,7 +86,7 @@ public:
     };
 
     MCTS(uint64_t tree_node_size)
-        : Tree(tree_node_size) {}
+        : Tree(tree_node_size), reward_discount_(config::actor_mcts_reward_discount) {}
     ~MCTS() override
     {
         delete[] static_cast<MCTSNode*>(nodes_);
@@ -112,6 +112,8 @@ public:
     inline const TreeHiddenStateData& getTreeHiddenStateData() const { return tree_hidden_state_data_; }
     inline std::map<float, int>& getTreeValueBound() { return tree_value_bound_; }
     inline const std::map<float, int>& getTreeValueBound() const { return tree_value_bound_; }
+    inline void setRewardDiscount(float discount) { reward_discount_ = discount; }
+    inline float getRewardDiscount() const { return reward_discount_; }
 
 protected:
     TreeNode* createTreeNodes(uint64_t tree_node_size) override { return new MCTSNode[tree_node_size]; }
@@ -121,6 +123,7 @@ protected:
     virtual float calculateInitQValue(const MCTSNode* node) const;
     virtual void updateTreeValueBound(float old_value, float new_value);
 
+    float reward_discount_;
     std::map<float, int> tree_value_bound_;
     TreeHiddenStateData tree_hidden_state_data_;
 };

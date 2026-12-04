@@ -9,11 +9,12 @@ namespace minizero::actor {
 std::string GumbelZero::getMCTSPolicy(const std::shared_ptr<MCTS>& mcts) const
 {
     // calculate value for non-visisted nodes
+    const float discount = mcts->getRewardDiscount();
     float pi_sum = 0.0f, q_sum = 0.0f;
     for (int i = 0; i < mcts->getRootNode()->getNumChildren(); ++i) {
         MCTSNode* child = mcts->getRootNode()->getChild(i);
         if (child->getCount() == 0) { continue; }
-        float value = child->getNormalizedMean(mcts->getTreeValueBound());
+        float value = child->getNormalizedMean(mcts->getTreeValueBound(), discount);
         pi_sum += child->getPolicy();
         q_sum += child->getPolicy() * value;
     }
@@ -40,7 +41,7 @@ std::string GumbelZero::getMCTSPolicy(const std::shared_ptr<MCTS>& mcts) const
     for (int i = 0; i < mcts->getRootNode()->getNumChildren(); ++i) { max_child_count = fmax(max_child_count, mcts->getRootNode()->getChild(i)->getCount()); }
     for (int i = 0; i < mcts->getRootNode()->getNumChildren(); ++i) {
         MCTSNode* child = mcts->getRootNode()->getChild(i);
-        float value = (child->getCount() == 0 ? non_visited_node_value : child->getNormalizedMean(mcts->getTreeValueBound()));
+        float value = (child->getCount() == 0 ? non_visited_node_value : child->getNormalizedMean(mcts->getTreeValueBound(), discount));
         float logit_without_noise = child->getPolicyLogit() - child->getPolicyNoise();
         float score = logit_without_noise + (config::actor_gumbel_sigma_visit_c + max_child_count) * config::actor_gumbel_sigma_scale_c * value;
         new_logits.insert({child->getAction().getActionID(), score});
@@ -126,12 +127,13 @@ void GumbelZero::sortCandidatesByScore(const std::shared_ptr<MCTS>& mcts)
     float max_child_count = 0;
     for (int i = 0; i < mcts->getRootNode()->getNumChildren(); ++i) { max_child_count = fmax(max_child_count, mcts->getRootNode()->getChild(i)->getCount()); }
     auto& tree_value_bound = mcts->getTreeValueBound();
+    const float discount = mcts->getRewardDiscount();
     sort(candidates_.begin(), candidates_.end(), [&](const MCTSNode* lhs, const MCTSNode* rhs) {
         float min_value = -std::numeric_limits<float>::max();
-        float lhs_value = lhs->getNormalizedMean(tree_value_bound);
+        float lhs_value = lhs->getNormalizedMean(tree_value_bound, discount);
         float lhs_score = lhs->getPolicyLogit() + (config::actor_gumbel_sigma_visit_c + max_child_count) * config::actor_gumbel_sigma_scale_c * lhs_value;
         lhs_score = (lhs->getCount() > 0 ? lhs_score : min_value);
-        float rhs_value = rhs->getNormalizedMean(tree_value_bound);
+        float rhs_value = rhs->getNormalizedMean(tree_value_bound, discount);
         float rhs_score = rhs->getPolicyLogit() + (config::actor_gumbel_sigma_visit_c + max_child_count) * config::actor_gumbel_sigma_scale_c * rhs_value;
         rhs_score = (rhs->getCount() > 0 ? rhs_score : min_value);
         return lhs_score > rhs_score;

@@ -314,9 +314,13 @@ class GalconEntityTransformerNetwork(nn.Module):
         self.embed_dim = embed_dim
         self.pair_scale = 1.0 / math.sqrt(float(embed_dim))
 
-        # Node encoders: strictly exclude raw (x, y), raw (vx, vy), valid flag, and target_idx
+        # Node encoders: strictly exclude raw (x, y), raw (vx, vy), valid flag, and target_idx.
+        # ent_channels = num_input_channels - 2 (30 for 7 ETA buckets -> 27 planet dims; 36 for 10 ETA buckets -> 33 planet dims).
+        self.ent_channels = self.num_input_channels - 2
+        planet_feat_dim = self.ent_channels - 3
+        assert planet_feat_dim >= 13, f"Expected >= 13 planet features, got {planet_feat_dim}"
         self.planet_in = nn.Sequential(
-            nn.Linear(27, d_model),
+            nn.Linear(planet_feat_dim, d_model),
             nn.LayerNorm(d_model),
             nn.GELU(),
             nn.Linear(d_model, d_model),
@@ -489,7 +493,7 @@ class GalconEntityTransformerNetwork(nn.Module):
         f_side = self.max_fleets_per_side
 
         turn_sign = (state[:, -2, 0, 0] - state[:, -1, 0, 0]).unsqueeze(1)
-        ent = state[:, :30, :, 0].transpose(1, 2)  # (B, P_max + 2*F_side, 30)
+        ent = state[:, :self.ent_channels, :, 0].transpose(1, 2)  # (B, P_max + 2*F_side, ent_channels)
 
         p_full = ent[:, :p_max, :]
         f_own_full = ent[:, p_max:p_max + f_side, :]
@@ -539,7 +543,7 @@ class GalconEntityTransformerNetwork(nn.Module):
         e_pp_h = self.pp_edge_enc(e_pp)
         d_pp = 0.25 * flight_pp
 
-        h_p = self.planet_in(p_raw[:, :, 3:30]) * p_valid_f.unsqueeze(-1)
+        h_p = self.planet_in(p_raw[:, :, 3:self.ent_channels]) * p_valid_f.unsqueeze(-1)
 
         if has_fleets:
             if f_own_act > 0 and f_ene_act > 0:
