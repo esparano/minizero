@@ -5,6 +5,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def _make_alibi_slopes(num_heads: int, alibi_slopes: Tuple[float, ...] = (2.0, 0.5, -1.0, -4.0)) -> torch.Tensor:
+    slopes = list(alibi_slopes)
+    while len(slopes) < num_heads:
+        slopes.append(-4.0)
+    return torch.tensor(slopes[:num_heads], dtype=torch.float32)
+
+
 class EdgeBiasedAttention(nn.Module):
     """Fused SDPA multi-head self/cross-attention with ALiBi distance-decay init
     and learned pairwise geometric bias from pre-encoded edge embeddings.
@@ -38,10 +45,7 @@ class EdgeBiasedAttention(nn.Module):
         self.out_proj = nn.Linear(d_model, d_model)
 
         # Learnable per-head ALiBi distance-decay slopes initialized from local -> global
-        slopes = list(alibi_slopes)
-        while len(slopes) < num_heads:
-            slopes.append(-4.0)
-        init_slopes = torch.tensor(slopes[:num_heads], dtype=torch.float32).view(1, num_heads, 1, 1)
+        init_slopes = _make_alibi_slopes(num_heads, alibi_slopes).view(1, num_heads, 1, 1)
         self.dist_slope = nn.Parameter(init_slopes)
 
         nn.init.zeros_(self.edge_bias.weight)
@@ -56,16 +60,6 @@ class EdgeBiasedAttention(nn.Module):
         edge_dist: torch.Tensor,
         key_valid: torch.Tensor,
     ) -> torch.Tensor:
-        """
-        Args:
-            q_in:      (B, Nq, D)
-            kv_in:     (B, Nk, D)
-            e_hid:     (B, Nq, Nk, E_hid) pre-encoded pairwise edge embedding
-            edge_dist: (B, Nq, Nk) physical flight time scaled (~1.0 per 4s)
-            key_valid: (B, Nk) bool
-        Returns:
-            (B, Nq, D)
-        """
         bsz = q_in.shape[0]
         nq = q_in.shape[1]
         nk = kv_in.shape[1]
@@ -82,12 +76,60 @@ class EdgeBiasedAttention(nn.Module):
 
         bias = self.edge_bias(e_hid).permute(0, 3, 1, 2) - F.softplus(self.dist_slope) * edge_dist.unsqueeze(1)
         kv_mask = key_valid.unsqueeze(1).unsqueeze(2)
-        # Finite -1e4 mask keeps softmax finite even on all-False key rows (e.g. turn 0 with 0 fleets),
-        # and multiplying by has_any zeroes out those rows cleanly with exact finite gradients.
-        bias = bias.masked_fill(~kv_mask, -1.0e4)
+        bias = bias.masked_fill(~kv_mask, -1.0e4).to(q.dtype)
         ctx = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
         has_any = key_valid.any(dim=1).to(ctx.dtype).view(bsz, 1, 1, 1)
         ctx = (ctx * has_any).transpose(1, 2).reshape(bsz, nq, self.d_model)
+        return self.out_proj(ctx)
+
+
+class PrecomputedBiasAttention(nn.Module):
+    """Fused SDPA attention consuming precomputed per-layer edge biases."""
+
+    def __init__(self, d_model: int, num_heads: int, is_self: bool = False):
+        super(PrecomputedBiasAttention, self).__init__()
+        assert d_model % num_heads == 0
+        self.d_model = int(d_model)
+        self.num_heads = int(num_heads)
+        self.head_dim = self.d_model // self.num_heads
+        self.is_self = bool(is_self)
+
+        if self.is_self:
+            self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+            self.q_proj = nn.Identity()
+            self.kv_proj = nn.Identity()
+        else:
+            self.qkv = nn.Identity()
+            self.q_proj = nn.Linear(d_model, d_model, bias=False)
+            self.kv_proj = nn.Linear(d_model, 2 * d_model, bias=False)
+
+        self.out_proj = nn.Linear(d_model, d_model)
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def forward(
+        self,
+        q_in: torch.Tensor,
+        kv_in: torch.Tensor,
+        attn_bias: torch.Tensor,
+        has_any: torch.Tensor,
+    ) -> torch.Tensor:
+        bsz = q_in.shape[0]
+        nq = q_in.shape[1]
+        nk = kv_in.shape[1]
+        h = self.num_heads
+        hd = self.head_dim
+
+        if self.is_self:
+            qkv = self.qkv(q_in).reshape(bsz, nq, 3, h, hd).permute(2, 0, 3, 1, 4)
+            q, k, v = qkv[0], qkv[1], qkv[2]
+        else:
+            q = self.q_proj(q_in).reshape(bsz, nq, h, hd).transpose(1, 2)
+            kv = self.kv_proj(kv_in).reshape(bsz, nk, 2, h, hd).permute(2, 0, 3, 1, 4)
+            k, v = kv[0], kv[1]
+
+        ctx = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias.to(q.dtype))
+        ctx = (ctx * has_any.to(ctx.dtype)).transpose(1, 2).reshape(bsz, nq, self.d_model)
         return self.out_proj(ctx)
 
 
@@ -157,6 +199,254 @@ class BipartiteEntityLayer(nn.Module):
             h_f = (h_f + self.ffn_f(h_f)) * f_valid_f
 
         return h_p, h_f
+
+
+class FastBipartiteEntityLayer(nn.Module):
+    """Mathematically identical to BipartiteEntityLayer, consuming precomputed edge biases."""
+
+    def __init__(self, d_model: int, num_heads: int, ffn_dim: int):
+        super(FastBipartiteEntityLayer, self).__init__()
+        self.norm_p_f2p = nn.LayerNorm(d_model)
+        self.norm_f_f2p = nn.LayerNorm(d_model)
+        self.attn_f2p = PrecomputedBiasAttention(d_model, num_heads, is_self=False)
+
+        self.norm_p_self = nn.LayerNorm(d_model)
+        self.attn_p2p = PrecomputedBiasAttention(d_model, num_heads, is_self=True)
+        self.ffn_p = PreLNFFN(d_model, ffn_dim)
+
+        self.norm_f_p2f = nn.LayerNorm(d_model)
+        self.norm_p_p2f = nn.LayerNorm(d_model)
+        self.attn_p2f = PrecomputedBiasAttention(d_model, num_heads, is_self=False)
+        self.ffn_f = PreLNFFN(d_model, ffn_dim)
+
+    def forward(
+        self,
+        h_p: torch.Tensor,
+        h_f: torch.Tensor,
+        b_pp: torch.Tensor,
+        b_pf: torch.Tensor,
+        b_fp: torch.Tensor,
+        p_valid_f: torch.Tensor,
+        f_valid_f: torch.Tensor,
+        has_any_p: torch.Tensor,
+        has_any_f: torch.Tensor,
+        has_fleets: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if has_fleets:
+            h_p = h_p + self.attn_f2p(self.norm_p_f2p(h_p), self.norm_f_f2p(h_f), b_pf, has_any_f)
+            h_p = h_p * p_valid_f
+
+        p_norm = self.norm_p_self(h_p)
+        h_p = h_p + self.attn_p2p(p_norm, p_norm, b_pp, has_any_p)
+        h_p = (h_p + self.ffn_p(h_p)) * p_valid_f
+
+        if has_fleets:
+            h_f = h_f + self.attn_p2f(self.norm_f_p2f(h_f), self.norm_p_p2f(h_p), b_fp, has_any_p)
+            h_f = (h_f + self.ffn_f(h_f)) * f_valid_f
+
+        return h_p, h_f
+
+
+class FastBipartiteTrunk(nn.Module):
+    """Precomputes all L x H edge attention biases in two batched matmuls before running layers."""
+
+    def __init__(self, num_blocks: int, d_model: int, num_heads: int, ffn_dim: int, edge_hidden: int = 32):
+        super(FastBipartiteTrunk, self).__init__()
+        self.num_blocks = int(num_blocks)
+        self.num_heads = int(num_heads)
+        lh = self.num_blocks * self.num_heads
+
+        self.pp_bias_proj = nn.Linear(edge_hidden, lh, bias=False)
+        self.fp_bias_proj = nn.Linear(edge_hidden, 2 * lh, bias=False)
+        nn.init.zeros_(self.pp_bias_proj.weight)
+        nn.init.zeros_(self.fp_bias_proj.weight)
+
+        base_slopes = _make_alibi_slopes(self.num_heads).view(1, 1, self.num_heads, 1, 1)
+        self.pp_dist_slope = nn.Parameter(base_slopes.repeat(1, self.num_blocks, 1, 1, 1).clone())
+        self.fp_dist_slope = nn.Parameter(base_slopes.repeat(1, self.num_blocks, 1, 1, 1).clone())
+        self.pf_dist_slope = nn.Parameter(base_slopes.repeat(1, self.num_blocks, 1, 1, 1).clone())
+
+        self.layers = nn.ModuleList([
+            FastBipartiteEntityLayer(d_model, self.num_heads, ffn_dim)
+            for _ in range(self.num_blocks)
+        ])
+
+    def forward(
+        self,
+        h_p: torch.Tensor,
+        h_f: torch.Tensor,
+        e_pp_h: torch.Tensor,
+        d_pp: torch.Tensor,
+        e_fp_h: torch.Tensor,
+        d_fp: torch.Tensor,
+        d_pf: torch.Tensor,
+        p_valid: torch.Tensor,
+        f_valid: torch.Tensor,
+        has_fleets: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        bsz = h_p.shape[0]
+        p_act = h_p.shape[1]
+        l = self.num_blocks
+        h = self.num_heads
+
+        p_valid_f = p_valid.to(h_p.dtype).unsqueeze(-1)
+        has_any_p = p_valid.any(dim=1).to(h_p.dtype).view(bsz, 1, 1, 1)
+
+        b_pp = self.pp_bias_proj(e_pp_h).view(bsz, p_act, p_act, l, h).permute(0, 3, 4, 1, 2)
+        b_pp = b_pp - F.softplus(self.pp_dist_slope) * d_pp.unsqueeze(1).unsqueeze(2)
+        b_pp = b_pp.masked_fill(~p_valid.view(bsz, 1, 1, 1, p_act), -1.0e4).to(h_p.dtype)
+
+        if has_fleets:
+            f_act = h_f.shape[1]
+            f_valid_f = f_valid.to(h_f.dtype).unsqueeze(-1)
+            has_any_f = f_valid.any(dim=1).to(h_f.dtype).view(bsz, 1, 1, 1)
+
+            fp_all = self.fp_bias_proj(e_fp_h).view(bsz, f_act, p_act, 2, l, h)
+            b_fp = fp_all[:, :, :, 0].permute(0, 3, 4, 1, 2) - F.softplus(self.fp_dist_slope) * d_fp.unsqueeze(1).unsqueeze(2)
+            b_fp = b_fp.masked_fill(~p_valid.view(bsz, 1, 1, 1, p_act), -1.0e4).to(h_p.dtype)
+
+            b_pf = fp_all[:, :, :, 1].permute(0, 3, 4, 2, 1) - F.softplus(self.pf_dist_slope) * d_pf.unsqueeze(1).unsqueeze(2)
+            b_pf = b_pf.masked_fill(~f_valid.view(bsz, 1, 1, 1, f_act), -1.0e4).to(h_p.dtype)
+        else:
+            f_valid_f = torch.zeros((bsz, 1, 1), device=h_p.device, dtype=h_p.dtype)
+            has_any_f = torch.zeros((bsz, 1, 1, 1), device=h_p.device, dtype=h_p.dtype)
+            b_fp = torch.zeros((bsz, l, h, 1, p_act), device=h_p.device, dtype=h_p.dtype)
+            b_pf = torch.zeros((bsz, l, h, p_act, 1), device=h_p.device, dtype=h_p.dtype)
+
+        for idx, layer in enumerate(self.layers):
+            h_p, h_f = layer(
+                h_p, h_f,
+                b_pp[:, idx], b_pf[:, idx], b_fp[:, idx],
+                p_valid_f, f_valid_f, has_any_p, has_any_f, has_fleets,
+            )
+        return h_p, h_f
+
+
+class UnifiedEntityLayer(nn.Module):
+    """Single unified [planets, fleets] Pre-LN self-attention + FFN block (2 LayerNorms total)."""
+
+    def __init__(self, d_model: int, num_heads: int, ffn_dim: int):
+        super(UnifiedEntityLayer, self).__init__()
+        assert d_model % num_heads == 0
+        self.d_model = int(d_model)
+        self.num_heads = int(num_heads)
+        self.head_dim = self.d_model // self.num_heads
+
+        self.norm_attn = nn.LayerNorm(d_model)
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.out_proj = nn.Linear(d_model, d_model)
+        self.ffn = PreLNFFN(d_model, ffn_dim)
+
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def forward(self, h: torch.Tensor, attn_bias: torch.Tensor, valid_f: torch.Tensor) -> torch.Tensor:
+        bsz = h.shape[0]
+        n = h.shape[1]
+        h_n = self.norm_attn(h)
+        qkv = self.qkv(h_n).reshape(bsz, n, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        ctx = F.scaled_dot_product_attention(qkv[0], qkv[1], qkv[2], attn_mask=attn_bias.to(qkv.dtype))
+        ctx = ctx.transpose(1, 2).reshape(bsz, n, self.d_model)
+        h = h + self.out_proj(ctx)
+        h = (h + self.ffn(h)) * valid_f
+        return h
+
+
+class UnifiedEntityTrunk(nn.Module):
+    """Unified [planets, fleets] Transformer trunk with precomputed pairwise edge + ALiBi biases."""
+
+    def __init__(self, num_blocks: int, d_model: int, num_heads: int, ffn_dim: int, edge_hidden: int = 32):
+        super(UnifiedEntityTrunk, self).__init__()
+        self.num_blocks = int(num_blocks)
+        self.num_heads = int(num_heads)
+        lh = self.num_blocks * self.num_heads
+
+        self.type_emb_p = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
+        self.type_emb_f = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
+
+        self.pp_bias_proj = nn.Linear(edge_hidden, lh, bias=False)
+        self.fp_bias_proj = nn.Linear(edge_hidden, 2 * lh, bias=False)
+        nn.init.zeros_(self.pp_bias_proj.weight)
+        nn.init.zeros_(self.fp_bias_proj.weight)
+
+        base_slopes = _make_alibi_slopes(self.num_heads).view(1, 1, self.num_heads, 1, 1)
+        self.pp_dist_slope = nn.Parameter(base_slopes.repeat(1, self.num_blocks, 1, 1, 1).clone())
+        self.fp_dist_slope = nn.Parameter(base_slopes.repeat(1, self.num_blocks, 1, 1, 1).clone())
+        self.pf_dist_slope = nn.Parameter(base_slopes.repeat(1, self.num_blocks, 1, 1, 1).clone())
+        self.ff_dist_slope = nn.Parameter(base_slopes.repeat(1, self.num_blocks, 1, 1, 1).clone())
+
+        # Learned per-layer, per-head relation bias: [P->P, P->F, F->P, F->F]
+        self.rel_bias = nn.Parameter(torch.zeros(1, self.num_blocks, self.num_heads, 4))
+
+        self.layers = nn.ModuleList([
+            UnifiedEntityLayer(d_model, self.num_heads, ffn_dim)
+            for _ in range(self.num_blocks)
+        ])
+
+    def forward(
+        self,
+        h_p: torch.Tensor,
+        h_f: torch.Tensor,
+        e_pp_h: torch.Tensor,
+        d_pp: torch.Tensor,
+        e_fp_h: torch.Tensor,
+        d_fp: torch.Tensor,
+        d_pf: torch.Tensor,
+        fx: torch.Tensor,
+        fy: torch.Tensor,
+        p_valid: torch.Tensor,
+        f_valid: torch.Tensor,
+        has_fleets: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        bsz = h_p.shape[0]
+        p_act = h_p.shape[1]
+        l = self.num_blocks
+        h = self.num_heads
+
+        p_valid_f = p_valid.to(h_p.dtype).unsqueeze(-1)
+        h_p = (h_p + self.type_emb_p.to(h_p.dtype)) * p_valid_f
+
+        b_pp = self.pp_bias_proj(e_pp_h).view(bsz, p_act, p_act, l, h).permute(0, 3, 4, 1, 2)
+        b_pp = b_pp - F.softplus(self.pp_dist_slope) * d_pp.unsqueeze(1).unsqueeze(2)
+        b_pp = b_pp + self.rel_bias[:, :, :, 0].unsqueeze(-1).unsqueeze(-1)
+
+        if has_fleets:
+            f_act = h_f.shape[1]
+            f_valid_f = f_valid.to(h_f.dtype).unsqueeze(-1)
+            h_f = (h_f + self.type_emb_f.to(h_f.dtype)) * f_valid_f
+
+            fp_all = self.fp_bias_proj(e_fp_h).view(bsz, f_act, p_act, 2, l, h)
+            b_fp = fp_all[:, :, :, 0].permute(0, 3, 4, 1, 2) - F.softplus(self.fp_dist_slope) * d_fp.unsqueeze(1).unsqueeze(2)
+            b_fp = b_fp + self.rel_bias[:, :, :, 2].unsqueeze(-1).unsqueeze(-1)
+
+            b_pf = fp_all[:, :, :, 1].permute(0, 3, 4, 2, 1) - F.softplus(self.pf_dist_slope) * d_pf.unsqueeze(1).unsqueeze(2)
+            b_pf = b_pf + self.rel_bias[:, :, :, 1].unsqueeze(-1).unsqueeze(-1)
+
+            dx_ff = fx.unsqueeze(1) - fx.unsqueeze(2)
+            dy_ff = fy.unsqueeze(1) - fy.unsqueeze(2)
+            d_ff = torch.sqrt(dx_ff * dx_ff + dy_ff * dy_ff + 1.0e-8)
+            b_ff = -F.softplus(self.ff_dist_slope) * d_ff.unsqueeze(1).unsqueeze(2)
+            b_ff = b_ff + self.rel_bias[:, :, :, 3].unsqueeze(-1).unsqueeze(-1)
+
+            b_top = torch.cat([b_pp, b_pf], dim=-1)
+            b_bot = torch.cat([b_fp, b_ff], dim=-1)
+            b_all = torch.cat([b_top, b_bot], dim=-2)
+
+            valid_all = torch.cat([p_valid, f_valid], dim=1)
+            n_all = p_act + f_act
+            b_all = b_all.masked_fill(~valid_all.view(bsz, 1, 1, 1, n_all), -1.0e4).to(h_p.dtype)
+
+            h_all = torch.cat([h_p, h_f], dim=1)
+            valid_all_f = valid_all.to(h_all.dtype).unsqueeze(-1)
+            for idx, layer in enumerate(self.layers):
+                h_all = layer(h_all, b_all[:, idx], valid_all_f)
+            return h_all[:, :p_act, :], h_all[:, p_act:, :]
+        else:
+            b_all = b_pp.masked_fill(~p_valid.view(bsz, 1, 1, 1, p_act), -1.0e4).to(h_p.dtype)
+            h_all = h_p
+            for idx, layer in enumerate(self.layers):
+                h_all = layer(h_all, b_all[:, idx], p_valid_f)
+            return h_all, h_f
 
 
 class EntityConditionalPercentageHead(nn.Module):
@@ -231,7 +521,7 @@ class EntityConditionalPercentageHead(nn.Module):
         edge_vec = torch.stack([e0, e1], dim=-1)
 
         h = F.relu(self.src_fc(p_src) + self.dst_fc(p_dst) + glob_h + self.edge_fc(edge_vec))
-        return self.out_fc(h)
+        return self.out_fc(h).to(pct_feat.dtype)
 
     @torch.jit.export
     def get_weights(self) -> Dict[str, torch.Tensor]:
@@ -247,20 +537,15 @@ class EntityConditionalPercentageHead(nn.Module):
 
 
 class GalconEntityTransformerNetwork(nn.Module):
-    """Size- & shape-agnostic Bipartite Planet/Fleet Entity Transformer for AlphaZero Galcon.
+    """Size- & shape-agnostic Planet/Fleet Entity Transformer for AlphaZero Galcon.
 
-    Input state tensor: (B, 32, P_max + 2*F_side, 1)
-      - rows [0 .. P_max-1]:                   planet tokens
-      - rows [P_max .. P_max+F_side-1]:        friendly fleet tokens (cur_player)
-      - rows [P_max+F_side .. P_max+2*F_side]: enemy fleet tokens
-      - channels 0..29: entity features (see GalconEnv::getEntityFeatures)
-      - channels 30..31: P1 / P2 turn-indicator planes (used solely for turn_sign value flip)
+    Variants:
+      - "bipartite": original BipartiteEntityLayer trunk (baseline)
+      - "fast":      bipartite trunk with precomputed batched edge biases (lossless #1)
+      - "unified":   unified [planets, fleets] self-attention trunk with precomputed biases (#3)
 
-    Outputs:
-      - policy_logit: (B, pair_action_size) = 1 + P_max^2 (+ F_side*P_max if redir)
-      - policy:       softmax(policy_logit, dim=1)
-      - value:        (B, 1) in P1 perspective
-      - pct_feat:     (B, C_p + 4, P_max, 1) when num_send_pcts > 1
+    Supports both forward(state) (legacy dynamic GPU->CPU sync) and
+    forward_with_counts(state, p_act, f_own_act, f_ene_act) (zero-sync CPU-computed / bucketed #2).
     """
 
     def __init__(
@@ -282,6 +567,7 @@ class GalconEntityTransformerNetwork(nn.Module):
         num_send_pcts: int = 1,
         pair_action_size: int = 0,
         pct_head_hidden_dim: int = 64,
+        variant: str = "bipartite",
     ):
         super(GalconEntityTransformerNetwork, self).__init__()
         self.game_name = game_name
@@ -303,6 +589,8 @@ class GalconEntityTransformerNetwork(nn.Module):
         self.has_pct_head = (self.num_send_pcts > 1)
         self.has_redirect = (self.pair_action_size > 1 + self.max_planets * self.max_planets)
         self.is_entity_transformer = True
+        self.variant = str(variant).lower()
+        assert self.variant in ("bipartite", "fast", "unified"), f"Unknown entity transformer variant: {variant}"
 
         d_model = self.num_hidden_channels
         num_heads = 4
@@ -315,7 +603,6 @@ class GalconEntityTransformerNetwork(nn.Module):
         self.pair_scale = 1.0 / math.sqrt(float(embed_dim))
 
         # Node encoders: strictly exclude raw (x, y), raw (vx, vy), valid flag, and target_idx.
-        # ent_channels = num_input_channels - 2 (30 for 7 ETA buckets -> 27 planet dims; 36 for 10 ETA buckets -> 33 planet dims).
         self.ent_channels = self.num_input_channels - 2
         planet_feat_dim = self.ent_channels - 3
         assert planet_feat_dim >= 13, f"Expected >= 13 planet features, got {planet_feat_dim}"
@@ -336,10 +623,27 @@ class GalconEntityTransformerNetwork(nn.Module):
         self.pp_edge_enc = nn.Sequential(nn.Linear(8, edge_hidden), nn.SiLU())
         self.fp_edge_enc = nn.Sequential(nn.Linear(9, edge_hidden), nn.SiLU())
 
-        self.layers = nn.ModuleList([
-            BipartiteEntityLayer(d_model, num_heads, ffn_dim, edge_hidden=edge_hidden)
-            for _ in range(self.num_blocks)
-        ])
+        if self.variant == "fast":
+            self.layers = nn.ModuleList()
+            self.fast_trunk = FastBipartiteTrunk(
+                self.num_blocks, d_model, num_heads, ffn_dim, edge_hidden=edge_hidden
+            )
+            self.unified_trunk = None
+        elif self.variant == "unified":
+            self.layers = nn.ModuleList()
+            self.fast_trunk = None
+            # Unified layer replaces two 2*d_model FFNs with one 4*d_model FFN for matched capacity
+            self.unified_trunk = UnifiedEntityTrunk(
+                self.num_blocks, d_model, num_heads, 4 * d_model, edge_hidden=edge_hidden
+            )
+        else:
+            self.layers = nn.ModuleList([
+                BipartiteEntityLayer(d_model, num_heads, ffn_dim, edge_hidden=edge_hidden)
+                for _ in range(self.num_blocks)
+            ])
+            self.fast_trunk = None
+            self.unified_trunk = None
+
         self.final_norm_p = nn.LayerNorm(d_model)
         self.final_norm_f = nn.LayerNorm(d_model)
 
@@ -464,6 +768,10 @@ class GalconEntityTransformerNetwork(nn.Module):
         return self.pair_action_size
 
     @torch.jit.export
+    def get_entity_dims(self) -> Tuple[int, int]:
+        return (self.max_planets, self.max_fleets_per_side)
+
+    @torch.jit.export
     def score_pct(self, pct_feat: torch.Tensor, src_idx: torch.Tensor, dst_idx: torch.Tensor) -> torch.Tensor:
         if self.pct_head is not None:
             return self.pct_head(pct_feat, src_idx, dst_idx)
@@ -485,40 +793,40 @@ class GalconEntityTransformerNetwork(nn.Module):
         has_any = (valid.sum(dim=1, keepdim=True) > 0).to(x.dtype)
         return mean_v, max_raw * has_any
 
-    def forward(self, state: torch.Tensor) -> Dict[str, torch.Tensor]:
+    def _forward_core(
+        self,
+        state: torch.Tensor,
+        p_act: int,
+        f_own_act: int,
+        f_ene_act: int,
+    ) -> Dict[str, torch.Tensor]:
         bsz = state.shape[0]
         device = state.device
         dtype = state.dtype
         p_max = self.max_planets
         f_side = self.max_fleets_per_side
 
-        turn_sign = (state[:, -2, 0, 0] - state[:, -1, 0, 0]).unsqueeze(1)
-        ent = state[:, :self.ent_channels, :, 0].transpose(1, 2)  # (B, P_max + 2*F_side, ent_channels)
-
-        p_full = ent[:, :p_max, :]
-        f_own_full = ent[:, p_max:p_max + f_side, :]
-        f_ene_full = ent[:, p_max + f_side:p_max + 2 * f_side, :]
-
-        p_valid_full = p_full[:, :, 0] > 0.5
-        f_own_valid_full = f_own_full[:, :, 0] > 0.5
-        f_ene_valid_full = f_ene_full[:, :, 0] > 0.5
-
-        # Single batched GPU->CPU sync for dynamic active-entity slicing
-        counts_cpu = torch.stack([
-            p_valid_full.sum(dim=1).max(),
-            f_own_valid_full.sum(dim=1).max(),
-            f_ene_valid_full.sum(dim=1).max(),
-        ]).to(torch.device("cpu"))
-        p_act = int(counts_cpu[0].item())
         if p_act < 1:
             p_act = 1
-        f_own_act = int(counts_cpu[1].item())
-        f_ene_act = int(counts_cpu[2].item())
+        elif p_act > p_max:
+            p_act = p_max
+        if f_own_act < 0:
+            f_own_act = 0
+        elif f_own_act > f_side:
+            f_own_act = f_side
+        if f_ene_act < 0:
+            f_ene_act = 0
+        elif f_ene_act > f_side:
+            f_ene_act = f_side
+
         f_act = f_own_act + f_ene_act
         has_fleets = f_act > 0
 
-        p_raw = p_full[:, :p_act, :]
-        p_valid = p_valid_full[:, :p_act]
+        turn_sign = (state[:, -2, 0, 0] - state[:, -1, 0, 0]).unsqueeze(1)
+        ent = state[:, :self.ent_channels, :, 0].transpose(1, 2)  # (B, P_max + 2*F_side, ent_channels)
+
+        p_raw = ent[:, :p_act, :]
+        p_valid = p_raw[:, :, 0] > 0.5
         p_valid_f = p_valid.to(dtype)
 
         # Planet pairwise geometry (B, P_act, P_act)
@@ -543,18 +851,19 @@ class GalconEntityTransformerNetwork(nn.Module):
         e_pp_h = self.pp_edge_enc(e_pp)
         d_pp = 0.25 * flight_pp
 
-        h_p = self.planet_in(p_raw[:, :, 3:self.ent_channels]) * p_valid_f.unsqueeze(-1)
+        h_p = self.planet_in(p_raw[:, :, 3:self.ent_channels])
+        h_p = h_p * p_valid.to(h_p.dtype).unsqueeze(-1)
 
         if has_fleets:
+            f_own_full = ent[:, p_max:p_max + f_side, :]
+            f_ene_full = ent[:, p_max + f_side:p_max + 2 * f_side, :]
             if f_own_act > 0 and f_ene_act > 0:
                 f_raw = torch.cat([f_own_full[:, :f_own_act, :], f_ene_full[:, :f_ene_act, :]], dim=1)
-                f_valid = torch.cat([f_own_valid_full[:, :f_own_act], f_ene_valid_full[:, :f_ene_act]], dim=1)
             elif f_own_act > 0:
                 f_raw = f_own_full[:, :f_own_act, :]
-                f_valid = f_own_valid_full[:, :f_own_act]
             else:
                 f_raw = f_ene_full[:, :f_ene_act, :]
-                f_valid = f_ene_valid_full[:, :f_ene_act]
+            f_valid = f_raw[:, :, 0] > 0.5
             f_valid_f = f_valid.to(dtype)
 
             fx = f_raw[:, :, 1]
@@ -590,39 +899,49 @@ class GalconEntityTransformerNetwork(nn.Module):
                 [f_raw[:, :, 3:10], f_raw[:, :, 12:13], f_raw[:, :, 14:20]],
                 dim=-1,
             )
-            h_f = self.fleet_in(f_node_feat) * f_valid_f.unsqueeze(-1)
+            h_f = self.fleet_in(f_node_feat)
+            h_f = h_f * f_valid.to(h_f.dtype).unsqueeze(-1)
         else:
             f_valid = torch.zeros((bsz, 1), device=device, dtype=torch.bool)
-            h_f = torch.zeros((bsz, 1, self.num_hidden_channels), device=device, dtype=dtype)
+            fx = torch.zeros((bsz, 1), device=device, dtype=dtype)
+            fy = torch.zeros((bsz, 1), device=device, dtype=dtype)
+            h_f = torch.zeros((bsz, 1, self.num_hidden_channels), device=device, dtype=h_p.dtype)
             e_fp = torch.zeros((bsz, 1, p_act, 9), device=device, dtype=dtype)
-            e_fp_h = torch.zeros((bsz, 1, p_act, 32), device=device, dtype=dtype)
-            e_pf_h = torch.zeros((bsz, p_act, 1, 32), device=device, dtype=dtype)
+            e_fp_h = torch.zeros((bsz, 1, p_act, 32), device=device, dtype=e_pp_h.dtype)
+            e_pf_h = torch.zeros((bsz, p_act, 1, 32), device=device, dtype=e_pp_h.dtype)
             d_fp = torch.zeros((bsz, 1, p_act), device=device, dtype=dtype)
             d_pf = torch.zeros((bsz, p_act, 1), device=device, dtype=dtype)
 
-        # Bipartite Transformer trunk
-        for layer in self.layers:
-            h_p, h_f = layer(h_p, h_f, e_pp_h, d_pp, e_fp_h, e_pf_h, d_fp, d_pf, p_valid, f_valid, has_fleets)
+        # Transformer trunk
+        if self.fast_trunk is not None:
+            h_p, h_f = self.fast_trunk(h_p, h_f, e_pp_h, d_pp, e_fp_h, d_fp, d_pf, p_valid, f_valid, has_fleets)
+        elif self.unified_trunk is not None:
+            h_p, h_f = self.unified_trunk(h_p, h_f, e_pp_h, d_pp, e_fp_h, d_fp, d_pf, fx, fy, p_valid, f_valid, has_fleets)
+        else:
+            for layer in self.layers:
+                h_p, h_f = layer(h_p, h_f, e_pp_h, d_pp, e_fp_h, e_pf_h, d_fp, d_pf, p_valid, f_valid, has_fleets)
 
-        h_p = self.final_norm_p(h_p) * p_valid_f.unsqueeze(-1)
+        h_p = self.final_norm_p(h_p) * p_valid.to(h_p.dtype).unsqueeze(-1)
         if has_fleets:
-            h_f = self.final_norm_f(h_f) * f_valid.to(dtype).unsqueeze(-1)
+            h_f = self.final_norm_f(h_f) * f_valid.to(h_f.dtype).unsqueeze(-1)
 
         # Policy features
-        p_pol = F.relu(self.p_policy_norm(self.p_policy_proj(h_p))) * p_valid_f.unsqueeze(-1)
+        p_pol = F.relu(self.p_policy_norm(self.p_policy_proj(h_p)))
+        p_pol = p_pol * p_valid.to(p_pol.dtype).unsqueeze(-1)
         p_pol_mean, p_pol_max = self._masked_mean_max(p_pol, p_valid)
 
         if has_fleets:
-            f_pol = F.relu(self.f_policy_norm(self.f_policy_proj(h_f))) * f_valid.to(dtype).unsqueeze(-1)
+            f_pol = F.relu(self.f_policy_norm(self.f_policy_proj(h_f)))
+            f_pol = f_pol * f_valid.to(f_pol.dtype).unsqueeze(-1)
             f_pol_mean, f_pol_max = self._masked_mean_max(f_pol, f_valid)
         else:
-            f_pol = torch.zeros((bsz, 1, self.policy_ch), device=device, dtype=dtype)
-            f_pol_mean = torch.zeros((bsz, self.policy_ch), device=device, dtype=dtype)
-            f_pol_max = torch.zeros((bsz, self.policy_ch), device=device, dtype=dtype)
+            f_pol = torch.zeros((bsz, 1, self.policy_ch), device=device, dtype=p_pol.dtype)
+            f_pol_mean = torch.zeros((bsz, self.policy_ch), device=device, dtype=p_pol.dtype)
+            f_pol_max = torch.zeros((bsz, self.policy_ch), device=device, dtype=p_pol.dtype)
 
         # PASS logit
         pass_in = torch.cat([p_pol_mean, p_pol_max, f_pol_mean, f_pol_max], dim=-1)
-        pass_logit = self.pass_fc2(F.relu(self.pass_norm(self.pass_fc1(pass_in))))
+        pass_logit = self.pass_fc2(F.relu(self.pass_norm(self.pass_fc1(pass_in)))).to(dtype)
 
         # Planet send pair logits (B, P_act, P_act) -> scatter into (B, P_max, P_max)
         u_send = self.send_src_proj(p_pol)
@@ -632,7 +951,7 @@ class GalconEntityTransformerNetwork(nn.Module):
             + self.send_src_bias(p_pol)
             + self.send_dst_bias(p_pol).transpose(-2, -1)
             + self.send_edge_out(e_pp_h).squeeze(-1)
-        )
+        ).to(dtype)
         p_own_mine = p_valid & (p_raw[:, :, 3] > 0.5)
         send_valid = p_own_mine.unsqueeze(2) & p_valid.unsqueeze(1) & (eye_p < 0.5)
         send_act = send_act.masked_fill(~send_valid, -1.0e4)
@@ -653,7 +972,7 @@ class GalconEntityTransformerNetwork(nn.Module):
                     + self.redir_src_bias(f_own_pol)
                     + self.redir_dst_bias(p_pol).transpose(-2, -1)
                     + self.redir_edge_out(e_fp_h_own).squeeze(-1)
-                )
+                ).to(dtype)
                 f_own_v = f_valid[:, :f_own_act]
                 is_tgt_own = e_fp[:, :f_own_act, :, 8] > 0.5
                 redir_valid = f_own_v.unsqueeze(2) & p_valid.unsqueeze(1) & (~is_tgt_own)
@@ -663,6 +982,7 @@ class GalconEntityTransformerNetwork(nn.Module):
         else:
             policy_logit = torch.cat([pass_logit, send_flat], dim=-1)
 
+        policy_logit = policy_logit.float()
         policy = torch.softmax(policy_logit, dim=1)
 
         # Value head (size-agnostic masked global pooling)
@@ -670,11 +990,11 @@ class GalconEntityTransformerNetwork(nn.Module):
         if has_fleets:
             hf_mean, hf_max = self._masked_mean_max(h_f, f_valid)
         else:
-            hf_mean = torch.zeros((bsz, self.num_hidden_channels), device=device, dtype=dtype)
-            hf_max = torch.zeros((bsz, self.num_hidden_channels), device=device, dtype=dtype)
+            hf_mean = torch.zeros((bsz, self.num_hidden_channels), device=device, dtype=h_p.dtype)
+            hf_max = torch.zeros((bsz, self.num_hidden_channels), device=device, dtype=h_p.dtype)
         val_in = torch.cat([hp_mean, hp_max, hf_mean, hf_max], dim=-1)
         val_h = F.relu(self.val_norm(self.val_fc1(val_in)))
-        value = torch.tanh(self.val_fc2(val_h)) * turn_sign
+        value = torch.tanh(self.val_fc2(val_h).float()) * turn_sign.float()
 
         out: Dict[str, torch.Tensor] = {
             "policy_logit": policy_logit,
@@ -683,10 +1003,38 @@ class GalconEntityTransformerNetwork(nn.Module):
         }
         if self.has_pct_head:
             pct_feat = torch.zeros((bsz, self.policy_ch + 4, p_max, 1), device=device, dtype=dtype)
-            pct_feat[:, :self.policy_ch, :p_act, 0] = p_pol.transpose(1, 2)
+            pct_feat[:, :self.policy_ch, :p_act, 0] = p_pol.transpose(1, 2).to(dtype)
             pct_feat[:, self.policy_ch, :p_act, 0] = p_valid_f
             pct_feat[:, self.policy_ch + 1, :p_act, 0] = px
             pct_feat[:, self.policy_ch + 2, :p_act, 0] = py
             pct_feat[:, self.policy_ch + 3, :p_act, 0] = pr
             out["pct_feat"] = pct_feat
         return out
+
+    @torch.jit.export
+    def forward_with_counts(
+        self,
+        state: torch.Tensor,
+        p_act: int,
+        f_own_act: int,
+        f_ene_act: int,
+    ) -> Dict[str, torch.Tensor]:
+        return self._forward_core(state, p_act, f_own_act, f_ene_act)
+
+    def forward(self, state: torch.Tensor) -> Dict[str, torch.Tensor]:
+        p_max = self.max_planets
+        f_side = self.max_fleets_per_side
+        valid_ch = state[:, 0, :, 0] > 0.5
+        p_valid_full = valid_ch[:, :p_max]
+        f_own_valid_full = valid_ch[:, p_max:p_max + f_side]
+        f_ene_valid_full = valid_ch[:, p_max + f_side:p_max + 2 * f_side]
+
+        counts_cpu = torch.stack([
+            p_valid_full.sum(dim=1).max(),
+            f_own_valid_full.sum(dim=1).max(),
+            f_ene_valid_full.sum(dim=1).max(),
+        ]).to(torch.device("cpu"))
+        p_act = int(counts_cpu[0].item())
+        f_own_act = int(counts_cpu[1].item())
+        f_ene_act = int(counts_cpu[2].item())
+        return self._forward_core(state, p_act, f_own_act, f_ene_act)

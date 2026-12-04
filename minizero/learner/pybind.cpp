@@ -134,6 +134,9 @@ PYBIND11_MODULE(minizero_py, m)
     m.def("get_nn_policy_head_type", []() { return config::nn_policy_head_type; });
     m.def("get_nn_policy_head_embed_dim", []() { return config::nn_policy_head_embed_dim; });
     m.def("get_nn_pct_head_hidden_dim", []() { return config::nn_pct_head_hidden_dim; });
+    m.def("get_nn_entity_slice_mode", []() { return config::nn_entity_slice_mode; });
+    m.def("get_nn_use_bf16", []() { return config::nn_use_bf16; });
+    m.def("get_learner_torch_compile", []() { return config::learner_torch_compile; });
 #if GALCON
     m.def("get_nn_num_send_pcts", []() { return getEnvInstance().getNumSendPcts(); });
     m.def("get_nn_pair_action_size", []() { return getEnvInstance().getPairPolicySize(); });

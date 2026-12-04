@@ -2917,6 +2917,150 @@ def test_phase2_multisize_10buckets_dynamic_horizon_gamma_and_fleet_ranking():
     assert close_fleets and close_fleets[0] in ranked_ids, "Urgent close fleet must be retained in top-50 (35+15) ranking"
 
 
+def test_entity_transformer_optimizations_parity_and_unified():
+    """Verify exact numerical parity for lossless optimizations (#1 precomputed biases,
+    #2 zero-sync exact & bucketed forward_with_counts) and correctness/TorchScript/O(2)
+    properties of #3 unified attention."""
+    from minizero.network.py.create_network import create_network
+
+    torch.manual_seed(42)
+    kwargs = dict(
+        game_name="galcon_entity_6p_p64_f50",
+        num_input_channels=32,
+        input_channel_height=164,
+        input_channel_width=1,
+        num_hidden_channels=80,
+        hidden_channel_height=64,
+        hidden_channel_width=1,
+        num_action_feature_channels=4,
+        num_blocks=4,
+        action_size=85121,
+        num_value_hidden_channels=64,
+        discrete_value_size=1,
+        network_type_name="alphazero",
+        norm_type="LN",
+        policy_head_type="factored_spatial",
+        policy_head_embed_dim=64,
+        num_send_pcts=20,
+        pair_action_size=7297,
+        pct_head_hidden_dim=64,
+        max_planets=64,
+        max_fleets_per_side=50,
+    )
+    net_base = create_network(block_type="entity_transformer", **kwargs).eval()
+    net_fast = create_network(block_type="entity_transformer_fast", **kwargs).eval()
+    net_uni = create_network(block_type="entity_transformer_unified", **kwargs).eval()
+
+    # Give non-zero random weights to zero-initialized projections so every path is exercised
+    with torch.no_grad():
+        for p in net_base.parameters():
+            if p.abs().max() == 0:
+                p.normal_(0.0, 0.05)
+
+        # Copy exact weights from net_base -> net_fast
+        base_sd = net_base.state_dict()
+        fast_sd = net_fast.state_dict()
+        for k, v in base_sd.items():
+            if k in fast_sd:
+                fast_sd[k].copy_(v)
+        num_blocks = 4
+        num_heads = 4
+        pp_w_chunks = []
+        fp_w_chunks = []
+        pf_w_chunks = []
+        for idx in range(num_blocks):
+            src = net_base.layers[idx]
+            dst = net_fast.fast_trunk.layers[idx]
+            for name in ("norm_p_f2p", "norm_f_f2p", "norm_p_self", "ffn_p", "norm_f_p2f", "norm_p_p2f", "ffn_f"):
+                getattr(dst, name).load_state_dict(getattr(src, name).state_dict())
+            for aname in ("attn_f2p", "attn_p2p", "attn_p2f"):
+                sa = getattr(src, aname)
+                da = getattr(dst, aname)
+                for sub in ("qkv", "q_proj", "kv_proj", "out_proj"):
+                    getattr(da, sub).load_state_dict(getattr(sa, sub).state_dict())
+            pp_w_chunks.append(src.attn_p2p.edge_bias.weight.data)
+            fp_w_chunks.append(src.attn_p2f.edge_bias.weight.data)
+            pf_w_chunks.append(src.attn_f2p.edge_bias.weight.data)
+            net_fast.fast_trunk.pp_dist_slope.data[0, idx] = src.attn_p2p.dist_slope.data[0]
+            net_fast.fast_trunk.fp_dist_slope.data[0, idx] = src.attn_p2f.dist_slope.data[0]
+            net_fast.fast_trunk.pf_dist_slope.data[0, idx] = src.attn_f2p.dist_slope.data[0]
+        net_fast.fast_trunk.pp_bias_proj.weight.data.copy_(torch.cat(pp_w_chunks, dim=0))
+        net_fast.fast_trunk.fp_bias_proj.weight.data.copy_(torch.cat(fp_w_chunks + pf_w_chunks, dim=0))
+
+    # Build two realistic synthetic entity batches: (A) mixed fleets, (B) 0 fleets
+    def make_batch(has_fleets: bool) -> torch.Tensor:
+        bsz = 4
+        x = torch.zeros(bsz, 32, 164, 1)
+        x[:, -2, :, 0] = 1.0  # P1 turn
+        for b in range(bsz):
+            n_p = 6 if b % 2 == 0 else 4
+            x[b, 0, :n_p, 0] = 1.0
+            x[b, 1:3, :n_p, 0] = torch.randn(2, n_p) * 0.5
+            x[b, 3, 0, 0] = 1.0  # own planet
+            x[b, 4:30, :n_p, 0] = torch.rand(26, n_p) * 0.5
+            if has_fleets:
+                n_fo = 3 if b != 1 else 0
+                n_fe = 5 if b != 2 else 0
+                if n_fo > 0:
+                    x[b, 0, 64:64 + n_fo, 0] = 1.0
+                    x[b, 1:3, 64:64 + n_fo, 0] = torch.randn(2, n_fo) * 0.5
+                    x[b, 3:20, 64:64 + n_fo, 0] = torch.rand(17, n_fo) * 0.5
+                    x[b, 13, 64:64 + n_fo, 0] = 1.0
+                if n_fe > 0:
+                    x[b, 0, 114:114 + n_fe, 0] = 1.0
+                    x[b, 1:3, 114:114 + n_fe, 0] = torch.randn(2, n_fe) * 0.5
+                    x[b, 3:20, 114:114 + n_fe, 0] = torch.rand(17, n_fe) * 0.5
+                    x[b, 13, 114:114 + n_fe, 0] = 0.0
+        return x
+
+    for has_fleets in (True, False):
+        x = make_batch(has_fleets)
+        with torch.no_grad():
+            o_base = net_base(x)
+            o_fast = net_fast(x)
+            for key in ("policy_logit", "policy", "value", "pct_feat"):
+                diff = (o_base[key] - o_fast[key]).abs().max().item()
+                assert diff < 1e-5, f"fast vs base mismatch ({key}, has_fleets={has_fleets}): {diff}"
+
+            # Exact & bucketed forward_with_counts parity (zero-sync #2)
+            counts_exact = (6, 3, 5) if has_fleets else (6, 0, 0)
+            counts_bucket = (8, 8, 16) if has_fleets else (8, 0, 0)
+            o_fast_ex = net_fast.forward_with_counts(x, *counts_exact)
+            o_fast_bk = net_fast.forward_with_counts(x, *counts_bucket)
+            for key in ("policy_logit", "policy", "value", "pct_feat"):
+                assert (o_fast[key] - o_fast_ex[key]).abs().max().item() < 1e-5
+                assert (o_fast[key] - o_fast_bk[key]).abs().max().item() < 1e-5
+
+            o_uni = net_uni(x)
+            o_uni_ex = net_uni.forward_with_counts(x, *counts_exact)
+            o_uni_bk = net_uni.forward_with_counts(x, *counts_bucket)
+            for key in ("policy_logit", "policy", "value", "pct_feat"):
+                assert torch.isfinite(o_uni[key]).all()
+                assert (o_uni[key] - o_uni_ex[key]).abs().max().item() < 1e-5
+                assert (o_uni[key] - o_uni_bk[key]).abs().max().item() < 1e-5
+
+    # TorchScript export & forward_with_counts on all 3 variants
+    x_mix = make_batch(True)
+    for net in (net_base, net_fast, net_uni):
+        ts = torch.jit.script(net)
+        assert ts.get_entity_dims() == (64, 50)
+        o_ts = ts.forward_with_counts(x_mix, 6, 8, 8)
+        o_py = net.forward_with_counts(x_mix, 6, 8, 8)
+        for key in ("policy_logit", "value", "pct_feat"):
+            assert (o_ts[key] - o_py[key]).abs().max().item() < 1e-5
+
+    # Verify finite gradients on unified trunk (including pct_head)
+    net_uni.train()
+    o_tr = net_uni.forward_with_counts(x_mix, 6, 8, 8)
+    src_i = torch.zeros((4, 2), dtype=torch.long)
+    dst_i = torch.ones((4, 2), dtype=torch.long)
+    pct_l = net_uni.score_pct(o_tr["pct_feat"], src_i, dst_i)
+    loss = o_tr["policy_logit"].mean() + o_tr["value"].mean() + pct_l.mean()
+    loss.backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in net_uni.parameters() if p.requires_grad)
+
+
+
 
 
 

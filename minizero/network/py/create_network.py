@@ -29,7 +29,13 @@ def create_network(game_name="tietactoe",
 
     network = None
     if network_type_name == "alphazero":
-        if str(block_type).lower() == "entity_transformer":
+        bt = str(block_type).lower()
+        if bt in ("entity_transformer", "entity_transformer_fast", "entity_transformer_unified"):
+            variant = "bipartite"
+            if bt == "entity_transformer_fast":
+                variant = "fast"
+            elif bt == "entity_transformer_unified":
+                variant = "unified"
             network = GalconEntityTransformerNetwork(
                 game_name=game_name,
                 num_input_channels=num_input_channels,
@@ -48,6 +54,7 @@ def create_network(game_name="tietactoe",
                 num_send_pcts=num_send_pcts,
                 pair_action_size=pair_action_size,
                 pct_head_hidden_dim=pct_head_hidden_dim,
+                variant=variant,
             )
         else:
             network = AlphaZeroNetwork(game_name,

@@ -71,6 +71,7 @@ float learner_weight_decay = 0.0001;
 float learner_value_loss_scale = 1.0f;
 float learner_grad_clip_value = 0.0f;
 int learner_num_thread = 8;
+std::string learner_torch_compile = "";
 
 // network parameters
 std::string nn_file_name = "";
@@ -83,6 +84,8 @@ std::string nn_block_type = "resnet";
 std::string nn_policy_head_type = "flat";
 int nn_policy_head_embed_dim = 32;
 int nn_pct_head_hidden_dim = 64;
+std::string nn_entity_slice_mode = "legacy";
+bool nn_use_bf16 = false;
 
 // environment parameters
 int env_board_size = 0;
@@ -202,6 +205,7 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("learner_value_loss_scale", learner_value_loss_scale, "hyperparameter for scaling of the value loss", "Learner");
     cl.addParameter("learner_grad_clip_value", learner_grad_clip_value, "global gradient norm clip threshold (0 disables clipping)", "Learner");
     cl.addParameter("learner_num_thread", learner_num_thread, "the number of threads for training", "Learner");
+    cl.addParameter("learner_torch_compile", learner_torch_compile, "optional torch.compile mode for OP on CUDA: empty, default, or reduce-overhead", "Learner");
 
     // network parameters
     cl.addParameter("nn_file_name", nn_file_name, "the file name of model weights", "Network");
@@ -210,10 +214,12 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("nn_num_value_hidden_channels", nn_num_value_hidden_channels, "hyperparameter for the model; the size of the hidden channels in the value network", "Network"); // ref: AGZ
     cl.addParameter("nn_type_name", nn_type_name, "the type of training algorithm and network: alphazero/muzero", "Network");
     cl.addParameter("nn_norm_type", nn_norm_type, "spatial normalization type: BN, LN, or GN", "Network");
-    cl.addParameter("nn_block_type", nn_block_type, "residual block architecture: resnet, global_pool, se, or entity_transformer", "Network");
+    cl.addParameter("nn_block_type", nn_block_type, "block architecture: resnet, global_pool, se, entity_transformer, entity_transformer_fast, or entity_transformer_unified", "Network");
     cl.addParameter("nn_policy_head_type", nn_policy_head_type, "policy head architecture: flat or factored_spatial", "Network");
     cl.addParameter("nn_policy_head_embed_dim", nn_policy_head_embed_dim, "embedding dim for factored_spatial policy head", "Network");
     cl.addParameter("nn_pct_head_hidden_dim", nn_pct_head_hidden_dim, "hidden dim for conditional send-percentage policy head", "Network");
+    cl.addParameter("nn_entity_slice_mode", nn_entity_slice_mode, "entity transformer slicing mode: legacy (GPU->CPU sync), exact (CPU zero-sync), or bucket (CPU zero-sync bucketed shapes)", "Network");
+    cl.addParameter("nn_use_bf16", nn_use_bf16, "enable CUDA BF16 autocast for SP inference and OP forward pass (CPU stays FP32)", "Network");
 
     // environment parameters
     cl.addParameter("env_board_size", env_board_size, "the size of board", "Environment");

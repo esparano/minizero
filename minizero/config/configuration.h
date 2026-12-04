@@ -73,6 +73,7 @@ extern float learner_weight_decay;
 extern float learner_value_loss_scale;
 extern float learner_grad_clip_value;
 extern int learner_num_thread;
+extern std::string learner_torch_compile;
 
 // network parameters
 extern std::string nn_file_name;
@@ -85,6 +86,8 @@ extern std::string nn_block_type;
 extern std::string nn_policy_head_type;
 extern int nn_policy_head_embed_dim;
 extern int nn_pct_head_hidden_dim;
+extern std::string nn_entity_slice_mode;
+extern bool nn_use_bf16;
 
 // environment parameters
 extern int env_board_size;

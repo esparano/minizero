@@ -3,6 +3,7 @@
 #include "configuration.h"
 #include "network.h"
 #include "utils.h"
+#include <ATen/autocast_mode.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -59,6 +60,55 @@ private:
 
 class AlphaZeroNetwork : public Network {
 public:
+    struct CudaBf16AutocastGuard {
+        bool active_;
+        bool prev_enabled_;
+        at::ScalarType prev_dtype_;
+
+        explicit CudaBf16AutocastGuard(bool enable)
+            : active_(enable), prev_enabled_(false), prev_dtype_(at::kFloat)
+        {
+            if (active_) {
+                prev_enabled_ = at::autocast::is_autocast_enabled(at::kCUDA);
+                prev_dtype_ = at::autocast::get_autocast_dtype(at::kCUDA);
+                at::autocast::set_autocast_dtype(at::kCUDA, at::kBFloat16);
+                at::autocast::set_autocast_enabled(at::kCUDA, true);
+                at::autocast::increment_nesting();
+            }
+        }
+
+        ~CudaBf16AutocastGuard()
+        {
+            if (active_) {
+                if (at::autocast::decrement_nesting() == 0) {
+                    at::autocast::clear_cache();
+                }
+                at::autocast::set_autocast_enabled(at::kCUDA, prev_enabled_);
+                at::autocast::set_autocast_dtype(at::kCUDA, prev_dtype_);
+            }
+        }
+    };
+
+    static inline int bucketEntityP(int p_act, int p_max)
+    {
+        if (p_act <= 6) { return std::min(6, p_max); }
+        if (p_act <= 8) { return std::min(8, p_max); }
+        if (p_act <= 16) { return std::min(16, p_max); }
+        if (p_act <= 26) { return std::min(26, p_max); }
+        if (p_act <= 32) { return std::min(32, p_max); }
+        if (p_act <= 48) { return std::min(48, p_max); }
+        return p_max;
+    }
+
+    static inline int bucketEntityF(int f_act, int f_side)
+    {
+        if (f_act <= 0) { return 0; }
+        if (f_act <= 8) { return std::min(8, f_side); }
+        if (f_act <= 16) { return std::min(16, f_side); }
+        if (f_act <= 32) { return std::min(32, f_side); }
+        return f_side;
+    }
+
     AlphaZeroNetwork()
     {
         feature_size_ = 0;
@@ -68,6 +118,9 @@ public:
         pct_feat_channels_ = 0;
         pct_hidden_dim_ = 0;
         pct_is_entity_ = false;
+        has_forward_with_counts_ = false;
+        entity_max_planets_ = 0;
+        entity_max_fleets_per_side_ = 0;
         clear();
     }
 
@@ -92,6 +145,22 @@ public:
         pct_edge_w_.clear();
         pct_out_w_.clear();
         pct_out_b_.clear();
+        has_forward_with_counts_ = false;
+        entity_max_planets_ = 0;
+        entity_max_fleets_per_side_ = 0;
+
+        if (network_.find_method("forward_with_counts") && network_.find_method("get_entity_dims")) {
+            std::vector<torch::jit::IValue> dummy_dims;
+            auto dims = network_.get_method("get_entity_dims")(dummy_dims).toTuple()->elements();
+            if (dims.size() >= 2) {
+                entity_max_planets_ = static_cast<int>(dims[0].toInt());
+                entity_max_fleets_per_side_ = static_cast<int>(dims[1].toInt());
+                if (entity_max_planets_ > 0 && entity_max_fleets_per_side_ >= 0 &&
+                    getInputChannelHeight() == entity_max_planets_ + 2 * entity_max_fleets_per_side_) {
+                    has_forward_with_counts_ = true;
+                }
+            }
+        }
 
         if (network_.find_method("get_num_send_pcts")) {
             std::vector<torch::jit::IValue> dummy;
@@ -313,23 +382,69 @@ public:
             parts.insert(parts.end(), overflow_inputs_.begin(), overflow_inputs_.end());
             batch_input = torch::cat(parts).to(getDevice());
         }
-        auto forward_result = network_.forward(std::vector<torch::jit::IValue>{batch_input}).toGenericDict();
+        const bool use_zero_sync = has_forward_with_counts_ &&
+                                   (config::nn_entity_slice_mode == "exact" || config::nn_entity_slice_mode == "bucket");
+        int p_act = 1;
+        int f_own_act = 0;
+        int f_ene_act = 0;
+        if (use_zero_sync) {
+            for (int b = 0; b < batch_size_; ++b) {
+                const float* ch0 = (b < input_capacity_)
+                                       ? (input_buffer_.data() + static_cast<size_t>(b) * static_cast<size_t>(feature_size_))
+                                       : overflow_inputs_[b - input_capacity_].data_ptr<float>();
+                for (int i = entity_max_planets_ - 1; i >= p_act; --i) {
+                    if (ch0[i] > 0.5f) {
+                        p_act = i + 1;
+                        break;
+                    }
+                }
+                const float* own_ptr = ch0 + entity_max_planets_;
+                for (int i = entity_max_fleets_per_side_ - 1; i >= f_own_act; --i) {
+                    if (own_ptr[i] > 0.5f) {
+                        f_own_act = i + 1;
+                        break;
+                    }
+                }
+                const float* ene_ptr = own_ptr + entity_max_fleets_per_side_;
+                for (int i = entity_max_fleets_per_side_ - 1; i >= f_ene_act; --i) {
+                    if (ene_ptr[i] > 0.5f) {
+                        f_ene_act = i + 1;
+                        break;
+                    }
+                }
+            }
+            if (config::nn_entity_slice_mode == "bucket") {
+                p_act = bucketEntityP(p_act, entity_max_planets_);
+                f_own_act = bucketEntityF(f_own_act, entity_max_fleets_per_side_);
+                f_ene_act = bucketEntityF(f_ene_act, entity_max_fleets_per_side_);
+            }
+        }
+
+        c10::Dict<torch::jit::IValue, torch::jit::IValue> forward_result = [&]() {
+            CudaBf16AutocastGuard bf16_guard(config::nn_use_bf16 && getDevice().is_cuda());
+            if (use_zero_sync) {
+                return network_.get_method("forward_with_counts")(
+                                   std::vector<torch::jit::IValue>{batch_input, p_act, f_own_act, f_ene_act})
+                    .toGenericDict();
+            }
+            return network_.forward(std::vector<torch::jit::IValue>{batch_input}).toGenericDict();
+        }();
 
         auto buffers = std::make_shared<AlphaZeroBatchBuffers>();
         const int policy_size = getPairActionSize();
         if (need_policy) {
-            buffers->policy = forward_result.at("policy").toTensor().to(at::kCPU).contiguous();
+            buffers->policy = forward_result.at("policy").toTensor().to(torch::kFloat32).to(at::kCPU).contiguous();
             assert(buffers->policy.numel() == batch_size_ * policy_size);
         }
-        buffers->policy_logits = forward_result.at("policy_logit").toTensor().to(at::kCPU).contiguous();
-        auto value_output = forward_result.at("value").toTensor().to(at::kCPU).contiguous();
+        buffers->policy_logits = forward_result.at("policy_logit").toTensor().to(torch::kFloat32).to(at::kCPU).contiguous();
+        auto value_output = forward_result.at("value").toTensor().to(torch::kFloat32).to(at::kCPU).contiguous();
         assert(buffers->policy_logits.numel() == batch_size_ * policy_size);
         assert(value_output.numel() == batch_size_ * getDiscreteValueSize());
 
         const float* pct_feat_ptr = nullptr;
         size_t pct_feat_stride = 0;
         if (hasPctHead()) {
-            buffers->pct_feat = forward_result.at("pct_feat").toTensor().to(at::kCPU).contiguous();
+            buffers->pct_feat = forward_result.at("pct_feat").toTensor().to(torch::kFloat32).to(at::kCPU).contiguous();
             const int pct_tensor_ch = pct_is_entity_ ? (pct_feat_channels_ + 4) : pct_feat_channels_;
             pct_feat_stride = static_cast<size_t>(pct_tensor_ch) * static_cast<size_t>(getHiddenChannelHeight()) * static_cast<size_t>(getHiddenChannelWidth());
             assert(buffers->pct_feat.numel() == static_cast<int64_t>(batch_size_) * static_cast<int64_t>(pct_feat_stride));
@@ -385,6 +500,9 @@ protected:
     int pct_feat_channels_;
     int pct_hidden_dim_;
     bool pct_is_entity_;
+    bool has_forward_with_counts_;
+    int entity_max_planets_;
+    int entity_max_fleets_per_side_;
     std::vector<float> pct_src_w_;
     std::vector<float> pct_dst_w_;
     std::vector<float> pct_glob_w_;
