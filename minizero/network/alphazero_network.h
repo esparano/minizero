@@ -420,8 +420,12 @@ public:
             }
         }
 
+        static const bool sp_bf16_env = []() {
+            const char* v = std::getenv("MINIZERO_SP_BF16");
+            return v && (std::string(v) == "1" || std::string(v) == "true");
+        }();
         c10::Dict<torch::jit::IValue, torch::jit::IValue> forward_result = [&]() {
-            CudaBf16AutocastGuard bf16_guard(config::nn_use_bf16 && getDevice().is_cuda());
+            CudaBf16AutocastGuard bf16_guard(sp_bf16_env && config::nn_use_bf16 && getDevice().is_cuda());
             if (use_zero_sync) {
                 return network_.get_method("forward_with_counts")(
                                    std::vector<torch::jit::IValue>{batch_input, p_act, f_own_act, f_ene_act})
