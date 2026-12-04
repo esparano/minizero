@@ -30,9 +30,9 @@ from torch.utils.tensorboard import SummaryWriter
 
 from build.galcon import minizero_py as mz_py
 from galcon_bot_arena.bots import make_bot
-from tools.benchmark_pool import FrozenBenchmarkPool, fit_candidate_elo_against_frozen
+from tools.benchmark_pool import FrozenBenchmarkPool, fit_1d_elo_against_fixed_rungs
 from tools.elo_ladder_galcon import (
-    _find_checkpoints,
+    list_checkpoints,
     parse_op_log,
     parse_training_log,
     play_paired_match,
@@ -309,7 +309,7 @@ def main() -> None:
                     if cand_kind == "console":
                         cand_obj.close()
 
-                elo, elo_std = fit_candidate_elo_against_frozen(bt_inputs)
+                elo, elo_std = fit_1d_elo_against_fixed_rungs(bt_inputs)
                 per_size_last[tag] = float(elo)
                 prev_best = float(per_size_best.get(tag, -1e9))
                 if elo > prev_best:
@@ -347,7 +347,7 @@ def main() -> None:
             mirror_learner_logs()
             base_cfg = _find_run_cfg(run_dir) or args.cfg
             if base_cfg is not None and base_cfg.is_file():
-                ckpts = _find_checkpoints(run_dir)
+                ckpts = list_checkpoints(run_dir / "model")
                 last_eval = int(state.get("last_eval_step", -1))
                 picked: Optional[Tuple[int, Path]] = None
                 for step, pt_path in ckpts:
