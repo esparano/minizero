@@ -290,7 +290,7 @@ class GalconBehaviorTracker:
         src_ships = float(source["ships"])
         if src_ships <= 0.0:
             return
-        send_ratio = self.cfg.send_ratio if num_pcts <= 1 else (layer + 1) / float(num_pcts)
+        send_ratio = min(1.0, max(0.0, self.cfg.send_ratio if num_pcts <= 1 else (layer + 1) / float(num_pcts)))
         scaled = src_ships * send_ratio
         ships_to_send = float(math.floor(src_ships if src_ships < scaled else scaled))
         if ships_to_send < self.cfg.min_send_ships or ships_to_send <= 0.0:
@@ -301,6 +301,7 @@ class GalconBehaviorTracker:
             target=target,
             source=source,
             ships_sent=ships_to_send,
+            send_ratio=send_ratio,
             is_redirect=False,
             fleets=fleets,
             step_count=int(env.step_count()),
@@ -315,6 +316,7 @@ class GalconBehaviorTracker:
         is_redirect: bool,
         fleets: Sequence[dict],
         step_count: int,
+        send_ratio: Optional[float] = None,
     ) -> None:
         opp = PLAYER_2 if player == PLAYER_1 else PLAYER_1
         self._non_pass[player] += 1
@@ -345,9 +347,12 @@ class GalconBehaviorTracker:
 
         if not is_redirect and source is not None:
             self._planet_sends[player] += 1
-            src_ships = float(source["ships"])
-            if src_ships > 1e-6:
-                self._send_frac_sum[player] += min(1.0, max(0.0, ships_sent / src_ships))
+            if send_ratio is not None:
+                self._send_frac_sum[player] += min(1.0, max(0.0, float(send_ratio)))
+            else:
+                src_ships = float(source["ships"])
+                if src_ships > 1e-6:
+                    self._send_frac_sum[player] += min(1.0, max(0.0, ships_sent / src_ships))
             if (
                 step_count < self._early_steps
                 and self._home_id.get(opp) is not None

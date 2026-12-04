@@ -734,6 +734,7 @@ def test_galcon_behavior_metrics_and_phase_balance():
     assert "ships_in_flight_share" in summary and summary["ships_in_flight_share"] > 0.0
     assert "prod_share_at_10s" in summary and "prod_share_at_half" in summary
     assert "timeout_rate" in summary and "p1_win_rate" in summary
+    assert math.isclose(summary["send_fraction_mean"], cfg.send_ratio, abs_tol=1e-6)
     assert set(by_player.keys()) == {1, 2}
 
     with tempfile.TemporaryDirectory(prefix="mz_galcon_bm_test_") as td:
@@ -745,6 +746,7 @@ def test_galcon_behavior_metrics_and_phase_balance():
         assert act0_rate is not None and math.isclose(act0_rate, expected_pass_rate, rel_tol=1e-6)
         assert math.isclose(sgf_summary["early_neutral_prod_taken"], summary["early_neutral_prod_taken"], rel_tol=1e-6)
         assert math.isclose(sgf_summary["ships_in_flight_share"], summary["ships_in_flight_share"], rel_tol=1e-6)
+        assert math.isclose(sgf_summary["send_fraction_mean"], cfg.send_ratio, abs_tol=1e-6)
 
         # Verify signed actor_learner_balance across actor-bottleneck, balanced, and learner-bottleneck iters
         tlog = td_path / "Training.log"
@@ -779,6 +781,81 @@ def test_galcon_behavior_metrics_and_phase_balance():
         assert math.isclose(iters[0]["actor_learner_balance"], -0.8, abs_tol=1e-6)  # SP bottleneck
         assert math.isclose(iters[1]["actor_learner_balance"], 0.0, abs_tol=1e-6)   # Balanced
         assert math.isclose(iters[2]["actor_learner_balance"], +0.8, abs_tol=1e-6)  # Learner bottleneck
+
+    # Verify multi-pct send_fraction_mean uses chosen send_ratio (not floor(ships*ratio)/ships)
+    # and excludes PASS and redirect actions.
+    from tools.galcon_behavior_metrics import _world_to_cell
+
+    assert mz_py.load_config_string(
+        "env_galcon_num_send_pcts=20:env_galcon_enable_fleet_redirection=true:env_galcon_max_episode_steps=16"
+    )
+    pct_env = mz_py.Environment()
+    pct_cfg = GalconMetricsConfig(
+        max_episode_steps=16,
+        num_send_pcts=20,
+        enable_fleet_redirection=True,
+    )
+    pct_tracker = GalconBehaviorTracker(pct_cfg)
+    pct_env.reset_seed(7)
+    pct_tracker.reset(pct_env)
+
+    planets = pct_env.get_planets()
+    p1_home = next(p for p in planets if int(p["owner"]) == 1)
+    p2_home = next(p for p in planets if int(p["owner"]) == 2)
+    other_planet = next(p for p in planets if int(p["owner"]) == 0)
+    src_cell = _world_to_cell(float(p1_home["x"]), float(p1_home["y"]), pct_cfg)
+    dst_cell = _world_to_cell(float(p2_home["x"]), float(p2_home["y"]), pct_cfg)
+    alt_cell = _world_to_cell(float(other_planet["x"]), float(other_planet["y"]), pct_cfg)
+    pair_count = pct_cfg.pair_action_count
+    cells = pct_cfg.grid_cells
+
+    # P1 turn 1: 25% send (layer=4), then P2 PASS
+    act_25 = 1 + 4 * pair_count + src_cell * cells + dst_cell
+    pct_tracker.before_action(pct_env, 1, act_25)
+    assert pct_env.act(act_25)
+    pct_tracker.after_step(pct_env)
+    pct_tracker.before_action(pct_env, 2, 0)
+    assert pct_env.act(0)
+    pct_tracker.after_step(pct_env)
+
+    # P1 turn 2: redirect in-flight fleet (must not affect send_fraction_mean), then P2 PASS
+    fleets = [fl for fl in pct_env.get_fleets() if int(fl["owner"]) == 1]
+    assert fleets
+    fl_cell = _world_to_cell(float(fleets[0]["x"]), float(fleets[0]["y"]), pct_cfg)
+    act_redir = 1 + pct_cfg.num_send_pcts * pair_count + fl_cell * cells + alt_cell
+    pct_tracker.before_action(pct_env, 1, act_redir)
+    assert pct_env.act(act_redir)
+    pct_tracker.after_step(pct_env)
+    pct_tracker.before_action(pct_env, 2, 0)
+    assert pct_env.act(0)
+    pct_tracker.after_step(pct_env)
+
+    # P1 turn 3: PASS (must not contribute 0), then P2 PASS
+    pct_tracker.before_action(pct_env, 1, 0)
+    assert pct_env.act(0)
+    pct_tracker.after_step(pct_env)
+    pct_tracker.before_action(pct_env, 2, 0)
+    assert pct_env.act(0)
+    pct_tracker.after_step(pct_env)
+
+    # P1 turn 4: 100% send (layer=19) on fractional-ship planet -> exact 1.0 chosen ratio
+    act_100 = 1 + 19 * pair_count + src_cell * cells + dst_cell
+    pct_tracker.before_action(pct_env, 1, act_100)
+    assert pct_env.act(act_100)
+    pct_tracker.after_step(pct_env)
+
+    while not pct_env.is_terminal():
+        cur = int(pct_env.turn())
+        pct_tracker.before_action(pct_env, cur, 0)
+        assert pct_env.act(0)
+        pct_tracker.after_step(pct_env)
+
+    pct_by_player, pct_summary = pct_tracker.finalize(pct_env)
+    assert math.isclose(pct_by_player[1]["send_fraction_mean"], 0.625, abs_tol=1e-6)
+    assert "send_fraction_mean" not in pct_by_player[2]
+    assert math.isclose(pct_summary["send_fraction_mean"], 0.625, abs_tol=1e-6)
+    # Restore default config state for subsequent tests
+    assert mz_py.load_config_file(str(MINIZERO_ROOT / "cfg" / "galcon_gaz_matched.cfg"))
 
 
 def test_elo_ladder_and_tb_mirror():
