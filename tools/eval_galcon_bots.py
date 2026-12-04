@@ -53,14 +53,21 @@ class ArenaSimSpec:
     physics_substeps: int = 5
     send_ratio: float = 0.5
     num_send_pcts: int = 1
+    obs_mode: str = "grid"
+    max_planets: int = 64
+    max_fleets_per_side: int = 50
 
     @property
     def grid_cells(self) -> int:
         return self.grid_w * self.grid_h
 
     @property
+    def num_slots(self) -> int:
+        return self.max_planets if self.obs_mode == "entity" else self.grid_cells
+
+    @property
     def pair_action_count(self) -> int:
-        return self.grid_cells * self.grid_cells
+        return self.num_slots * self.num_slots
 
     @classmethod
     def from_cfg(cls, cfg_path: Optional[Path]) -> "ArenaSimSpec":
@@ -104,8 +111,15 @@ class ArenaSimSpec:
                 )
             return int(rounded)
 
-        grid_w = _validated_cells(max_x, "env_galcon_grid_max_x")
-        grid_h = _validated_cells(max_y, "env_galcon_grid_max_y")
+        obs_mode = kv.get("env_galcon_obs_mode", "grid").strip().lower()
+        max_planets = max(2, min(64, _i("env_galcon_max_planets", 64)))
+        max_fleets_per_side = max(1, _i("env_galcon_max_fleets_per_side", 50))
+        if obs_mode == "entity":
+            grid_w = max(1, int(round((2.0 * max_x) / sq))) if sq > 0.0 else 8
+            grid_h = max(1, int(round((2.0 * max_y) / sq))) if sq > 0.0 else 8
+        else:
+            grid_w = _validated_cells(max_x, "env_galcon_grid_max_x")
+            grid_h = _validated_cells(max_y, "env_galcon_grid_max_y")
         return cls(
             grid_w=grid_w,
             grid_h=grid_h,
@@ -119,6 +133,9 @@ class ArenaSimSpec:
             physics_substeps=_i("env_galcon_physics_substeps", 5),
             send_ratio=_f("env_galcon_send_ratio", 0.5),
             num_send_pcts=max(1, _i("env_galcon_num_send_pcts", 1)),
+            obs_mode=obs_mode,
+            max_planets=max_planets,
+            max_fleets_per_side=max_fleets_per_side,
         )
 
 
@@ -126,13 +143,26 @@ def action_id_to_token(act_id: int, spec: ArenaSimSpec) -> str:
     """Format a MiniZero action_id into an explicit cross-ruleset token (always with @<pct> on sends)."""
     if act_id <= 0:
         return "PASS"
-    cells = spec.grid_cells
+    slots = spec.num_slots
     pair_count = spec.pair_action_count
+    send_block = spec.num_send_pcts * pair_count
     offset = act_id - 1
+    if spec.obs_mode == "entity":
+        if offset >= send_block:
+            rem = offset - send_block
+            return f"PR{rem // slots}->{rem % slots}"
+        layer = offset // pair_count
+        rem = offset % pair_count
+        pct_int = (
+            int(round(spec.send_ratio * 100.0))
+            if spec.num_send_pcts <= 1
+            else int(round((layer + 1) * 100.0 / float(spec.num_send_pcts)))
+        )
+        return f"PS{rem // slots}->{rem % slots}@{pct_int}"
     layer = offset // pair_count
     rem = offset % pair_count
-    src_cell = rem // cells
-    dst_cell = rem % cells
+    src_cell = rem // slots
+    dst_cell = rem % slots
     sx, sy = src_cell % spec.grid_w, src_cell // spec.grid_w
     dx, dy = dst_cell % spec.grid_w, dst_cell // spec.grid_w
     if layer >= spec.num_send_pcts:
@@ -145,10 +175,32 @@ def action_id_to_token(act_id: int, spec: ArenaSimSpec) -> str:
 
 
 def token_to_action_id(tok: str, spec: ArenaSimSpec) -> int:
-    """Parse a console token ('PASS', 'S<sx>,<sy>-><dx>,<dy>[@<pct>]', 'R...', or int) into spec's action_id."""
+    """Parse a console token ('PASS', 'S...', 'R...', 'PS...', 'PR...', or int) into spec's action_id."""
     s = tok.strip()
     if s.upper() == "PASS" or s == "0":
         return 0
+    if len(s) >= 4 and s[0] in ("P", "p") and s[1] in ("S", "s", "R", "r") and "->" in s:
+        is_redir = s[1] in ("R", "r")
+        src_s, dst_rest = s[2:].split("->", 1)
+        pct_val: Optional[float] = None
+        if "@" in dst_rest:
+            dst_s, pct_s = dst_rest.split("@", 1)
+            pct_val = float(pct_s)
+        else:
+            dst_s = dst_rest
+        src_i = int(src_s)
+        dst_i = int(dst_s)
+        slots = spec.num_slots
+        pair_count = spec.pair_action_count
+        if is_redir:
+            return 1 + spec.num_send_pcts * pair_count + src_i * slots + dst_i
+        if spec.num_send_pcts <= 1:
+            return 1 + src_i * slots + dst_i
+        if pct_val is None:
+            pct_val = spec.send_ratio * 100.0
+        pct_idx = int(round(pct_val * spec.num_send_pcts / 100.0)) - 1
+        pct_idx = max(0, min(spec.num_send_pcts - 1, pct_idx))
+        return 1 + pct_idx * pair_count + src_i * slots + dst_i
     if s[0] in ("S", "s", "R", "r") and "->" in s:
         is_redir = s[0] in ("R", "r")
         src_s, dst_rest = s[1:].split("->", 1)
@@ -274,6 +326,44 @@ def _bot_pick_action(
         return 0
 
     legal_set = set(legal)
+    if spec.obs_mode == "entity":
+        slots = spec.max_planets
+        pair_count = slots * slots
+        pid_to_idx = {pid: idx for idx, pid in enumerate(sorted(sim.planets.keys()))}
+        fl_id_to_slot: Optional[Dict[int, int]] = None
+        for order in orders:
+            if isinstance(order, SendOrder):
+                src_idx = pid_to_idx.get(order.src_id)
+                dst_idx = pid_to_idx.get(order.dst_id)
+                if src_idx is None or dst_idx is None:
+                    continue
+                if spec.num_send_pcts > 1:
+                    raw_pct = float(getattr(order, "percent", 50.0))
+                    pct_idx = int(round(raw_pct * spec.num_send_pcts / 100.0)) - 1
+                    pct_idx = max(0, min(spec.num_send_pcts - 1, pct_idx))
+                    for k in range(pct_idx, spec.num_send_pcts):
+                        act_id = 1 + k * pair_count + src_idx * slots + dst_idx
+                        if act_id in legal_set:
+                            return act_id
+                else:
+                    act_id = 1 + src_idx * slots + dst_idx
+                    if act_id in legal_set:
+                        return act_id
+            elif isinstance(order, RedirOrder) and spec.allow_redirect:
+                dst_idx = pid_to_idx.get(order.dst_id)
+                if dst_idx is None:
+                    continue
+                if fl_id_to_slot is None:
+                    fl_ids = env.sorted_friendly_fleet_ids(player)
+                    fl_id_to_slot = {int(fid): s for s, fid in enumerate(fl_ids)}
+                slot = fl_id_to_slot.get(int(order.fleet_id))
+                if slot is None:
+                    continue
+                act_id = 1 + spec.num_send_pcts * pair_count + slot * slots + dst_idx
+                if act_id in legal_set:
+                    return act_id
+        return 0
+
     grid_cells = spec.grid_cells
     pair_count = grid_cells * grid_cells
     for order in orders:
@@ -411,9 +501,10 @@ class MiniZeroConsolePlayer:
     def genmove_token(self, player: int) -> str:
         color = "B" if player == 1 else "W"
         tok = self._cmd(f"genmove {color}")
-        if tok and tok[0] in ("S", "s") and "->" in tok and "@" not in tok:
-            pct_int = int(round(self.sim_spec.send_ratio * 100.0))
-            return f"{tok}@{pct_int}"
+        if tok and "->" in tok and "@" not in tok:
+            if tok[0] in ("S", "s") or (len(tok) >= 2 and tok[0] in ("P", "p") and tok[1] in ("S", "s")):
+                pct_int = int(round(self.sim_spec.send_ratio * 100.0))
+                return f"{tok}@{pct_int}"
         return tok
 
     def genmove(self, player: int) -> int:
@@ -454,8 +545,11 @@ class MiniZeroPolicyPlayer:
                 pct_feat = out["pct_feat"]
                 legal_pairs = env.legal_pair_actions()
                 num_pcts = env.num_send_pcts()
-                grid_h, grid_w = feat.shape[-2], feat.shape[-1]
-                cells = grid_h * grid_w
+                if hasattr(env, "is_entity_mode") and env.is_entity_mode():
+                    cells = env.max_planets()
+                else:
+                    grid_h, grid_w = feat.shape[-2], feat.shape[-1]
+                    cells = grid_h * grid_w
                 pair_count = cells * cells
                 pair_idx_t = torch.tensor(legal_pairs, dtype=torch.long, device=self.device)
                 log_pi_pair = torch.log_softmax(pair_logits.index_select(0, pair_idx_t), dim=0).cpu().numpy()

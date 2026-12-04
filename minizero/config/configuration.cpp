@@ -71,6 +71,7 @@ float learner_weight_decay = 0.0001;
 float learner_value_loss_scale = 1.0f;
 float learner_grad_clip_value = 0.0f;
 int learner_num_thread = 8;
+std::string learner_torch_compile = "";
 
 // network parameters
 std::string nn_file_name = "";
@@ -83,6 +84,8 @@ std::string nn_block_type = "resnet";
 std::string nn_policy_head_type = "flat";
 int nn_policy_head_embed_dim = 32;
 int nn_pct_head_hidden_dim = 64;
+std::string nn_entity_slice_mode = "legacy";
+bool nn_use_bf16 = false;
 
 // environment parameters
 int env_board_size = 0;
@@ -109,6 +112,17 @@ int env_galcon_physics_substeps = 5;
 bool env_galcon_enable_fleet_redirection = false;
 int env_galcon_map_seed = -1;
 int env_galcon_landing_buckets = 7;
+std::string env_galcon_obs_mode = "grid";
+int env_galcon_max_planets = 64;
+int env_galcon_max_fleets_per_side = 50;
+int env_galcon_min_planets = 0;
+int env_galcon_max_planets_gen = 0;
+float env_galcon_min_density = 0.0f;
+float env_galcon_max_density = 0.0f;
+float env_galcon_min_aspect_ratio = 0.0f;
+float env_galcon_max_aspect_ratio = 0.0f;
+bool env_galcon_dynamic_horizon = false;
+bool env_galcon_dynamic_gamma = false;
 float env_go_komi = 7.5;
 std::string env_go_ko_rule = "positional";
 std::string env_go_scoring_rule = "tromp_taylor";
@@ -191,6 +205,7 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("learner_value_loss_scale", learner_value_loss_scale, "hyperparameter for scaling of the value loss", "Learner");
     cl.addParameter("learner_grad_clip_value", learner_grad_clip_value, "global gradient norm clip threshold (0 disables clipping)", "Learner");
     cl.addParameter("learner_num_thread", learner_num_thread, "the number of threads for training", "Learner");
+    cl.addParameter("learner_torch_compile", learner_torch_compile, "optional torch.compile mode for OP on CUDA: empty, default, or reduce-overhead", "Learner");
 
     // network parameters
     cl.addParameter("nn_file_name", nn_file_name, "the file name of model weights", "Network");
@@ -199,10 +214,12 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("nn_num_value_hidden_channels", nn_num_value_hidden_channels, "hyperparameter for the model; the size of the hidden channels in the value network", "Network"); // ref: AGZ
     cl.addParameter("nn_type_name", nn_type_name, "the type of training algorithm and network: alphazero/muzero", "Network");
     cl.addParameter("nn_norm_type", nn_norm_type, "spatial normalization type: BN, LN, or GN", "Network");
-    cl.addParameter("nn_block_type", nn_block_type, "residual block architecture: resnet, global_pool, or se", "Network");
+    cl.addParameter("nn_block_type", nn_block_type, "block architecture: resnet, global_pool, se, entity_transformer, entity_transformer_fast, or entity_transformer_unified", "Network");
     cl.addParameter("nn_policy_head_type", nn_policy_head_type, "policy head architecture: flat or factored_spatial", "Network");
     cl.addParameter("nn_policy_head_embed_dim", nn_policy_head_embed_dim, "embedding dim for factored_spatial policy head", "Network");
     cl.addParameter("nn_pct_head_hidden_dim", nn_pct_head_hidden_dim, "hidden dim for conditional send-percentage policy head", "Network");
+    cl.addParameter("nn_entity_slice_mode", nn_entity_slice_mode, "entity transformer slicing mode: legacy (GPU->CPU sync), exact (CPU zero-sync), or bucket (CPU zero-sync bucketed shapes)", "Network");
+    cl.addParameter("nn_use_bf16", nn_use_bf16, "enable CUDA BF16 autocast for SP inference and OP forward pass (CPU stays FP32)", "Network");
 
     // environment parameters
     cl.addParameter("env_board_size", env_board_size, "the size of board", "Environment");
@@ -238,7 +255,18 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("env_galcon_physics_substeps", env_galcon_physics_substeps, "20 Hz physics substeps per tick", "Environment");
     cl.addParameter("env_galcon_enable_fleet_redirection", env_galcon_enable_fleet_redirection, "enable mid-flight fleet redirection actions", "Environment");
     cl.addParameter("env_galcon_map_seed", env_galcon_map_seed, "fixed map seed (>=0) or -1 for random map per episode", "Environment");
-    cl.addParameter("env_galcon_landing_buckets", env_galcon_landing_buckets, "number of landing ETA buckets (7 or 3)", "Environment");
+    cl.addParameter("env_galcon_landing_buckets", env_galcon_landing_buckets, "number of landing ETA buckets (10, 7, or 3)", "Environment");
+    cl.addParameter("env_galcon_obs_mode", env_galcon_obs_mode, "Galcon observation/action mode: grid or entity", "Environment");
+    cl.addParameter("env_galcon_max_planets", env_galcon_max_planets, "maximum planet slots in entity mode (default 64)", "Environment");
+    cl.addParameter("env_galcon_max_fleets_per_side", env_galcon_max_fleets_per_side, "maximum tracked fleet slots per side in entity mode (default 50)", "Environment");
+    cl.addParameter("env_galcon_min_planets", env_galcon_min_planets, "minimum sampled planet count per episode (0 = fixed env_galcon_num_planets)", "Environment");
+    cl.addParameter("env_galcon_max_planets_gen", env_galcon_max_planets_gen, "maximum sampled planet count per episode (0 = fixed env_galcon_num_planets)", "Environment");
+    cl.addParameter("env_galcon_min_density", env_galcon_min_density, "minimum area per planet in u^2/planet (0 = fixed grid_max_x/y)", "Environment");
+    cl.addParameter("env_galcon_max_density", env_galcon_max_density, "maximum area per planet in u^2/planet (0 = fixed grid_max_x/y)", "Environment");
+    cl.addParameter("env_galcon_min_aspect_ratio", env_galcon_min_aspect_ratio, "minimum map aspect ratio W/H (0 = fixed grid_max_x/y)", "Environment");
+    cl.addParameter("env_galcon_max_aspect_ratio", env_galcon_max_aspect_ratio, "maximum map aspect ratio W/H (0 = fixed grid_max_x/y)", "Environment");
+    cl.addParameter("env_galcon_dynamic_horizon", env_galcon_dynamic_horizon, "compute per-episode max ticks dynamically from farthest planet pair D_max", "Environment");
+    cl.addParameter("env_galcon_dynamic_gamma", env_galcon_dynamic_gamma, "compute per-episode horizon-matched discount gamma = 0.60^(1/T_max)", "Environment");
 #elif GO
     cl.addParameter("env_go_komi", env_go_komi, "the komi in Go", "Environment");
     cl.addParameter("env_go_ko_rule", env_go_ko_rule, "the ko rules in Go: positional (only consider stones), situational (consider stones and the turn)", "Environment");

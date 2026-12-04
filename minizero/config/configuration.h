@@ -73,6 +73,7 @@ extern float learner_weight_decay;
 extern float learner_value_loss_scale;
 extern float learner_grad_clip_value;
 extern int learner_num_thread;
+extern std::string learner_torch_compile;
 
 // network parameters
 extern std::string nn_file_name;
@@ -85,6 +86,8 @@ extern std::string nn_block_type;
 extern std::string nn_policy_head_type;
 extern int nn_policy_head_embed_dim;
 extern int nn_pct_head_hidden_dim;
+extern std::string nn_entity_slice_mode;
+extern bool nn_use_bf16;
 
 // environment parameters
 extern int env_board_size;
@@ -113,6 +116,17 @@ extern int env_galcon_physics_substeps;
 extern bool env_galcon_enable_fleet_redirection;
 extern int env_galcon_map_seed;
 extern int env_galcon_landing_buckets;
+extern std::string env_galcon_obs_mode;
+extern int env_galcon_max_planets;
+extern int env_galcon_max_fleets_per_side;
+extern int env_galcon_min_planets;
+extern int env_galcon_max_planets_gen;
+extern float env_galcon_min_density;
+extern float env_galcon_max_density;
+extern float env_galcon_min_aspect_ratio;
+extern float env_galcon_max_aspect_ratio;
+extern bool env_galcon_dynamic_horizon;
+extern bool env_galcon_dynamic_gamma;
 extern float env_go_komi;
 extern std::string env_go_ko_rule;
 extern std::string env_go_scoring_rule;

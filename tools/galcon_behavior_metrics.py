@@ -38,6 +38,9 @@ class GalconMetricsConfig:
     num_send_pcts: int = 1
     min_send_ships: float = 1.0
     enable_fleet_redirection: bool = False
+    obs_mode: str = "grid"
+    max_planets: int = 64
+    max_fleets_per_side: int = 50
 
     @property
     def grid_width(self) -> int:
@@ -49,16 +52,19 @@ class GalconMetricsConfig:
 
     @property
     def grid_cells(self) -> int:
-        return self.grid_width * self.grid_height
+        return self.max_planets if self.obs_mode == "entity" else (self.grid_width * self.grid_height)
 
     @property
     def pair_action_count(self) -> int:
         return self.grid_cells * self.grid_cells
 
     @property
+    def redir_action_count(self) -> int:
+        return (self.max_fleets_per_side * self.max_planets) if self.obs_mode == "entity" else self.pair_action_count
+
+    @property
     def total_num_actions(self) -> int:
-        layers = max(1, self.num_send_pcts) + (1 if self.enable_fleet_redirection else 0)
-        return layers * self.pair_action_count + 1
+        return 1 + max(1, self.num_send_pcts) * self.pair_action_count + (self.redir_action_count if self.enable_fleet_redirection else 0)
 
     @classmethod
     def from_cfg_file(cls, cfg_path: Optional[Path]) -> "GalconMetricsConfig":
@@ -93,6 +99,9 @@ class GalconMetricsConfig:
             num_send_pcts=max(1, _int("env_galcon_num_send_pcts", 1)),
             min_send_ships=_float("env_galcon_min_send_ships", 1.0),
             enable_fleet_redirection=_bool("env_galcon_enable_fleet_redirection", False),
+            obs_mode=kv.get("env_galcon_obs_mode", "grid").strip().lower(),
+            max_planets=max(2, min(64, _int("env_galcon_max_planets", 64))),
+            max_fleets_per_side=max(1, _int("env_galcon_max_fleets_per_side", 50)),
         )
 
 
@@ -238,17 +247,61 @@ class GalconBehaviorTracker:
         offset = act - 1
         pair_count = self.cfg.pair_action_count
         num_pcts = max(1, self.cfg.num_send_pcts)
-        layer = offset // pair_count
-        rem = offset % pair_count
-        is_redirect = layer >= num_pcts
+        send_block = num_pcts * pair_count
+        is_redirect = offset >= send_block
         if is_redirect and not self.cfg.enable_fleet_redirection:
             return
+        layer = offset // pair_count
+        rem = (offset - send_block) if is_redirect else (offset % pair_count)
 
         cells = self.cfg.grid_cells
         src_cell = rem // cells
         dst_cell = rem % cells
 
         planets = env.get_planets()
+        fleets = env.get_fleets()
+        if self.cfg.obs_mode == "entity":
+            if dst_cell < 0 or dst_cell >= len(planets):
+                return
+            target = planets[dst_cell]
+            if is_redirect:
+                fr_fleets = [fl for fl in fleets if int(fl["owner"]) == player]
+                fr_fleets.sort(key=lambda fl: (-float(fl["ships"]), int(fl.get("id", 0))))
+                if 0 <= src_cell < len(fr_fleets):
+                    self._record_applied_action(
+                        player=player,
+                        target=target,
+                        source=None,
+                        ships_sent=float(fr_fleets[src_cell]["ships"]),
+                        is_redirect=True,
+                        fleets=fleets,
+                        step_count=int(env.step_count()),
+                    )
+                return
+            if src_cell < 0 or src_cell >= len(planets):
+                return
+            source = planets[src_cell]
+            if int(source["owner"]) != player or int(source["id"]) == int(target["id"]):
+                return
+            src_ships = float(source["ships"])
+            if src_ships <= 0.0:
+                return
+            send_ratio = self.cfg.send_ratio if num_pcts <= 1 else (layer + 1) / float(num_pcts)
+            scaled = src_ships * send_ratio
+            ships_to_send = float(math.floor(src_ships if src_ships < scaled else scaled))
+            if ships_to_send < self.cfg.min_send_ships or ships_to_send <= 0.0:
+                return
+            self._record_applied_action(
+                player=player,
+                target=target,
+                source=source,
+                ships_sent=ships_to_send,
+                is_redirect=False,
+                fleets=fleets,
+                step_count=int(env.step_count()),
+            )
+            return
+
         target = None
         for p in planets:
             if _world_to_cell(float(p["x"]), float(p["y"]), self.cfg) == dst_cell:
@@ -257,7 +310,6 @@ class GalconBehaviorTracker:
         if target is None:
             return
 
-        fleets = env.get_fleets()
         if is_redirect:
             redirected_count = 0
             redirected_ships = 0.0

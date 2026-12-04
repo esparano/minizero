@@ -1,4 +1,5 @@
 from .alphazero_network import AlphaZeroNetwork
+from .entity_transformer_network import GalconEntityTransformerNetwork
 from .muzero_network import MuZeroNetwork
 from .muzero_atari_network import MuZeroAtariNetwork
 
@@ -22,28 +23,58 @@ def create_network(game_name="tietactoe",
                    block_type="resnet",
                    num_send_pcts=1,
                    pair_action_size=0,
-                   pct_head_hidden_dim=64):
+                   pct_head_hidden_dim=64,
+                   max_planets=64,
+                   max_fleets_per_side=50):
 
     network = None
     if network_type_name == "alphazero":
-        network = AlphaZeroNetwork(game_name,
-                                   num_input_channels,
-                                   input_channel_height,
-                                   input_channel_width,
-                                   num_hidden_channels,
-                                   hidden_channel_height,
-                                   hidden_channel_width,
-                                   num_blocks,
-                                   action_size,
-                                   num_value_hidden_channels,
-                                   discrete_value_size,
-                                   norm_type=norm_type,
-                                   policy_head_type=policy_head_type,
-                                   policy_head_embed_dim=policy_head_embed_dim,
-                                   block_type=block_type,
-                                   num_send_pcts=num_send_pcts,
-                                   pair_action_size=pair_action_size,
-                                   pct_head_hidden_dim=pct_head_hidden_dim)
+        bt = str(block_type).lower()
+        if bt in ("entity_transformer", "entity_transformer_fast", "entity_transformer_unified"):
+            variant = "bipartite"
+            if bt == "entity_transformer_fast":
+                variant = "fast"
+            elif bt == "entity_transformer_unified":
+                variant = "unified"
+            network = GalconEntityTransformerNetwork(
+                game_name=game_name,
+                num_input_channels=num_input_channels,
+                input_channel_height=input_channel_height,
+                input_channel_width=input_channel_width,
+                num_hidden_channels=num_hidden_channels,
+                hidden_channel_height=hidden_channel_height,
+                hidden_channel_width=hidden_channel_width,
+                num_blocks=num_blocks,
+                action_size=action_size,
+                num_value_hidden_channels=num_value_hidden_channels,
+                discrete_value_size=discrete_value_size,
+                max_planets=max_planets,
+                max_fleets_per_side=max_fleets_per_side,
+                policy_head_embed_dim=policy_head_embed_dim,
+                num_send_pcts=num_send_pcts,
+                pair_action_size=pair_action_size,
+                pct_head_hidden_dim=pct_head_hidden_dim,
+                variant=variant,
+            )
+        else:
+            network = AlphaZeroNetwork(game_name,
+                                       num_input_channels,
+                                       input_channel_height,
+                                       input_channel_width,
+                                       num_hidden_channels,
+                                       hidden_channel_height,
+                                       hidden_channel_width,
+                                       num_blocks,
+                                       action_size,
+                                       num_value_hidden_channels,
+                                       discrete_value_size,
+                                       norm_type=norm_type,
+                                       policy_head_type=policy_head_type,
+                                       policy_head_embed_dim=policy_head_embed_dim,
+                                       block_type=block_type,
+                                       num_send_pcts=num_send_pcts,
+                                       pair_action_size=pair_action_size,
+                                       pct_head_hidden_dim=pct_head_hidden_dim)
     elif network_type_name == "muzero":
         if "atari" in game_name:
             network = MuZeroAtariNetwork(game_name,

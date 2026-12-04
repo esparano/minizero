@@ -267,25 +267,38 @@ def _play_single_game(
             other_kind, other_obj = p1_kind, p1_obj
 
         move_token: Optional[str] = None
+        use_str_env = False
         if act_kind == "console":
             move_token = act_obj.genmove_token(cur)
-            act_id = token_to_action_id(move_token, spec)
+            if act_obj.sim_spec.obs_mode != spec.obs_mode:
+                use_str_env = True
+                act_id = 0 if move_token.strip().upper() in ("PASS", "0") else 1
+            else:
+                act_id = token_to_action_id(move_token, spec)
         elif act_kind == "policy":
             act_id = act_obj.pick_action(env)
         else:
             act_id = _bot_pick_action(act_obj, act_name, env, cur, rng, sim_spec=spec)
 
         if other_kind == "console" and other_obj is not None:
-            if move_token is not None and other_obj.sim_spec.num_send_pcts != spec.num_send_pcts:
-                other_obj.play_token(cur, move_token)
-            elif other_obj.sim_spec.num_send_pcts != spec.num_send_pcts:
-                other_obj.play_token(cur, action_id_to_token(act_id, spec))
+            need_token = (
+                other_obj.sim_spec.num_send_pcts != spec.num_send_pcts
+                or other_obj.sim_spec.obs_mode != spec.obs_mode
+                or use_str_env
+            )
+            if need_token:
+                tok_to_play = move_token if move_token is not None else action_id_to_token(act_id, spec)
+                other_obj.play_token(cur, tok_to_play)
             else:
                 other_obj.play(cur, act_id)
 
         if tracker is not None:
             tracker.before_action(env, cur, act_id)
-        assert env.act(act_id), f"Illegal action {act_id} (token={move_token}) by player {cur} ({act_name})"
+        if use_str_env:
+            assert move_token is not None
+            assert env.act_str(cur, move_token), f"Illegal cross-mode action token={move_token} by player {cur} ({act_name})"
+        else:
+            assert env.act(act_id), f"Illegal action {act_id} (token={move_token}) by player {cur} ({act_name})"
         if tracker is not None:
             tracker.after_step(env)
 
