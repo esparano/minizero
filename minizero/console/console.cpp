@@ -42,6 +42,7 @@ Console::Console()
 #if GALCON
     RegisterFunction("set_seed", this, &Console::cmdSetSeed);
     RegisterFunction("step_sim", this, &Console::cmdStepSim);
+    RegisterFunction("step_sim_dt", this, &Console::cmdStepSimDt);
 #endif
 }
 
@@ -401,6 +402,30 @@ void Console::cmdStepSim(const std::vector<std::string>& args)
     const std::vector<std::string> p2_orders = split_orders(args[2]);
     if (!actor_->getEnvironment().stepSimultaneous(p1_orders, p2_orders) && !actor_->isEnvTerminal()) {
         return reply(ConsoleResponse::kFail, "Failed to step simultaneous tick");
+    }
+    reply(ConsoleResponse::kSuccess, "");
+}
+
+void Console::cmdStepSimDt(const std::vector<std::string>& args)
+{
+    if (!checkArgument(args, 6, 6)) { return; }
+    const double step_dt = std::stod(args[1]);
+    const int step_substeps = std::stoi(args[2]);
+    const bool advance_step = (std::stoi(args[3]) != 0);
+    auto split_orders = [](const std::string& raw) -> std::vector<std::string> {
+        std::vector<std::string> out;
+        if (raw.empty() || raw == "-" || raw == "PASS" || raw == "pass" || raw == "0") { return out; }
+        std::stringstream ss(raw);
+        std::string item;
+        while (std::getline(ss, item, ';')) {
+            if (!item.empty()) { out.push_back(item); }
+        }
+        return out;
+    };
+    const std::vector<std::string> p1_orders = split_orders(args[4]);
+    const std::vector<std::string> p2_orders = split_orders(args[5]);
+    if (!actor_->getEnvironment().stepSimultaneousWithDt(p1_orders, p2_orders, step_dt, step_substeps, advance_step) && !actor_->isEnvTerminal()) {
+        return reply(ConsoleResponse::kFail, "Failed to step simultaneous sub-tick");
     }
     reply(ConsoleResponse::kSuccess, "");
 }

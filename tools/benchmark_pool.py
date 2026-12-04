@@ -104,13 +104,32 @@ def env_signature_slug(sig: Dict[str, object]) -> str:
     return slug
 
 
-def find_canonical_arena_ladder_for_cfg(cfg_path: Path) -> Optional[Path]:
+def _apply_eval_tick_dt(sim_cfg: Dict[str, object], eval_tick_dt: Optional[float]) -> Dict[str, object]:
+    """Optionally remap (tick_dt, max_ticks) to a finer evaluation tick_dt preserving match duration."""
+    if eval_tick_dt is None or float(eval_tick_dt) <= 0.0:
+        return sim_cfg
+    target_dt = float(eval_tick_dt)
+    cur_dt = float(sim_cfg.get("tick_dt", 0.25))
+    if abs(cur_dt - target_dt) <= 1e-9:
+        return sim_cfg
+    out = dict(sim_cfg)
+    cur_ticks = int(sim_cfg.get("max_ticks", 100))
+    out["tick_dt"] = target_dt
+    out["max_ticks"] = max(1, int(round(cur_ticks * cur_dt / target_dt)))
+    return out
+
+
+def find_canonical_arena_ladder_for_cfg(
+    cfg_path: Path,
+    eval_tick_dt: Optional[float] = None,
+) -> Optional[Path]:
     """Return the exact ruleset-matched canonical ``galcon-bot-arena`` ladder JSON, or None."""
     try:
-        from galcon_bot_arena.ladders import find_ladder_for_config, sim_config_from_minizero_cfg
+        from galcon_bot_arena.ladders import find_ladder_for_config, normalize_sim_config, sim_config_from_minizero_cfg
     except Exception:
         return None
-    return find_ladder_for_config(sim_config_from_minizero_cfg(cfg_path))
+    sim_cfg = normalize_sim_config(_apply_eval_tick_dt(sim_config_from_minizero_cfg(cfg_path), eval_tick_dt))
+    return find_ladder_for_config(sim_cfg)
 
 
 def default_canonical_6p_ladder_path() -> Optional[Path]:
@@ -122,7 +141,11 @@ def default_canonical_6p_ladder_path() -> Optional[Path]:
     return find_ladder_for_config(sim_config_from_minizero_cfg({}))
 
 
-def default_pool_path_for_cfg(cfg_path: Path, pool_root: Path = DEFAULT_BENCHMARK_POOL_DIR) -> Path:
+def default_pool_path_for_cfg(
+    cfg_path: Path,
+    pool_root: Path = DEFAULT_BENCHMARK_POOL_DIR,
+    eval_tick_dt: Optional[float] = None,
+) -> Path:
     """Return the canonical ladder / benchmark pool JSON path keyed by the cfg's Galcon ruleset.
 
     Always prefers ``galcon-bot-arena/ladders/`` as the single non-overridable source of truth
@@ -130,7 +153,7 @@ def default_pool_path_for_cfg(cfg_path: Path, pool_root: Path = DEFAULT_BENCHMAR
     only when no canonical arena ladder exists or an explicit custom ``pool_root`` is passed.
     """
     if Path(pool_root).resolve() == DEFAULT_BENCHMARK_POOL_DIR.resolve():
-        arena_ladder = find_canonical_arena_ladder_for_cfg(cfg_path)
+        arena_ladder = find_canonical_arena_ladder_for_cfg(cfg_path, eval_tick_dt=eval_tick_dt)
         if arena_ladder is not None:
             return arena_ladder
     sig = env_signature_from_cfg(cfg_path)
@@ -264,13 +287,13 @@ class FrozenBenchmarkPool:
         )
         self.is_canonical_arena_ladder: bool = bool(is_canonical_arena_ladder)
 
-    def validate_compatible(self, cfg_path: Path) -> None:
+    def validate_compatible(self, cfg_path: Path, eval_tick_dt: Optional[float] = None) -> None:
         """Verify that a run's .cfg matches this pool's Galcon ruleset (redirect, planets, grid, ticks)."""
         if self.arena_sim_config is not None:
             from galcon_bot_arena.ladders import normalize_sim_config, sim_config_from_minizero_cfg
 
             expected_cfg = normalize_sim_config(self.arena_sim_config)
-            run_cfg = sim_config_from_minizero_cfg(cfg_path)
+            run_cfg = normalize_sim_config(_apply_eval_tick_dt(sim_config_from_minizero_cfg(cfg_path), eval_tick_dt))
             mismatches = [
                 f"{k}: arena={expected_cfg[k]!r} vs run={run_cfg[k]!r}"
                 for k in expected_cfg

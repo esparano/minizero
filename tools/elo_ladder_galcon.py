@@ -15,6 +15,7 @@ Persists ladder state & promoted checkpoints under <run_dir>/elo_ladder/ (full r
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace as dc_replace
 from datetime import datetime
 import json
 import math
@@ -259,16 +260,31 @@ def _play_single_game(
     spec = sim_spec or ArenaSimSpec()
     rng = np.random.RandomState(rng_seed)
     if spec.simultaneous_moves:
+        def _player_stride(kind: str, obj) -> int:
+            if kind == "console" and obj is not None and spec.tick_dt > 0.0:
+                ratio = obj.sim_spec.tick_dt / spec.tick_dt
+                if ratio > 1.0 + 1e-6:
+                    return max(1, int(round(ratio)))
+            return 1
+
+        p1_stride = _player_stride(p1_kind, p1_obj)
+        p2_stride = _player_stride(p2_kind, p2_obj)
+
         while not env.is_terminal():
+            tick_idx = int(env.step_count())
             p1_tokens: List[str]
             p2_tokens: List[str]
             p1_act_id: Optional[int] = None
             p2_act_id: Optional[int] = None
 
             if p1_kind == "console":
-                tok1 = p1_obj.reg_genmove_token(1)
-                p1_act_id = token_to_action_id(tok1, spec) if p1_obj.sim_spec.obs_mode == spec.obs_mode else None
-                p1_tokens = [] if (not tok1 or tok1.upper() == "PASS" or tok1 == "0") else [tok1]
+                if tick_idx % p1_stride == 0:
+                    tok1 = p1_obj.reg_genmove_token(1)
+                    p1_act_id = token_to_action_id(tok1, spec) if p1_obj.sim_spec.obs_mode == spec.obs_mode else None
+                    p1_tokens = [] if (not tok1 or tok1.upper() == "PASS" or tok1 == "0") else [tok1]
+                else:
+                    p1_act_id = 0
+                    p1_tokens = []
             elif p1_kind == "policy":
                 env.set_turn(1)
                 p1_act_id = p1_obj.pick_action(env)
@@ -277,9 +293,13 @@ def _play_single_game(
                 p1_tokens = _bot_pick_native_tokens(p1_obj, p1_name, env, 1, rng, sim_spec=spec)
 
             if p2_kind == "console":
-                tok2 = p2_obj.reg_genmove_token(2)
-                p2_act_id = token_to_action_id(tok2, spec) if p2_obj.sim_spec.obs_mode == spec.obs_mode else None
-                p2_tokens = [] if (not tok2 or tok2.upper() == "PASS" or tok2 == "0") else [tok2]
+                if tick_idx % p2_stride == 0:
+                    tok2 = p2_obj.reg_genmove_token(2)
+                    p2_act_id = token_to_action_id(tok2, spec) if p2_obj.sim_spec.obs_mode == spec.obs_mode else None
+                    p2_tokens = [] if (not tok2 or tok2.upper() == "PASS" or tok2 == "0") else [tok2]
+                else:
+                    p2_act_id = 0
+                    p2_tokens = []
             elif p2_kind == "policy":
                 env.set_turn(2)
                 p2_act_id = p2_obj.pick_action(env)
@@ -294,9 +314,27 @@ def _play_single_game(
                     tracker.before_action(env, 2, p2_act_id)
 
             if p1_kind == "console" and p1_obj is not None:
-                p1_obj.step_simultaneous(p1_tokens, p2_tokens)
+                if p1_stride > 1:
+                    p1_obj.step_simultaneous_dt(
+                        p1_tokens,
+                        p2_tokens,
+                        spec.tick_dt,
+                        spec.physics_substeps,
+                        advance_step=((tick_idx + 1) % p1_stride == 0),
+                    )
+                else:
+                    p1_obj.step_simultaneous(p1_tokens, p2_tokens)
             if p2_kind == "console" and p2_obj is not None and p2_obj is not p1_obj:
-                p2_obj.step_simultaneous(p1_tokens, p2_tokens)
+                if p2_stride > 1:
+                    p2_obj.step_simultaneous_dt(
+                        p1_tokens,
+                        p2_tokens,
+                        spec.tick_dt,
+                        spec.physics_substeps,
+                        advance_step=((tick_idx + 1) % p2_stride == 0),
+                    )
+                else:
+                    p2_obj.step_simultaneous(p1_tokens, p2_tokens)
 
             assert env.step_simultaneous(p1_tokens, p2_tokens), (
                 f"Failed simultaneous step p1={p1_tokens} ({p1_name}) p2={p2_tokens} ({p2_name})"
@@ -483,6 +521,7 @@ def resolve_benchmark_pool_arg(
     raw: Optional[str],
     cfg_path: Optional[Path] = None,
     pool_root: Path = DEFAULT_BENCHMARK_POOL_DIR,
+    eval_tick_dt: Optional[float] = None,
 ) -> Optional[Path]:
     """Resolve --benchmark-pool CLI value ('auto', 'none', or explicit path).
 
@@ -497,7 +536,7 @@ def resolve_benchmark_pool_arg(
         return None
     if s.lower() == "auto":
         if cfg_path is not None:
-            keyed = default_pool_path_for_cfg(cfg_path, pool_root=pool_root)
+            keyed = default_pool_path_for_cfg(cfg_path, pool_root=pool_root, eval_tick_dt=eval_tick_dt)
             if keyed.is_file():
                 return keyed
             slug = env_signature_slug(env_signature_from_cfg(cfg_path))
@@ -543,10 +582,26 @@ class MiniZeroEloDaemon:
         base_seed: int = 100000,
         benchmark_pool_path: Optional[Path] = None,
         enable_self_play_elo: Optional[bool] = None,
+        eval_tick_dt: Optional[float] = None,
     ) -> None:
         self.run_dir = run_dir.resolve()
         self.cfg_path = cfg_path.resolve()
-        self._sim_spec = ArenaSimSpec.from_cfg(self.cfg_path)
+        cfg_spec = ArenaSimSpec.from_cfg(self.cfg_path)
+        self._cfg_sim_spec = cfg_spec
+        self.eval_tick_dt: Optional[float] = (
+            float(eval_tick_dt) if (eval_tick_dt is not None and float(eval_tick_dt) > 0.0) else None
+        )
+        if self.eval_tick_dt is not None and abs(self.eval_tick_dt - cfg_spec.tick_dt) > 1e-9:
+            target_max_ticks = max(1, int(round(cfg_spec.max_ticks * cfg_spec.tick_dt / self.eval_tick_dt)))
+            target_substeps = max(1, int(round(cfg_spec.physics_substeps * self.eval_tick_dt / cfg_spec.tick_dt)))
+            self._sim_spec = dc_replace(
+                cfg_spec,
+                tick_dt=self.eval_tick_dt,
+                max_ticks=target_max_ticks,
+                physics_substeps=target_substeps,
+            )
+        else:
+            self._sim_spec = cfg_spec
         from tools.eval_galcon_bots import resolve_arena_bots
 
         anchor_bots = tuple(resolve_arena_bots(anchor_bots))
@@ -563,7 +618,7 @@ class MiniZeroEloDaemon:
             FrozenBenchmarkPool.load(benchmark_pool_path) if benchmark_pool_path is not None else None
         )
         if self.benchmark_pool is not None:
-            self.benchmark_pool.validate_compatible(self.cfg_path)
+            self.benchmark_pool.validate_compatible(self.cfg_path, eval_tick_dt=self.eval_tick_dt)
             if self._sim_spec.simultaneous_moves:
                 # Filter out legacy alternating-turn neural rungs when evaluating a simultaneous-move
                 # model against a canonical arena ladder (arena bots are natively simultaneous).
@@ -603,8 +658,25 @@ class MiniZeroEloDaemon:
         self.elo_tb = SummaryWriter(str(self.run_dir / "log" / "elo_evaluator"))
 
         assert mz_py.load_config_file(str(self.cfg_path)), f"Failed to load cfg {self.cfg_path}"
-        self.env = mz_py.Environment()
-        self.metrics_cfg = GalconMetricsConfig.from_cfg_file(self.cfg_path)
+        self.sgf_env = mz_py.Environment()
+        self.sgf_metrics_cfg = GalconMetricsConfig.from_cfg_file(self.cfg_path)
+        if abs(self._sim_spec.tick_dt - self._cfg_sim_spec.tick_dt) > 1e-9:
+            eval_override = (
+                f"env_galcon_tick_seconds={self._sim_spec.tick_dt}:"
+                f"env_galcon_max_episode_steps={self._sim_spec.max_ticks}:"
+                f"env_galcon_physics_substeps={self._sim_spec.physics_substeps}"
+            )
+            assert mz_py.load_config_string(eval_override), f"Failed to apply eval_tick_dt override: {eval_override}"
+            self.env = mz_py.Environment()
+            assert mz_py.load_config_file(str(self.cfg_path))
+            self.metrics_cfg = dc_replace(
+                self.sgf_metrics_cfg,
+                tick_seconds=self._sim_spec.tick_dt,
+                max_episode_steps=self._sim_spec.max_ticks,
+            )
+        else:
+            self.env = self.sgf_env
+            self.metrics_cfg = self.sgf_metrics_cfg
         self._behavior_tracker = GalconBehaviorTracker(self.metrics_cfg)
         self._sgf_metrics_cache: Dict[int, Tuple[Optional[float], Dict[str, float]]] = {}
 
@@ -765,7 +837,7 @@ class MiniZeroEloDaemon:
             sgf_path = self.run_dir / "sgf" / f"{iteration}.sgf"
             if sgf_path.is_file():
                 self._sgf_metrics_cache[iteration] = analyze_sgf_file(
-                    sgf_path, self.env, cfg=self.metrics_cfg, max_replay_games=32
+                    sgf_path, self.sgf_env, cfg=self.sgf_metrics_cfg, max_replay_games=32
                 )
             else:
                 return None, {}
@@ -1516,6 +1588,12 @@ def main() -> None:
     parser.add_argument("--min-step-gap", type=int, default=3000)
     parser.add_argument("--eval-random-games", type=int, default=16)
     parser.add_argument("--poll-interval", type=float, default=15.0)
+    parser.add_argument(
+        "--eval-tick-dt",
+        type=float,
+        default=0.0,
+        help="Optional finer tick_dt (e.g. 0.25) for evaluating slower-cadence simultaneous models (e.g. 0.50s) on the canonical 0.25s ladder",
+    )
     parser.add_argument("--once", action="store_true", help="Evaluate once and exit")
     parser.add_argument(
         "--mirror-only",
@@ -1539,7 +1617,8 @@ def main() -> None:
 
     from tools.eval_galcon_bots import resolve_arena_bots
 
-    pool_path = resolve_benchmark_pool_arg(args.benchmark_pool, cfg_path=cfg_path)
+    eval_tick_dt = float(args.eval_tick_dt) if args.eval_tick_dt and args.eval_tick_dt > 0.0 else None
+    pool_path = resolve_benchmark_pool_arg(args.benchmark_pool, cfg_path=cfg_path, eval_tick_dt=eval_tick_dt)
     enable_self_play = bool(args.enable_self_play_elo) or (pool_path is None)
     anchors = resolve_arena_bots(args.anchor_bots)
     daemon = MiniZeroEloDaemon(
@@ -1559,6 +1638,7 @@ def main() -> None:
         poll_interval=args.poll_interval,
         benchmark_pool_path=pool_path,
         enable_self_play_elo=enable_self_play,
+        eval_tick_dt=eval_tick_dt,
     )
     if args.mirror_only:
         try:

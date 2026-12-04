@@ -181,7 +181,7 @@ def test_simultaneous_native_multi_order_parity_with_galcon_sim():
             for o in orders:
                 if isinstance(o, SendOrder):
                     pct = max(1, min(100, int(round(float(getattr(o, "percent", 50.0))))))
-                    toks.append(f"PS{int(o.src_id)}->{int(o.dst_id)}@{pct}")
+                    toks.append(f"AS{int(o.src_id)}->{int(o.dst_id)}@{pct}")
                 elif isinstance(o, RedirOrder) and spec.allow_redirect:
                     toks.append(f"FR{int(o.fleet_id)}->{int(o.dst_id)}")
             return toks
@@ -461,3 +461,99 @@ def test_simultaneous_console_h2h_and_canonical_elo_ladder():
         finally:
             p1.close()
             p2.close()
+
+
+def test_simultaneous_entity_transformer_050s_in_025s_eval_parity():
+    """Verify Entity Transformer simultaneous 0.50s model stays bit-exact in 0.25s canonical eval."""
+    from dataclasses import replace as dc_replace
+    from minizero.network.py.entity_transformer_network import GalconEntityTransformerNetwork
+    from tools.benchmark_pool import FrozenBenchmarkPool
+    from tools.elo_ladder_galcon import play_paired_match, resolve_benchmark_pool_arg
+
+    cfg_050 = MINIZERO_ROOT / "cfg" / "galcon_entity_tf_sim_050s.cfg"
+    cfg_025 = MINIZERO_ROOT / "cfg" / "galcon_entity_tf_sim_025s.cfg"
+
+    # 1. Canonical 0.25s ladder resolves & validates for BOTH 0.25s and 0.50s (with eval_tick_dt=0.25)
+    p025 = resolve_benchmark_pool_arg("auto", cfg_path=cfg_025)
+    p050 = resolve_benchmark_pool_arg("auto", cfg_path=cfg_050, eval_tick_dt=0.25)
+    assert p025 is not None and p050 is not None and p025 == p050
+    pool = FrozenBenchmarkPool.load(p050)
+    pool.validate_compatible(cfg_050, eval_tick_dt=0.25)
+
+    # 2. Bit-exact physics parity between 0.50s env stepped via step_simultaneous_dt(0.25, 5) and 0.25s env
+    assert mz_py.load_config_file(str(cfg_025))
+    env_025 = mz_py.Environment()
+    assert mz_py.load_config_file(str(cfg_050))
+    env_050 = mz_py.Environment()
+    env_025.reset_seed(31415)
+    env_050.reset_seed(31415)
+
+    bot = make_bot("waffleopt")
+    bot.reset()
+    spec_025 = ArenaSimSpec.from_cfg(cfg_025)
+    rng = np.random.RandomState(7)
+    for t in range(16):
+        if env_025.is_terminal():
+            break
+        p1_toks = ["PS0->2@40"] if (t % 2 == 0 and t < 6) else []
+        p2_toks = _bot_pick_native_tokens(bot, "waffleopt", env_025, 2, rng, sim_spec=spec_025)
+        assert env_025.step_simultaneous(p1_toks, p2_toks)
+        assert env_050.step_simultaneous_dt(p1_toks, p2_toks, 0.25, 5, (t + 1) % 2 == 0)
+        assert env_050.get_planets() == env_025.get_planets()
+        assert env_050.get_fleets() == env_025.get_fleets()
+    assert env_050.step_count() == env_025.step_count() // 2
+
+    # 3. Live Entity Transformer 0.50s console player vs 0.25s native multi-order waffleopt
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        small_050 = tmp_path / "etf_050_tiny.cfg"
+        txt = (
+            cfg_050.read_text(encoding="utf-8")
+            .replace("nn_num_blocks=4", "nn_num_blocks=2")
+            .replace("nn_num_hidden_channels=80", "nn_num_hidden_channels=32")
+            .replace("nn_num_value_hidden_channels=64", "nn_num_value_hidden_channels=32")
+            .replace("nn_policy_head_embed_dim=64", "nn_policy_head_embed_dim=32")
+            .replace("nn_pct_head_hidden_dim=64", "nn_pct_head_hidden_dim=32")
+            .replace("env_galcon_max_episode_steps=50", "env_galcon_max_episode_steps=8")
+            .replace("actor_num_simulation=50", "actor_num_simulation=6")
+        )
+        small_050.write_text(txt, encoding="utf-8")
+        assert mz_py.load_config_file(str(small_050))
+        net = GalconEntityTransformerNetwork(
+            game_name=mz_py.get_game_name(),
+            num_input_channels=mz_py.get_nn_num_input_channels(),
+            input_channel_height=mz_py.get_nn_input_channel_height(),
+            input_channel_width=mz_py.get_nn_input_channel_width(),
+            num_hidden_channels=32,
+            hidden_channel_height=mz_py.get_nn_hidden_channel_height(),
+            hidden_channel_width=mz_py.get_nn_hidden_channel_width(),
+            num_blocks=2,
+            action_size=mz_py.get_nn_action_size(),
+            num_value_hidden_channels=32,
+            discrete_value_size=1,
+            policy_head_embed_dim=32,
+            num_send_pcts=20,
+            pair_action_size=mz_py.get_nn_pair_action_size(),
+            pct_head_hidden_dim=32,
+            max_planets=64,
+            max_fleets_per_side=50,
+        )
+        net.eval()
+        model_pt = tmp_path / "weight_iter_0.pt"
+        torch.jit.script(net).save(str(model_pt))
+
+        # Match env runs at 0.25s (16 ticks = 4.0s), candidate console runs at 0.50s (8 ticks = 4.0s)
+        assert mz_py.load_config_string(
+            "env_galcon_tick_seconds=0.25:env_galcon_max_episode_steps=16:env_galcon_physics_substeps=5"
+        )
+        eval_env = mz_py.Environment()
+        eval_spec = dc_replace(ArenaSimSpec.from_cfg(small_050), tick_dt=0.25, max_ticks=16, physics_substeps=5)
+
+        cand = MiniZeroConsolePlayer(model_pt, small_050, simulations=6, gpu_id=-1)
+        try:
+            opp = make_bot("waffleopt")
+            res = play_paired_match(eval_env, [7001], "console", cand, "etf_050", "bot", opp, "waffleopt", sim_spec=eval_spec)
+            assert res["games"] == 2
+            assert 2 <= res["total_steps"] <= 32
+        finally:
+            cand.close()

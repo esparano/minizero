@@ -67,6 +67,7 @@ protected:
 #if GALCON
     void cmdSetSeed(const std::vector<std::string>& args);
     void cmdStepSim(const std::vector<std::string>& args);
+    void cmdStepSimDt(const std::vector<std::string>& args);
 #endif
 
     virtual void calculatePolicyValue(std::vector<float>& policy, float& value, utils::Rotation rotation = utils::Rotation::kRotationNone);

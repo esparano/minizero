@@ -1338,8 +1338,8 @@ void GalconEnv::applyOrderToken(const std::string& raw_tok, int32_t cur_player)
     const std::string tok = raw_tok.substr(start, end - start);
     if (tok == "PASS" || tok == "pass" || tok == "0" || tok == "-") { return; }
 
-    // Native galcon-bot-arena planet-ID send: "PS<src_pid>-><dst_pid>@<pct>"
-    if (tok.size() > 4 && (tok[0] == 'P' || tok[0] == 'p') && (tok[1] == 'S' || tok[1] == 's') && tok.find("->") != std::string::npos) {
+    // Native galcon-bot-arena planet-ID send: "AS<src_pid>-><dst_pid>@<pct>" (exact G2 rounding)
+    if (tok.size() > 4 && (tok[0] == 'A' || tok[0] == 'a') && (tok[1] == 'S' || tok[1] == 's') && tok.find("->") != std::string::npos) {
         const size_t arrow = tok.find("->");
         const int32_t src_pid = std::stoi(tok.substr(2, arrow - 2));
         std::string rest = tok.substr(arrow + 2);
@@ -1372,6 +1372,38 @@ void GalconEnv::applyOrderToken(const std::string& raw_tok, int32_t cur_player)
             sim_state_, cur_player, src_idx, dst_idx, to_send, next_fleet_id_,
             nullptr, nullptr, nullptr, nullptr);
         if (rc == 0) { ++next_fleet_id_; }
+        return;
+    }
+
+    // MiniZero entity-mode planet-index send: "PS<src_idx>-><dst_idx>[@<pct>]" (MiniZero floor rounding)
+    if (tok.size() > 4 && (tok[0] == 'P' || tok[0] == 'p') && (tok[1] == 'S' || tok[1] == 's') && tok.find("->") != std::string::npos) {
+        const size_t arrow = tok.find("->");
+        const int32_t src_idx = std::stoi(tok.substr(2, arrow - 2));
+        std::string rest = tok.substr(arrow + 2);
+        double pct_val = send_ratio_ * 100.0;
+        const size_t at_pos = rest.find('@');
+        if (at_pos != std::string::npos) {
+            pct_val = std::stod(rest.substr(at_pos + 1));
+            rest = rest.substr(0, at_pos);
+        }
+        const int32_t dst_idx = std::stoi(rest);
+        applyEntitySendWithRatio(src_idx, dst_idx, cur_player, pct_val / 100.0);
+        return;
+    }
+
+    // MiniZero entity-mode fleet-slot redirect: "PR<fleet_slot>-><dst_idx>"
+    if (tok.size() > 4 && (tok[0] == 'P' || tok[0] == 'p') && (tok[1] == 'R' || tok[1] == 'r') && tok.find("->") != std::string::npos) {
+        if (!enable_fleet_redirection_) { return; }
+        const size_t arrow = tok.find("->");
+        const int32_t fleet_slot = std::stoi(tok.substr(2, arrow - 2));
+        const int32_t dst_idx = std::stoi(tok.substr(arrow + 2));
+        SimStateView view;
+        sim_get_state_view(sim_state_, &view);
+        if (dst_idx < 0 || dst_idx >= view.n_planets || view.n_fleets <= 0) { return; }
+        std::vector<FleetSnapshot> fr, en;
+        collectSortedFleets(cur_player, fr, en);
+        if (fleet_slot < 0 || fleet_slot >= static_cast<int32_t>(fr.size())) { return; }
+        sim_set_fleet_target_by_id(sim_state_, fr[static_cast<size_t>(fleet_slot)].id, dst_idx);
         return;
     }
 
@@ -1433,17 +1465,59 @@ void GalconEnv::applyOrderToken(const std::string& raw_tok, int32_t cur_player)
     if (parsed.getActionID() > 0) { applyAction(parsed.getActionID(), cur_player); }
 }
 
-bool GalconEnv::stepSimultaneous(const std::vector<std::string>& p1_tokens, const std::vector<std::string>& p2_tokens)
+bool GalconEnv::stepSimultaneousWithDt(
+    const std::vector<std::string>& p1_tokens,
+    const std::vector<std::string>& p2_tokens,
+    double step_dt,
+    int step_substeps,
+    bool advance_step_count)
 {
     if (done_ || has_pending_action_ || !sim_state_) { return false; }
     for (const auto& tok : p1_tokens) { applyOrderToken(tok, 1); }
     for (const auto& tok : p2_tokens) { applyOrderToken(tok, 2); }
-    sim_step_ticks(sim_state_, 1);
-    ++step_count_;
+    const bool override_dt = (step_dt > 0.0 && step_substeps > 0 &&
+                              (std::abs(step_dt - tick_seconds_) > 1e-9 || step_substeps != physics_substeps_));
+    if (override_dt) {
+        SimStateView v0;
+        sim_get_state_view(sim_state_, &v0);
+        const int32_t np = v0.n_planets;
+        std::vector<int32_t> p_id(v0.p_id, v0.p_id + np);
+        std::vector<int32_t> p_own(v0.p_owner, v0.p_owner + np);
+        std::vector<double> p_ships(v0.p_ships, v0.p_ships + np);
+        std::vector<double> p_x(v0.p_x, v0.p_x + np);
+        std::vector<double> p_y(v0.p_y, v0.p_y + np);
+        std::vector<double> p_prod(v0.p_prod, v0.p_prod + np);
+        std::vector<double> p_rad(v0.p_radius, v0.p_radius + np);
+        sim_update_planets(sim_state_, np, p_id.data(), p_own.data(), p_ships.data(),
+                           p_x.data(), p_y.data(), p_prod.data(), p_rad.data(),
+                           fleet_speed_, step_dt, step_substeps, /*clear_fleets=*/0);
+        sim_step_ticks(sim_state_, 1);
+        SimStateView v1;
+        sim_get_state_view(sim_state_, &v1);
+        const int32_t np1 = v1.n_planets;
+        p_id.assign(v1.p_id, v1.p_id + np1);
+        p_own.assign(v1.p_owner, v1.p_owner + np1);
+        p_ships.assign(v1.p_ships, v1.p_ships + np1);
+        p_x.assign(v1.p_x, v1.p_x + np1);
+        p_y.assign(v1.p_y, v1.p_y + np1);
+        p_prod.assign(v1.p_prod, v1.p_prod + np1);
+        p_rad.assign(v1.p_radius, v1.p_radius + np1);
+        sim_update_planets(sim_state_, np1, p_id.data(), p_own.data(), p_ships.data(),
+                           p_x.data(), p_y.data(), p_prod.data(), p_rad.data(),
+                           fleet_speed_, tick_seconds_, physics_substeps_, /*clear_fleets=*/0);
+    } else {
+        sim_step_ticks(sim_state_, 1);
+    }
+    if (advance_step_count) { ++step_count_; }
     updateTerminalState();
     turn_ = Player::kPlayer1;
     updateLegalMask();
     return true;
+}
+
+bool GalconEnv::stepSimultaneous(const std::vector<std::string>& p1_tokens, const std::vector<std::string>& p2_tokens)
+{
+    return stepSimultaneousWithDt(p1_tokens, p2_tokens, tick_seconds_, physics_substeps_, true);
 }
 
 bool GalconEnv::act(const GalconAction& action)

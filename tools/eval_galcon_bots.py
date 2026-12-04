@@ -467,7 +467,7 @@ def _bot_pick_native_tokens(
     for order in orders:
         if isinstance(order, SendOrder):
             pct = max(1, min(100, int(round(float(getattr(order, "percent", 50.0))))))
-            tokens.append(f"PS{int(order.src_id)}->{int(order.dst_id)}@{pct}")
+            tokens.append(f"AS{int(order.src_id)}->{int(order.dst_id)}@{pct}")
         elif isinstance(order, RedirOrder) and spec.allow_redirect:
             tokens.append(f"FR{int(order.fleet_id)}->{int(order.dst_id)}")
     return tokens
@@ -552,15 +552,29 @@ class MiniZeroConsolePlayer:
     def reg_genmove_token(self, player: int) -> str:
         color = "B" if player == 1 else "W"
         tok = self._cmd(f"reg_genmove {color}")
-        if tok and tok[0] in ("S", "s") and "->" in tok and "@" not in tok:
-            pct_int = int(round(self.sim_spec.send_ratio * 100.0))
-            return f"{tok}@{pct_int}"
+        if tok and "->" in tok and "@" not in tok:
+            if tok[0] in ("S", "s") or (len(tok) >= 2 and tok[0] in ("P", "p") and tok[1] in ("S", "s")):
+                pct_int = int(round(self.sim_spec.send_ratio * 100.0))
+                return f"{tok}@{pct_int}"
         return tok
 
     def step_simultaneous(self, p1_tokens: Sequence[str], p2_tokens: Sequence[str]) -> None:
         s1 = ";".join(t for t in p1_tokens if t and t.upper() != "PASS" and t != "0") or "PASS"
         s2 = ";".join(t for t in p2_tokens if t and t.upper() != "PASS" and t != "0") or "PASS"
         self._cmd(f"step_sim {s1} {s2}")
+
+    def step_simultaneous_dt(
+        self,
+        p1_tokens: Sequence[str],
+        p2_tokens: Sequence[str],
+        step_dt: float,
+        step_substeps: int,
+        advance_step: bool = True,
+    ) -> None:
+        s1 = ";".join(t for t in p1_tokens if t and t.upper() != "PASS" and t != "0") or "PASS"
+        s2 = ";".join(t for t in p2_tokens if t and t.upper() != "PASS" and t != "0") or "PASS"
+        adv = 1 if advance_step else 0
+        self._cmd(f"step_sim_dt {step_dt:.10g} {int(step_substeps)} {adv} {s1} {s2}")
 
     def genmove(self, player: int) -> int:
         tok = self.genmove_token(player)

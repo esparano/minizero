@@ -49,13 +49,11 @@ public:
     bool act(const GalconAction& action) override;
     bool act(const std::vector<std::string>& action_string_args) override;
     bool actWithExactSendRatio(Player player, int32_t src_cell, int32_t dst_cell, double ratio);
-<<<<<<< HEAD
     bool actEntitySendWithExactRatio(Player player, int32_t src_idx, int32_t dst_idx, double ratio);
     bool actRedirectByFleetId(Player player, int32_t fleet_id, int32_t dst_idx);
-=======
     bool stepSimultaneous(const std::vector<std::string>& p1_tokens, const std::vector<std::string>& p2_tokens);
+    bool stepSimultaneousWithDt(const std::vector<std::string>& p1_tokens, const std::vector<std::string>& p2_tokens, double step_dt, int step_substeps, bool advance_step_count = true);
     void setTurn(Player p) override;
->>>>>>> c5b2d36 (Implement simultaneous 0.25s moves, decoupled MCTS, and native multi-order bot eval)
     std::vector<GalconAction> getLegalActions() const override;
     bool isLegalAction(const GalconAction& action) const override;
     std::vector<int> getLegalPairActions() const;
