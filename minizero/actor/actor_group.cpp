@@ -126,7 +126,11 @@ void SlaveThread::handleSearchDone(int actor_id)
     assert(actor_id >= 0 && actor_id < static_cast<int>(getSharedData()->actors_.size()) && getSharedData()->actors_[actor_id]->isSearchDone());
 
     std::shared_ptr<BaseActor>& actor = getSharedData()->actors_[actor_id];
-    if (!actor->isResign()) { actor->act(actor->getSearchAction()); }
+    const bool committed = actor->commitSearchAction();
+    if (!committed) {
+        actor->resetSearch();
+        return;
+    }
     bool is_endgame = (actor->isResign() || actor->isEnvTerminal());
     bool display_game = (actor_id == 0 && (config::actor_num_simulation >= 50 || (config::actor_num_simulation < 50 && is_endgame)));
     if (display_game) { std::cerr << actor->getEnvironment().toString() << actor->getSearchInfo() << std::endl; }
@@ -208,6 +212,11 @@ void ActorGroup::createActors()
                               ? std::min<uint64_t>(network->getActionSize(), static_cast<uint64_t>(config::actor_sampled_action_size))
                               : static_cast<uint64_t>(network->getActionSize());
     uint64_t tree_node_size = static_cast<uint64_t>(config::actor_num_simulation + 1) * max_branch;
+#if GALCON
+    if (config::env_galcon_simultaneous_moves) {
+        tree_node_size = static_cast<uint64_t>(config::actor_num_simulation + 2) * 2 * max_branch;
+    }
+#endif
     for (int i = 0; i < config::zero_num_parallel_games; ++i) {
         getSharedData()->actors_.emplace_back(createActor(tree_node_size, getSharedData()->networks_[i % getSharedData()->networks_.size()]));
     }

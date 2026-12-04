@@ -79,6 +79,7 @@ def env_signature_from_cfg(cfg_path: Path) -> Dict[str, object]:
         "num_planets": _int("env_galcon_num_planets", 6),
         "board_size": _int("env_board_size", 8),
         "enable_fleet_redirection": _bool("env_galcon_enable_fleet_redirection", False),
+        "simultaneous_moves": _bool("env_galcon_simultaneous_moves", False),
         "max_episode_steps": _int("env_galcon_max_episode_steps", 100),
         "send_ratio": _float("env_galcon_send_ratio", 0.5),
         "map_seed": _int("env_galcon_map_seed", -1),
@@ -92,6 +93,8 @@ def env_signature_slug(sig: Dict[str, object]) -> str:
     redir = "redir" if bool(sig.get("enable_fleet_redirection", False)) else "noredir"
     steps = int(sig.get("max_episode_steps", 100))
     slug = f"{np_}p_{bs}x{bs}_{redir}_t{steps}"
+    if bool(sig.get("simultaneous_moves", False)):
+        slug += "_sim"
     sr = round(float(sig.get("send_ratio", 0.5)), 4)
     if abs(sr - 0.5) > 1e-4:
         slug += f"_sr{int(round(sr * 100))}"

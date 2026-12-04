@@ -38,6 +38,8 @@ public:
     inline void setValue(float value) { value_ = value; }
     inline void setReward(float reward) { reward_ = reward; }
     inline void setFirstChild(MCTSNode* first_child) { TreeNode::setFirstChild(first_child); }
+    inline void setHalfPly(bool is_half_ply) { is_half_ply_ = is_half_ply; }
+    inline void setOppCacheIdx(int idx) { opp_cache_idx_ = idx; }
 
     // getter
     inline int getHiddenStateDataIndex() const { return hidden_state_data_index_; }
@@ -50,10 +52,15 @@ public:
     inline float getPolicyNoise() const { return policy_noise_; }
     inline float getValue() const { return value_; }
     inline float getReward() const { return reward_; }
+    inline bool isHalfPly() const { return is_half_ply_; }
+    inline int getOppCacheIdx() const { return opp_cache_idx_; }
+    inline float getEdgeDiscount(float base_discount = config::actor_mcts_reward_discount) const { return is_half_ply_ ? 1.0f : base_discount; }
     inline virtual MCTSNode* getChild(int index) const override { return (index < num_children_ ? static_cast<MCTSNode*>(first_child_) + index : nullptr); }
 
 protected:
     int hidden_state_data_index_;
+    int opp_cache_idx_;
+    bool is_half_ply_;
     float mean_;
     float count_;
     float virtual_loss_;
@@ -99,9 +106,21 @@ public:
     virtual MCTSNode* selectChildBySoftmaxCount(const MCTSNode* node, float temperature = 1.0f, float value_threshold = 0.1f) const;
     virtual std::string getSearchDistributionString() const;
     virtual std::vector<MCTSNode*> select() { return selectFromNode(getRootNode()); }
-    virtual std::vector<MCTSNode*> selectFromNode(MCTSNode* start_node);
-    virtual void expand(MCTSNode* leaf_node, const std::vector<ActionCandidate>& action_candidates);
+    virtual std::vector<MCTSNode*> selectFromNode(MCTSNode* start_node, MCTSNode* parent_node = nullptr);
+    virtual void expand(MCTSNode* leaf_node, const std::vector<ActionCandidate>& action_candidates, bool children_are_half_ply = false);
     virtual void backup(const std::vector<MCTSNode*>& node_path, const float value, const float reward = 0.0f);
+    inline bool needsOppPolicy(const MCTSNode* node) const
+    {
+        return node && !node->isLeaf() && !node->isHalfPly() && node->getChild(0)->isHalfPly() && node->getOppCacheIdx() < 0;
+    }
+    inline int storeOppCandidates(MCTSNode* node, const std::vector<ActionCandidate>& candidates)
+    {
+        assert(node && !node->isHalfPly());
+        const int idx = static_cast<int>(tree_opp_candidates_.size());
+        tree_opp_candidates_.push_back(candidates);
+        node->setOppCacheIdx(idx);
+        return idx;
+    }
 
     inline MCTSNode* allocateNodes(int size) { return static_cast<MCTSNode*>(Tree::allocateNodes(size)); }
     inline int getNumSimulation() const { return getRootNode()->getCount(); }
@@ -126,6 +145,7 @@ protected:
     float reward_discount_;
     std::map<float, int> tree_value_bound_;
     TreeHiddenStateData tree_hidden_state_data_;
+    std::vector<std::vector<ActionCandidate>> tree_opp_candidates_;
 };
 
 } // namespace minizero::actor

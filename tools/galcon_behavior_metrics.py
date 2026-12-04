@@ -714,7 +714,8 @@ def analyze_sgf_file(
             tracker.before_action(env, cur, act_id)
             if not env.act(act_id):
                 break
-            tracker.after_step(env)
+            if not (hasattr(env, "has_pending_action") and env.has_pending_action()):
+                tracker.after_step(env)
         _, summary = tracker.finalize(env)
         for k, v in summary.items():
             if math.isfinite(v):

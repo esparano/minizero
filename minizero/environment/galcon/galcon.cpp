@@ -280,6 +280,7 @@ void GalconEnv::initConfig()
     fleet_top_k_ = config::env_galcon_fleet_top_k;
     landing_bucket_mode_ = config::env_galcon_landing_buckets;
     enable_fleet_redirection_ = config::env_galcon_enable_fleet_redirection;
+    simultaneous_moves_ = config::env_galcon_simultaneous_moves;
     num_send_pcts_ = std::max(1, config::env_galcon_num_send_pcts);
 
     grid_square_size_ = static_cast<double>(config::env_galcon_grid_square_size);
@@ -356,7 +357,14 @@ GalconEnv::GalconEnv()
       step_count_(0),
       next_fleet_id_(0),
       done_(false),
-      winner_(Player::kPlayerNone)
+      winner_(Player::kPlayerNone),
+      has_pending_action_(false),
+      pending_player_(Player::kPlayerNone),
+      pending_action_id_(0),
+      pending_has_exact_ratio_(false),
+      pending_src_cell_(-1),
+      pending_dst_cell_(-1),
+      pending_exact_ratio_(0.0)
 {
     initConfig();
     reset();
@@ -382,6 +390,7 @@ GalconEnv::GalconEnv(const GalconEnv& other)
       fleet_top_k_(other.fleet_top_k_),
       landing_bucket_mode_(other.landing_bucket_mode_),
       enable_fleet_redirection_(other.enable_fleet_redirection_),
+      simultaneous_moves_(other.simultaneous_moves_),
       num_send_pcts_(other.num_send_pcts_),
       grid_width_(other.grid_width_),
       grid_height_(other.grid_height_),
@@ -419,6 +428,13 @@ GalconEnv::GalconEnv(const GalconEnv& other)
       next_fleet_id_(other.next_fleet_id_),
       done_(other.done_),
       winner_(other.winner_),
+      has_pending_action_(other.has_pending_action_),
+      pending_player_(other.pending_player_),
+      pending_action_id_(other.pending_action_id_),
+      pending_has_exact_ratio_(other.pending_has_exact_ratio_),
+      pending_src_cell_(other.pending_src_cell_),
+      pending_dst_cell_(other.pending_dst_cell_),
+      pending_exact_ratio_(other.pending_exact_ratio_),
       pair_legal_mask_(other.pair_legal_mask_),
       cell_min_legal_pct_(other.cell_min_legal_pct_)
 {
@@ -446,6 +462,7 @@ GalconEnv& GalconEnv::operator=(const GalconEnv& other)
     fleet_top_k_ = other.fleet_top_k_;
     landing_bucket_mode_ = other.landing_bucket_mode_;
     enable_fleet_redirection_ = other.enable_fleet_redirection_;
+    simultaneous_moves_ = other.simultaneous_moves_;
     num_send_pcts_ = other.num_send_pcts_;
     grid_width_ = other.grid_width_;
     grid_height_ = other.grid_height_;
@@ -492,6 +509,13 @@ GalconEnv& GalconEnv::operator=(const GalconEnv& other)
     next_fleet_id_ = other.next_fleet_id_;
     done_ = other.done_;
     winner_ = other.winner_;
+    has_pending_action_ = other.has_pending_action_;
+    pending_player_ = other.pending_player_;
+    pending_action_id_ = other.pending_action_id_;
+    pending_has_exact_ratio_ = other.pending_has_exact_ratio_;
+    pending_src_cell_ = other.pending_src_cell_;
+    pending_dst_cell_ = other.pending_dst_cell_;
+    pending_exact_ratio_ = other.pending_exact_ratio_;
     pair_legal_mask_ = other.pair_legal_mask_;
     cell_min_legal_pct_ = other.cell_min_legal_pct_;
     return *this;
@@ -517,6 +541,7 @@ GalconEnv::GalconEnv(GalconEnv&& other) noexcept
       fleet_top_k_(other.fleet_top_k_),
       landing_bucket_mode_(other.landing_bucket_mode_),
       enable_fleet_redirection_(other.enable_fleet_redirection_),
+      simultaneous_moves_(other.simultaneous_moves_),
       num_send_pcts_(other.num_send_pcts_),
       grid_width_(other.grid_width_),
       grid_height_(other.grid_height_),
@@ -554,6 +579,13 @@ GalconEnv::GalconEnv(GalconEnv&& other) noexcept
       next_fleet_id_(other.next_fleet_id_),
       done_(other.done_),
       winner_(other.winner_),
+      has_pending_action_(other.has_pending_action_),
+      pending_player_(other.pending_player_),
+      pending_action_id_(other.pending_action_id_),
+      pending_has_exact_ratio_(other.pending_has_exact_ratio_),
+      pending_src_cell_(other.pending_src_cell_),
+      pending_dst_cell_(other.pending_dst_cell_),
+      pending_exact_ratio_(other.pending_exact_ratio_),
       pair_legal_mask_(std::move(other.pair_legal_mask_)),
       cell_min_legal_pct_(std::move(other.cell_min_legal_pct_))
 {
@@ -583,6 +615,7 @@ GalconEnv& GalconEnv::operator=(GalconEnv&& other) noexcept
     fleet_top_k_ = other.fleet_top_k_;
     landing_bucket_mode_ = other.landing_bucket_mode_;
     enable_fleet_redirection_ = other.enable_fleet_redirection_;
+    simultaneous_moves_ = other.simultaneous_moves_;
     num_send_pcts_ = other.num_send_pcts_;
     grid_width_ = other.grid_width_;
     grid_height_ = other.grid_height_;
@@ -621,6 +654,13 @@ GalconEnv& GalconEnv::operator=(GalconEnv&& other) noexcept
     next_fleet_id_ = other.next_fleet_id_;
     done_ = other.done_;
     winner_ = other.winner_;
+    has_pending_action_ = other.has_pending_action_;
+    pending_player_ = other.pending_player_;
+    pending_action_id_ = other.pending_action_id_;
+    pending_has_exact_ratio_ = other.pending_has_exact_ratio_;
+    pending_src_cell_ = other.pending_src_cell_;
+    pending_dst_cell_ = other.pending_dst_cell_;
+    pending_exact_ratio_ = other.pending_exact_ratio_;
     pair_legal_mask_ = std::move(other.pair_legal_mask_);
     cell_min_legal_pct_ = std::move(other.cell_min_legal_pct_);
     return *this;
@@ -873,8 +913,27 @@ void GalconEnv::resetWithPlanets(const std::vector<GalconPlanetInit>& planets, u
     next_fleet_id_ = np;
     done_ = false;
     winner_ = Player::kPlayerNone;
+    clearPendingAction();
 
     updateLegalMask();
+}
+
+void GalconEnv::clearPendingAction()
+{
+    has_pending_action_ = false;
+    pending_player_ = Player::kPlayerNone;
+    pending_action_id_ = 0;
+    pending_has_exact_ratio_ = false;
+    pending_src_cell_ = -1;
+    pending_dst_cell_ = -1;
+    pending_exact_ratio_ = 0.0;
+}
+
+void GalconEnv::setTurn(Player p)
+{
+    assert(!has_pending_action_ || p == turn_);
+    turn_ = p;
+    if (sim_state_) { updateLegalMask(); }
 }
 
 int32_t GalconEnv::worldToCell(double x, double y) const
@@ -1231,10 +1290,185 @@ void GalconEnv::updateLegalMask()
     }
 }
 
+void GalconEnv::commitPendingPair(Player cur_player_enum, int cur_action_id, bool cur_exact, int32_t cur_src_cell, int32_t cur_dst_cell, double cur_ratio)
+{
+    assert(has_pending_action_);
+    const int32_t pending_p = (pending_player_ == Player::kPlayer1 ? 1 : 2);
+    const int32_t cur_p = (cur_player_enum == Player::kPlayer1 ? 1 : 2);
+    assert(pending_p != cur_p);
+
+    auto exec_pending = [&]() {
+        if (pending_has_exact_ratio_) {
+            applySendWithRatio(pending_src_cell_, pending_dst_cell_, pending_p, pending_exact_ratio_);
+        } else if (pending_action_id_ > 0) {
+            applyAction(pending_action_id_, pending_p);
+        }
+    };
+    auto exec_current = [&]() {
+        if (cur_exact) {
+            applySendWithRatio(cur_src_cell, cur_dst_cell, cur_p, cur_ratio);
+        } else if (cur_action_id > 0) {
+            applyAction(cur_action_id, cur_p);
+        }
+    };
+
+    // Always execute in deterministic P1-then-P2 order so physics and fleet IDs
+    // are bit-identical regardless of which player buffered first (P1 tree vs P2 tree).
+    if (pending_player_ == Player::kPlayer1) {
+        exec_pending();
+        exec_current();
+    } else {
+        exec_current();
+        exec_pending();
+    }
+    clearPendingAction();
+
+    sim_step_ticks(sim_state_, 1);
+    ++step_count_;
+    updateTerminalState();
+}
+
+void GalconEnv::applyOrderToken(const std::string& raw_tok, int32_t cur_player)
+{
+    size_t start = 0;
+    while (start < raw_tok.size() && (raw_tok[start] == ' ' || raw_tok[start] == '\t' || raw_tok[start] == '\r' || raw_tok[start] == '\n')) { ++start; }
+    size_t end = raw_tok.size();
+    while (end > start && (raw_tok[end - 1] == ' ' || raw_tok[end - 1] == '\t' || raw_tok[end - 1] == '\r' || raw_tok[end - 1] == '\n')) { --end; }
+    if (start >= end) { return; }
+    const std::string tok = raw_tok.substr(start, end - start);
+    if (tok == "PASS" || tok == "pass" || tok == "0" || tok == "-") { return; }
+
+    // Native galcon-bot-arena planet-ID send: "PS<src_pid>-><dst_pid>@<pct>"
+    if (tok.size() > 4 && (tok[0] == 'P' || tok[0] == 'p') && (tok[1] == 'S' || tok[1] == 's') && tok.find("->") != std::string::npos) {
+        const size_t arrow = tok.find("->");
+        const int32_t src_pid = std::stoi(tok.substr(2, arrow - 2));
+        std::string rest = tok.substr(arrow + 2);
+        double pct_val = 50.0;
+        const size_t at_pos = rest.find('@');
+        if (at_pos != std::string::npos) {
+            pct_val = std::stod(rest.substr(at_pos + 1));
+            rest = rest.substr(0, at_pos);
+        }
+        const int32_t dst_pid = std::stoi(rest);
+        if (src_pid == dst_pid) { return; }
+
+        SimStateView view;
+        sim_get_state_view(sim_state_, &view);
+        int32_t src_idx = -1;
+        int32_t dst_idx = -1;
+        for (int32_t i = 0; i < view.n_planets; ++i) {
+            if (view.p_id[i] == src_pid) { src_idx = i; }
+            if (view.p_id[i] == dst_pid) { dst_idx = i; }
+        }
+        if (src_idx < 0 || dst_idx < 0 || src_idx == dst_idx) { return; }
+        if (view.p_owner[src_idx] != cur_player) { return; }
+        const double ships = view.p_ships[src_idx];
+        if (ships < 1.0 - 1e-9) { return; }
+        const int pct_clamped = std::max(1, std::min(100, static_cast<int>(std::llround(pct_val))));
+        // Exact Galcon 2 / GalconSim.apply_orders send rounding: min(ships, floor(ships * pct/100 + 0.5))
+        const double to_send = std::min(ships, std::floor(ships * (static_cast<double>(pct_clamped) / 100.0) + 0.5));
+        if (to_send < 1.0 - 1e-9) { return; }
+        const int32_t rc = sim_spawn_fleet_exact(
+            sim_state_, cur_player, src_idx, dst_idx, to_send, next_fleet_id_,
+            nullptr, nullptr, nullptr, nullptr);
+        if (rc == 0) { ++next_fleet_id_; }
+        return;
+    }
+
+    // Native galcon-bot-arena fleet-ID redirect: "FR<fleet_id>-><dst_pid>"
+    if (tok.size() > 4 && (tok[0] == 'F' || tok[0] == 'f') && (tok[1] == 'R' || tok[1] == 'r') && tok.find("->") != std::string::npos) {
+        if (!enable_fleet_redirection_) { return; }
+        const size_t arrow = tok.find("->");
+        const int32_t fleet_id = std::stoi(tok.substr(2, arrow - 2));
+        const int32_t dst_pid = std::stoi(tok.substr(arrow + 2));
+
+        SimStateView view;
+        sim_get_state_view(sim_state_, &view);
+        int32_t dst_idx = -1;
+        for (int32_t i = 0; i < view.n_planets; ++i) {
+            if (view.p_id[i] == dst_pid) {
+                dst_idx = i;
+                break;
+            }
+        }
+        if (dst_idx < 0 || view.n_fleets <= 0) { return; }
+        std::vector<int32_t> fl_id(view.n_fleets), fl_owner(view.n_fleets), fl_src(view.n_fleets),
+            fl_tgt(view.n_fleets), fl_us(view.n_fleets), fl_uc(view.n_fleets);
+        std::vector<double> fl_ships(view.n_fleets), fl_cx(view.n_fleets), fl_cy(view.n_fleets), fl_rad(view.n_fleets);
+        sim_read_fleets(sim_state_, fl_id.data(), fl_owner.data(), fl_src.data(), fl_tgt.data(),
+                        fl_us.data(), fl_uc.data(), fl_ships.data(), fl_cx.data(), fl_cy.data(), fl_rad.data());
+        for (int32_t f = 0; f < view.n_fleets; ++f) {
+            if (fl_id[f] == fleet_id && fl_owner[f] == cur_player && fl_tgt[f] != dst_idx) {
+                sim_set_fleet_target_by_id(sim_state_, fleet_id, dst_idx);
+                break;
+            }
+        }
+        return;
+    }
+
+    // MiniZero cell-based send with explicit @<pct>: "S<sx>,<sy>-><dx>,<dy>@<pct>"
+    if ((tok[0] == 'S' || tok[0] == 's') && tok.find("->") != std::string::npos && tok.find('@') != std::string::npos) {
+        const size_t arrow = tok.find("->");
+        const std::string src_part = tok.substr(1, arrow - 1);
+        const std::string rest = tok.substr(arrow + 2);
+        const size_t at_pos = rest.find('@');
+        const std::string dst_part = rest.substr(0, at_pos);
+        const double pct_val = std::stod(rest.substr(at_pos + 1));
+        const size_t sc = src_part.find(',');
+        const size_t dc = dst_part.find(',');
+        if (sc != std::string::npos && dc != std::string::npos) {
+            const int sx = std::stoi(src_part.substr(0, sc));
+            const int sy = std::stoi(src_part.substr(sc + 1));
+            const int dx = std::stoi(dst_part.substr(0, dc));
+            const int dy = std::stoi(dst_part.substr(dc + 1));
+            const int32_t src_cell = sy * grid_width_ + sx;
+            const int32_t dst_cell = dy * grid_width_ + dx;
+            applySendWithRatio(src_cell, dst_cell, cur_player, pct_val / 100.0);
+            return;
+        }
+    }
+
+    // Standard MiniZero action token ("S...", "R...", or numeric action_id)
+    const GalconAction parsed({cur_player == 1 ? "B" : "W", tok});
+    if (parsed.getActionID() > 0) { applyAction(parsed.getActionID(), cur_player); }
+}
+
+bool GalconEnv::stepSimultaneous(const std::vector<std::string>& p1_tokens, const std::vector<std::string>& p2_tokens)
+{
+    if (done_ || has_pending_action_ || !sim_state_) { return false; }
+    for (const auto& tok : p1_tokens) { applyOrderToken(tok, 1); }
+    for (const auto& tok : p2_tokens) { applyOrderToken(tok, 2); }
+    sim_step_ticks(sim_state_, 1);
+    ++step_count_;
+    updateTerminalState();
+    turn_ = Player::kPlayer1;
+    updateLegalMask();
+    return true;
+}
+
 bool GalconEnv::act(const GalconAction& action)
 {
     if (!isLegalAction(action)) { return false; }
     actions_.push_back(action);
+
+    if (simultaneous_moves_) {
+        if (!has_pending_action_) {
+            has_pending_action_ = true;
+            pending_player_ = action.getPlayer();
+            pending_action_id_ = action.getActionID();
+            pending_has_exact_ratio_ = false;
+            pending_src_cell_ = -1;
+            pending_dst_cell_ = -1;
+            pending_exact_ratio_ = 0.0;
+            turn_ = action.nextPlayer();
+            updateLegalMask();
+            return true;
+        }
+        commitPendingPair(action.getPlayer(), action.getActionID(), false, -1, -1, 0.0);
+        turn_ = action.nextPlayer();
+        updateLegalMask();
+        return true;
+    }
 
     const int32_t cur_player = (action.getPlayer() == Player::kPlayer1 ? 1 : 2);
     if (action.getActionID() > 0) {
@@ -1274,6 +1508,26 @@ bool GalconEnv::actWithExactSendRatio(Player player, int32_t src_cell, int32_t d
         recorded_id = 1 + pct_idx * pair_action_count_ + src_cell * grid_cells_ + dst_cell;
     }
     actions_.emplace_back(recorded_id, player);
+
+    if (simultaneous_moves_) {
+        if (!has_pending_action_) {
+            has_pending_action_ = true;
+            pending_player_ = player;
+            pending_action_id_ = recorded_id;
+            pending_has_exact_ratio_ = true;
+            pending_src_cell_ = src_cell;
+            pending_dst_cell_ = dst_cell;
+            pending_exact_ratio_ = clamped_ratio;
+            turn_ = getNextPlayer(player, kGalconNumPlayer);
+            updateLegalMask();
+            return true;
+        }
+        commitPendingPair(player, recorded_id, true, src_cell, dst_cell, clamped_ratio);
+        turn_ = getNextPlayer(player, kGalconNumPlayer);
+        updateLegalMask();
+        return true;
+    }
+
     applySendWithRatio(src_cell, dst_cell, cur_player, clamped_ratio);
 
     sim_step_ticks(sim_state_, 1);
@@ -2010,6 +2264,7 @@ std::string GalconEnv::toString() const
         << ", step=" << step_count_ << "/" << episode_max_steps_
         << ", gamma=" << episode_gamma_
         << ", turn=" << playerToChar(turn_)
+        << (simultaneous_moves_ ? ", sim=1" : "")
         << ", done=" << (done_ ? 1 : 0)
         << ", winner=" << playerToChar(winner_) << ")\n";
     if (!sim_state_) { return oss.str(); }
@@ -2075,7 +2330,14 @@ std::vector<float> GalconEnvLoader::getValue(const int pos) const
     const float ret = getReturn();
     const float discount = config::env_galcon_dynamic_gamma ? episode_gamma_ : config::actor_mcts_reward_discount;
     if (discount >= 1.0f || ret == 0.0f) { return {ret}; }
-    const int steps_to_end = std::max(0, static_cast<int>(action_pairs_.size()) - pos);
+    int steps_to_end = 0;
+    if (config::env_galcon_simultaneous_moves) {
+        const int total_ticks = (static_cast<int>(action_pairs_.size()) + 1) / 2;
+        const int tick = std::max(0, pos) / 2;
+        steps_to_end = std::max(0, total_ticks - tick);
+    } else {
+        steps_to_end = std::max(0, static_cast<int>(action_pairs_.size()) - pos);
+    }
     const double scale = std::pow(static_cast<double>(discount), steps_to_end);
     return {static_cast<float>(static_cast<double>(ret) * scale)};
 }

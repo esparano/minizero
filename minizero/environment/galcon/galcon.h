@@ -49,8 +49,13 @@ public:
     bool act(const GalconAction& action) override;
     bool act(const std::vector<std::string>& action_string_args) override;
     bool actWithExactSendRatio(Player player, int32_t src_cell, int32_t dst_cell, double ratio);
+<<<<<<< HEAD
     bool actEntitySendWithExactRatio(Player player, int32_t src_idx, int32_t dst_idx, double ratio);
     bool actRedirectByFleetId(Player player, int32_t fleet_id, int32_t dst_idx);
+=======
+    bool stepSimultaneous(const std::vector<std::string>& p1_tokens, const std::vector<std::string>& p2_tokens);
+    void setTurn(Player p) override;
+>>>>>>> c5b2d36 (Implement simultaneous 0.25s moves, decoupled MCTS, and native multi-order bot eval)
     std::vector<GalconAction> getLegalActions() const override;
     bool isLegalAction(const GalconAction& action) const override;
     std::vector<int> getLegalPairActions() const;
@@ -107,6 +112,8 @@ public:
         return (num_send_pcts_ <= 1) ? send_ratio_ : (static_cast<double>(pct_idx + 1) / static_cast<double>(num_send_pcts_));
     }
     inline int getObsChannels() const { return obs_channels_; }
+    inline bool isSimultaneousMoves() const { return simultaneous_moves_; }
+    inline bool hasPendingAction() const { return has_pending_action_; }
     inline const SimState* getSimState() const { return sim_state_; }
     std::vector<int32_t> getSortedFriendlyFleetIds(int32_t player) const;
 
@@ -140,6 +147,9 @@ private:
     void applyEntitySendWithRatio(int32_t src_idx, int32_t dst_idx, int32_t cur_player, double ratio);
     void collectSortedFleets(int32_t cur_player, std::vector<FleetSnapshot>& out_friendly, std::vector<FleetSnapshot>& out_enemy) const;
     std::vector<float> getEntityFeatures(utils::Rotation rotation) const;
+    void applyOrderToken(const std::string& tok, int32_t cur_player);
+    void commitPendingPair(Player cur_player_enum, int cur_action_id, bool cur_exact, int32_t cur_src_cell, int32_t cur_dst_cell, double cur_ratio);
+    void clearPendingAction();
     void updateTerminalState();
     void updateLegalMask();
     int32_t worldToCell(double x, double y) const;
@@ -166,6 +176,7 @@ private:
     int fleet_top_k_;
     int landing_bucket_mode_;
     bool enable_fleet_redirection_;
+    bool simultaneous_moves_;
     int num_send_pcts_;
     int grid_width_;
     int grid_height_;
@@ -206,6 +217,13 @@ private:
     int32_t next_fleet_id_;
     bool done_;
     Player winner_;
+    bool has_pending_action_;
+    Player pending_player_;
+    int pending_action_id_;
+    bool pending_has_exact_ratio_;
+    int32_t pending_src_cell_;
+    int32_t pending_dst_cell_;
+    double pending_exact_ratio_;
     std::vector<int8_t> pair_legal_mask_;
     std::vector<int8_t> cell_min_legal_pct_;
 };

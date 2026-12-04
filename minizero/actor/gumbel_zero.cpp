@@ -77,15 +77,16 @@ MCTSNode* GumbelZero::decideActionNode(const std::shared_ptr<MCTS>& mcts)
 std::vector<MCTSNode*> GumbelZero::selection(const std::shared_ptr<MCTS>& mcts)
 {
     std::vector<MCTSNode*> node_path;
-    if (mcts->getNumSimulation() == 0) {
+    MCTSNode* root = mcts->getRootNode();
+    if (mcts->getNumSimulation() == 0 || mcts->needsOppPolicy(root)) {
         node_path = mcts->select();
     } else {
         assert(candidates_.size() > 0);
         sort(candidates_.begin(), candidates_.end(), [](const MCTSNode* lhs, const MCTSNode* rhs) {
             return (lhs->getCount() < rhs->getCount() || (lhs->getCount() == rhs->getCount() && lhs->getPolicyLogit() > rhs->getPolicyLogit()));
         });
-        node_path = mcts->selectFromNode(candidates_[0]);
-        node_path.insert(node_path.begin(), mcts->getRootNode());
+        node_path = mcts->selectFromNode(candidates_[0], root);
+        node_path.insert(node_path.begin(), root);
     }
     return node_path;
 }

@@ -39,6 +39,12 @@ bool BaseActor::act(const std::vector<std::string>& action_string_args)
     return can_act;
 }
 
+bool BaseActor::commitSearchAction()
+{
+    if (!isResign()) { act(getSearchAction()); }
+    return true;
+}
+
 std::string BaseActor::getRecord(const std::unordered_map<std::string, std::string>& tags /* = {} */) const
 {
     EnvironmentLoader env_loader;

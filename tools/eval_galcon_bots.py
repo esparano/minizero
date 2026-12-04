@@ -50,6 +50,7 @@ class ArenaSimSpec:
     tick_dt: float = 0.25
     max_ticks: int = 100
     allow_redirect: bool = False
+    simultaneous_moves: bool = False
     physics_substeps: int = 5
     send_ratio: float = 0.5
     num_send_pcts: int = 1
@@ -130,6 +131,7 @@ class ArenaSimSpec:
             tick_dt=_f("env_galcon_tick_seconds", 0.25),
             max_ticks=_i("env_galcon_max_episode_steps", 100),
             allow_redirect=_b("env_galcon_enable_fleet_redirection", False),
+            simultaneous_moves=_b("env_galcon_simultaneous_moves", False),
             physics_substeps=_i("env_galcon_physics_substeps", 5),
             send_ratio=_f("env_galcon_send_ratio", 0.5),
             num_send_pcts=max(1, _i("env_galcon_num_send_pcts", 1)),
@@ -295,7 +297,7 @@ def _build_arena_sim(
         fleet_speed=spec.fleet_speed,
         tick_dt=spec.tick_dt,
         max_ticks=spec.max_ticks,
-        tick=env.step_count() // 2,
+        tick=env.step_count() if spec.simultaneous_moves else (env.step_count() // 2),
         allow_redirect=spec.allow_redirect,
         physics_substeps=spec.physics_substeps,
         use_cpp=False,
@@ -431,6 +433,46 @@ def _bot_pick_action(
     return 0
 
 
+def _bot_pick_native_tokens(
+    bot,
+    bot_name: str,
+    env: mz_py.Environment,
+    player: int,
+    rng: np.random.RandomState,
+    sim_spec: Optional[ArenaSimSpec] = None,
+) -> List[str]:
+    """Query a galcon-bot-arena bot for its full native multi-order list on the current pre-tick state."""
+    if bot_name == "pass":
+        return []
+    spec = sim_spec or ArenaSimSpec()
+    if bot_name == "random":
+        prev_turn = int(env.turn())
+        if prev_turn != player:
+            env.set_turn(player)
+        legal = env.legal_actions()
+        if prev_turn != player:
+            env.set_turn(prev_turn)
+        non_pass = [a for a in legal if a > 0]
+        if not non_pass:
+            return []
+        act_id = int(non_pass[rng.randint(len(non_pass))])
+        return [action_id_to_token(act_id, spec)]
+
+    sim = _build_arena_sim(env, sim_spec=spec)
+    orders = bot.act(sim, player)
+    if not orders:
+        return []
+
+    tokens: List[str] = []
+    for order in orders:
+        if isinstance(order, SendOrder):
+            pct = max(1, min(100, int(round(float(getattr(order, "percent", 50.0))))))
+            tokens.append(f"PS{int(order.src_id)}->{int(order.dst_id)}@{pct}")
+        elif isinstance(order, RedirOrder) and spec.allow_redirect:
+            tokens.append(f"FR{int(order.fleet_id)}->{int(order.dst_id)}")
+    return tokens
+
+
 class MiniZeroConsolePlayer:
     """Persistent C++ LibTorch MiniZero console worker."""
 
@@ -506,6 +548,19 @@ class MiniZeroConsolePlayer:
                 pct_int = int(round(self.sim_spec.send_ratio * 100.0))
                 return f"{tok}@{pct_int}"
         return tok
+
+    def reg_genmove_token(self, player: int) -> str:
+        color = "B" if player == 1 else "W"
+        tok = self._cmd(f"reg_genmove {color}")
+        if tok and tok[0] in ("S", "s") and "->" in tok and "@" not in tok:
+            pct_int = int(round(self.sim_spec.send_ratio * 100.0))
+            return f"{tok}@{pct_int}"
+        return tok
+
+    def step_simultaneous(self, p1_tokens: Sequence[str], p2_tokens: Sequence[str]) -> None:
+        s1 = ";".join(t for t in p1_tokens if t and t.upper() != "PASS" and t != "0") or "PASS"
+        s2 = ";".join(t for t in p2_tokens if t and t.upper() != "PASS" and t != "0") or "PASS"
+        self._cmd(f"step_sim {s1} {s2}")
 
     def genmove(self, player: int) -> int:
         tok = self.genmove_token(player)
@@ -631,18 +686,35 @@ def evaluate(
                         console_player.reset_seed(map_seed)
 
                     while not env.is_terminal():
-                        cur = env.turn()
-                        if cur == mz_player:
+                        if sim_spec.simultaneous_moves:
                             if console_player is not None:
-                                act_id = console_player.genmove(cur)
+                                mz_tok = console_player.reg_genmove_token(mz_player)
                             else:
                                 assert policy_player is not None
-                                act_id = policy_player.pick_action(env)
-                        else:
-                            act_id = _bot_pick_action(bot, opp_name, env, cur, rng, sim_spec=sim_spec)
+                                env.set_turn(mz_player)
+                                mz_tok = action_id_to_token(policy_player.pick_action(env), sim_spec)
+                            opp_player = 2 if mz_player == 1 else 1
+                            opp_toks = _bot_pick_native_tokens(bot, opp_name, env, opp_player, rng, sim_spec=sim_spec)
+                            mz_toks = [] if (not mz_tok or mz_tok.upper() == "PASS" or mz_tok == "0") else [mz_tok]
+                            p1_toks, p2_toks = (mz_toks, opp_toks) if mz_player == 1 else (opp_toks, mz_toks)
                             if console_player is not None:
-                                console_player.play(cur, act_id)
-                        assert env.act(act_id), f"Illegal action {act_id} by player {cur}"
+                                console_player.step_simultaneous(p1_toks, p2_toks)
+                            assert env.step_simultaneous(p1_toks, p2_toks), (
+                                f"Failed simultaneous step p1={p1_toks} p2={p2_toks}"
+                            )
+                        else:
+                            cur = env.turn()
+                            if cur == mz_player:
+                                if console_player is not None:
+                                    act_id = console_player.genmove(cur)
+                                else:
+                                    assert policy_player is not None
+                                    act_id = policy_player.pick_action(env)
+                            else:
+                                act_id = _bot_pick_action(bot, opp_name, env, cur, rng, sim_spec=sim_spec)
+                                if console_player is not None:
+                                    console_player.play(cur, act_id)
+                            assert env.act(act_id), f"Illegal action {act_id} by player {cur}"
 
                     score_p1 = float(env.eval_score(False))
                     mz_score = score_p1 if mz_player == 1 else -score_p1

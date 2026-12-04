@@ -114,6 +114,7 @@ extern float env_galcon_neutral_max_production;
 extern int env_galcon_fleet_top_k;
 extern int env_galcon_physics_substeps;
 extern bool env_galcon_enable_fleet_redirection;
+extern bool env_galcon_simultaneous_moves;
 extern int env_galcon_map_seed;
 extern int env_galcon_landing_buckets;
 extern std::string env_galcon_obs_mode;

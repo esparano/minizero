@@ -24,7 +24,8 @@ public:
 class ZeroActor : public BaseActor {
 public:
     ZeroActor(uint64_t tree_node_size)
-        : tree_node_size_(tree_node_size)
+        : has_staged_sim_action_(false),
+          tree_node_size_(tree_node_size)
     {
         alphazero_network_ = nullptr;
         muzero_network_ = nullptr;
@@ -32,6 +33,7 @@ public:
 
     void reset() override;
     void resetSearch() override;
+    bool commitSearchAction() override;
     Action think(bool with_play = false, bool display_board = false) override;
     void beforeNNEvaluation() override;
     void afterNNEvaluation(const std::shared_ptr<network::NetworkOutput>& network_output, bool defer_search_done_handling = false) override;
@@ -62,6 +64,9 @@ protected:
     virtual Environment getEnvironmentTransition(const std::vector<MCTSNode*>& node_path);
 
     bool enable_resign_;
+    bool has_staged_sim_action_;
+    Action staged_sim_action_;
+    std::vector<std::pair<std::string, std::string>> staged_sim_action_info_;
     GumbelZero gumbel_zero_;
     uint64_t tree_node_size_;
     MCTSSearchData mcts_search_data_;

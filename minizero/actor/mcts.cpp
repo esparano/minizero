@@ -6,6 +6,8 @@ void MCTSNode::reset()
 {
     num_children_ = 0;
     hidden_state_data_index_ = -1;
+    opp_cache_idx_ = -1;
+    is_half_ply_ = false;
     mean_ = 0.0f;
     count_ = 0.0f;
     virtual_loss_ = 0.0f;
@@ -39,7 +41,7 @@ void MCTSNode::remove(float value, float weight /* = 1.0f */)
 
 float MCTSNode::getNormalizedMean(const std::map<float, int>& tree_value_bound, float reward_discount /* = config::actor_mcts_reward_discount */) const
 {
-    float value = reward_ + reward_discount * mean_;
+    float value = reward_ + getEdgeDiscount(reward_discount) * mean_;
     if (config::actor_mcts_value_rescale) {
         if (tree_value_bound.size() < 2) { return 1.0f; }
         const float value_lower_bound = tree_value_bound.begin()->first;
@@ -79,6 +81,7 @@ void MCTS::reset()
     Tree::reset();
     tree_hidden_state_data_.reset();
     tree_value_bound_.clear();
+    tree_opp_candidates_.clear();
 }
 
 bool MCTS::isResign(const MCTSNode* selected_node) const
@@ -136,19 +139,26 @@ std::string MCTS::getSearchDistributionString() const
     return oss.str();
 }
 
-std::vector<MCTSNode*> MCTS::selectFromNode(MCTSNode* start_node)
+std::vector<MCTSNode*> MCTS::selectFromNode(MCTSNode* start_node, MCTSNode* parent_node /*= nullptr*/)
 {
     assert(start_node);
     MCTSNode* node = start_node;
+    MCTSNode* parent = parent_node;
     std::vector<MCTSNode*> node_path{node};
-    while (!node->isLeaf()) {
+    while (true) {
+        if (node->isHalfPly() && node->isLeaf()) {
+            assert(parent && parent->getOppCacheIdx() >= 0);
+            expand(node, tree_opp_candidates_[parent->getOppCacheIdx()], /*children_are_half_ply=*/false);
+        }
+        if (node->isLeaf() || needsOppPolicy(node)) { break; }
+        parent = node;
         node = selectChildByPUCTScore(node);
         node_path.push_back(node);
     }
     return node_path;
 }
 
-void MCTS::expand(MCTSNode* leaf_node, const std::vector<ActionCandidate>& action_candidates)
+void MCTS::expand(MCTSNode* leaf_node, const std::vector<ActionCandidate>& action_candidates, bool children_are_half_ply /*= false*/)
 {
     assert(leaf_node && action_candidates.size() > 0);
     leaf_node->setFirstChild(allocateNodes(action_candidates.size()));
@@ -160,6 +170,7 @@ void MCTS::expand(MCTSNode* leaf_node, const std::vector<ActionCandidate>& actio
         child->setAction(candidate.action_);
         child->setPolicy(candidate.policy_);
         child->setPolicyLogit(candidate.policy_logit_);
+        child->setHalfPly(children_are_half_ply);
     }
 }
 
@@ -171,10 +182,11 @@ void MCTS::backup(const std::vector<MCTSNode*>& node_path, const float value, co
     node_path.back()->setReward(reward);
     for (int i = static_cast<int>(node_path.size() - 1); i >= 0; --i) {
         MCTSNode* node = node_path[i];
-        float old_mean = node->getReward() + reward_discount_ * node->getMean();
+        const float discount = node->getEdgeDiscount(reward_discount_);
+        float old_mean = node->getReward() + discount * node->getMean();
         node->add(updated_value);
-        updateTreeValueBound(old_mean, node->getReward() + reward_discount_ * node->getMean());
-        updated_value = node->getReward() + reward_discount_ * updated_value;
+        updateTreeValueBound(old_mean, node->getReward() + discount * node->getMean());
+        updated_value = node->getReward() + discount * updated_value;
     }
 }
 

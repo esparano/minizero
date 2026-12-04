@@ -54,6 +54,7 @@ from tools.eval_galcon_bots import (
     MiniZeroConsolePlayer,
     MiniZeroPolicyPlayer,
     _bot_pick_action,
+    _bot_pick_native_tokens,
     action_id_to_token,
     token_to_action_id,
 )
@@ -257,50 +258,96 @@ def _play_single_game(
 
     spec = sim_spec or ArenaSimSpec()
     rng = np.random.RandomState(rng_seed)
-    while not env.is_terminal():
-        cur = env.turn()
-        if cur == 1:
-            act_kind, act_obj, act_name = p1_kind, p1_obj, p1_name
-            other_kind, other_obj = p2_kind, p2_obj
-        else:
-            act_kind, act_obj, act_name = p2_kind, p2_obj, p2_name
-            other_kind, other_obj = p1_kind, p1_obj
+    if spec.simultaneous_moves:
+        while not env.is_terminal():
+            p1_tokens: List[str]
+            p2_tokens: List[str]
+            p1_act_id: Optional[int] = None
+            p2_act_id: Optional[int] = None
 
-        move_token: Optional[str] = None
-        use_str_env = False
-        if act_kind == "console":
-            move_token = act_obj.genmove_token(cur)
-            if act_obj.sim_spec.obs_mode != spec.obs_mode:
-                use_str_env = True
-                act_id = 0 if move_token.strip().upper() in ("PASS", "0") else 1
+            if p1_kind == "console":
+                tok1 = p1_obj.reg_genmove_token(1)
+                p1_act_id = token_to_action_id(tok1, spec) if p1_obj.sim_spec.obs_mode == spec.obs_mode else None
+                p1_tokens = [] if (not tok1 or tok1.upper() == "PASS" or tok1 == "0") else [tok1]
+            elif p1_kind == "policy":
+                env.set_turn(1)
+                p1_act_id = p1_obj.pick_action(env)
+                p1_tokens = [] if p1_act_id <= 0 else [action_id_to_token(p1_act_id, spec)]
             else:
-                act_id = token_to_action_id(move_token, spec)
-        elif act_kind == "policy":
-            act_id = act_obj.pick_action(env)
-        else:
-            act_id = _bot_pick_action(act_obj, act_name, env, cur, rng, sim_spec=spec)
+                p1_tokens = _bot_pick_native_tokens(p1_obj, p1_name, env, 1, rng, sim_spec=spec)
 
-        if other_kind == "console" and other_obj is not None:
-            need_token = (
-                other_obj.sim_spec.num_send_pcts != spec.num_send_pcts
-                or other_obj.sim_spec.obs_mode != spec.obs_mode
-                or use_str_env
+            if p2_kind == "console":
+                tok2 = p2_obj.reg_genmove_token(2)
+                p2_act_id = token_to_action_id(tok2, spec) if p2_obj.sim_spec.obs_mode == spec.obs_mode else None
+                p2_tokens = [] if (not tok2 or tok2.upper() == "PASS" or tok2 == "0") else [tok2]
+            elif p2_kind == "policy":
+                env.set_turn(2)
+                p2_act_id = p2_obj.pick_action(env)
+                p2_tokens = [] if p2_act_id <= 0 else [action_id_to_token(p2_act_id, spec)]
+            else:
+                p2_tokens = _bot_pick_native_tokens(p2_obj, p2_name, env, 2, rng, sim_spec=spec)
+
+            if tracker is not None:
+                if p1_act_id is not None:
+                    tracker.before_action(env, 1, p1_act_id)
+                if p2_act_id is not None:
+                    tracker.before_action(env, 2, p2_act_id)
+
+            if p1_kind == "console" and p1_obj is not None:
+                p1_obj.step_simultaneous(p1_tokens, p2_tokens)
+            if p2_kind == "console" and p2_obj is not None and p2_obj is not p1_obj:
+                p2_obj.step_simultaneous(p1_tokens, p2_tokens)
+
+            assert env.step_simultaneous(p1_tokens, p2_tokens), (
+                f"Failed simultaneous step p1={p1_tokens} ({p1_name}) p2={p2_tokens} ({p2_name})"
             )
-            if need_token:
-                tok_to_play = move_token if move_token is not None else action_id_to_token(act_id, spec)
-                other_obj.play_token(cur, tok_to_play)
+            if tracker is not None:
+                tracker.after_step(env)
+    else:
+        while not env.is_terminal():
+            cur = env.turn()
+            if cur == 1:
+                act_kind, act_obj, act_name = p1_kind, p1_obj, p1_name
+                other_kind, other_obj = p2_kind, p2_obj
             else:
-                other_obj.play(cur, act_id)
+                act_kind, act_obj, act_name = p2_kind, p2_obj, p2_name
+                other_kind, other_obj = p1_kind, p1_obj
 
-        if tracker is not None:
-            tracker.before_action(env, cur, act_id)
-        if use_str_env:
-            assert move_token is not None
-            assert env.act_str(cur, move_token), f"Illegal cross-mode action token={move_token} by player {cur} ({act_name})"
-        else:
-            assert env.act(act_id), f"Illegal action {act_id} (token={move_token}) by player {cur} ({act_name})"
-        if tracker is not None:
-            tracker.after_step(env)
+            move_token: Optional[str] = None
+            use_str_env = False
+            if act_kind == "console":
+                move_token = act_obj.genmove_token(cur)
+                if act_obj.sim_spec.obs_mode != spec.obs_mode:
+                    use_str_env = True
+                    act_id = 0 if move_token.strip().upper() in ("PASS", "0") else 1
+                else:
+                    act_id = token_to_action_id(move_token, spec)
+            elif act_kind == "policy":
+                act_id = act_obj.pick_action(env)
+            else:
+                act_id = _bot_pick_action(act_obj, act_name, env, cur, rng, sim_spec=spec)
+
+            if other_kind == "console" and other_obj is not None:
+                need_token = (
+                    other_obj.sim_spec.num_send_pcts != spec.num_send_pcts
+                    or other_obj.sim_spec.obs_mode != spec.obs_mode
+                    or use_str_env
+                )
+                if need_token:
+                    tok_to_play = move_token if move_token is not None else action_id_to_token(act_id, spec)
+                    other_obj.play_token(cur, tok_to_play)
+                else:
+                    other_obj.play(cur, act_id)
+
+            if tracker is not None:
+                tracker.before_action(env, cur, act_id)
+            if use_str_env:
+                assert move_token is not None
+                assert env.act_str(cur, move_token), f"Illegal cross-mode action token={move_token} by player {cur} ({act_name})"
+            else:
+                assert env.act(act_id), f"Illegal action {act_id} (token={move_token}) by player {cur} ({act_name})"
+            if tracker is not None:
+                tracker.after_step(env)
 
     by_player = None
     if tracker is not None:
@@ -517,6 +564,21 @@ class MiniZeroEloDaemon:
         )
         if self.benchmark_pool is not None:
             self.benchmark_pool.validate_compatible(self.cfg_path)
+            if self._sim_spec.simultaneous_moves:
+                # Filter out legacy alternating-turn neural rungs when evaluating a simultaneous-move
+                # model against a canonical arena ladder (arena bots are natively simultaneous).
+                compatible_rungs = []
+                for rung in self.benchmark_pool.rungs:
+                    if rung.kind == "bot":
+                        compatible_rungs.append(rung)
+                    else:
+                        rung_cfg = rung.resolved_cfg_path(self.benchmark_pool.pool_dir)
+                        if rung_cfg is not None and rung_cfg.is_file():
+                            if ArenaSimSpec.from_cfg(rung_cfg).simultaneous_moves:
+                                compatible_rungs.append(rung)
+                if compatible_rungs:
+                    self.benchmark_pool.rungs = sorted(compatible_rungs, key=lambda r: (r.elo, r.rung_id))
+                    self.benchmark_pool.rung_map = {r.rung_id: r for r in self.benchmark_pool.rungs}
         if enable_self_play_elo is None:
             # Default: frozen benchmark Elo ONLY when a pool is configured; legacy self-play otherwise.
             self.enable_self_play_elo: bool = self.benchmark_pool is None

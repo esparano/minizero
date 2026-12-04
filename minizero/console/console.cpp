@@ -41,6 +41,7 @@ Console::Console()
     RegisterFunction("load_game", this, &Console::cmdLoadGame);
 #if GALCON
     RegisterFunction("set_seed", this, &Console::cmdSetSeed);
+    RegisterFunction("step_sim", this, &Console::cmdStepSim);
 #endif
 }
 
@@ -56,6 +57,11 @@ void Console::initialize()
                                   ? std::min<uint64_t>(network_->getActionSize(), static_cast<uint64_t>(config::actor_sampled_action_size))
                                   : static_cast<uint64_t>(network_->getActionSize());
         uint64_t tree_node_size = static_cast<uint64_t>(config::actor_num_simulation + 1) * max_branch;
+#if GALCON
+        if (config::env_galcon_simultaneous_moves) {
+            tree_node_size = static_cast<uint64_t>(config::actor_num_simulation + 2) * 2 * max_branch;
+        }
+#endif
         actor_ = actor::createActor(tree_node_size, network_);
     }
     actor_->setNetwork(network_);
@@ -375,6 +381,27 @@ void Console::cmdSetSeed(const std::vector<std::string>& args)
     actor_->reset();
     actor_->getEnvironment().reset(seed);
     actor_->resetSearch();
+    reply(ConsoleResponse::kSuccess, "");
+}
+
+void Console::cmdStepSim(const std::vector<std::string>& args)
+{
+    if (!checkArgument(args, 3, 3)) { return; }
+    auto split_orders = [](const std::string& raw) -> std::vector<std::string> {
+        std::vector<std::string> out;
+        if (raw.empty() || raw == "-" || raw == "PASS" || raw == "pass" || raw == "0") { return out; }
+        std::stringstream ss(raw);
+        std::string item;
+        while (std::getline(ss, item, ';')) {
+            if (!item.empty()) { out.push_back(item); }
+        }
+        return out;
+    };
+    const std::vector<std::string> p1_orders = split_orders(args[1]);
+    const std::vector<std::string> p2_orders = split_orders(args[2]);
+    if (!actor_->getEnvironment().stepSimultaneous(p1_orders, p2_orders) && !actor_->isEnvTerminal()) {
+        return reply(ConsoleResponse::kFail, "Failed to step simultaneous tick");
+    }
     reply(ConsoleResponse::kSuccess, "");
 }
 #endif

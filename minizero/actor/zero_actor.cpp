@@ -26,7 +26,52 @@ void MCTSSearchData::clear()
 void ZeroActor::reset()
 {
     BaseActor::reset();
+    has_staged_sim_action_ = false;
+    staged_sim_action_info_.clear();
     enable_resign_ = (utils::Random::randReal() < config::zero_disable_resign_ratio ? false : true);
+}
+
+bool ZeroActor::commitSearchAction()
+{
+#if GALCON
+    if (env_.isSimultaneousMoves()) {
+        if (!has_staged_sim_action_) {
+            if (isResign()) { return true; }
+            staged_sim_action_ = getSearchAction();
+            staged_sim_action_info_ = getActionInfo();
+            has_staged_sim_action_ = true;
+            env_.setTurn(env::getNextPlayer(env_.getTurn(), env_.getNumPlayer()));
+            return false;
+        }
+        if (isResign()) {
+            has_staged_sim_action_ = false;
+            staged_sim_action_info_.clear();
+            return true;
+        }
+        const Action second_action = getSearchAction();
+        const auto second_info = getActionInfo();
+        const Action first_action = staged_sim_action_;
+        const auto first_info = std::move(staged_sim_action_info_);
+        has_staged_sim_action_ = false;
+        staged_sim_action_info_.clear();
+
+        // Commit both independently-searched actions onto the same pre-tick state
+        env_.setTurn(first_action.getPlayer());
+        const bool ok1 = env_.act(first_action);
+        assert(ok1);
+        (void)ok1;
+        action_info_history_.resize(env_.getActionHistory().size());
+        action_info_history_.back() = first_info;
+
+        const bool ok2 = env_.act(second_action);
+        assert(ok2);
+        (void)ok2;
+        action_info_history_.resize(env_.getActionHistory().size());
+        action_info_history_.back() = second_info;
+        return true;
+    }
+#endif
+    return BaseActor::commitSearchAction();
 }
 
 void ZeroActor::resetSearch()
@@ -57,6 +102,9 @@ void ZeroActor::beforeNNEvaluation()
     mcts_search_data_.node_path_ = selection();
     if (alphazero_network_) {
         Environment env_transition = getEnvironmentTransition(mcts_search_data_.node_path_);
+        if (getMCTS()->needsOppPolicy(mcts_search_data_.node_path_.back())) {
+            env_transition.setTurn(env::getNextPlayer(env_transition.getTurn(), env_transition.getNumPlayer()));
+        }
         feature_rotation_ = config::actor_use_random_rotation_features ? static_cast<utils::Rotation>(utils::Random::randInt() % static_cast<int>(utils::Rotation::kRotateSize)) : utils::Rotation::kRotationNone;
         nn_evaluation_batch_id_ = alphazero_network_->pushBack(env_transition.getFeatures(feature_rotation_));
     } else if (muzero_network_) {
@@ -81,9 +129,19 @@ void ZeroActor::afterNNEvaluation(const std::shared_ptr<NetworkOutput>& network_
     MCTSNode* leaf_node = node_path.back();
     if (alphazero_network_) {
         Environment env_transition = getEnvironmentTransition(node_path);
+        if (getMCTS()->needsOppPolicy(leaf_node)) {
+            env_transition.setTurn(env::getNextPlayer(env_transition.getTurn(), env_transition.getNumPlayer()));
+            std::shared_ptr<AlphaZeroNetworkOutput> alphazero_output = std::static_pointer_cast<AlphaZeroNetworkOutput>(network_output);
+            getMCTS()->storeOppCandidates(leaf_node, calculateAlphaZeroActionPolicy(env_transition, alphazero_output, feature_rotation_, /*is_root=*/false));
+            return;
+        }
         if (!env_transition.isTerminal()) {
             std::shared_ptr<AlphaZeroNetworkOutput> alphazero_output = std::static_pointer_cast<AlphaZeroNetworkOutput>(network_output);
-            getMCTS()->expand(leaf_node, calculateAlphaZeroActionPolicy(env_transition, alphazero_output, feature_rotation_, leaf_node == getMCTS()->getRootNode()));
+            bool children_half_ply = false;
+#if GALCON
+            children_half_ply = env_transition.isSimultaneousMoves();
+#endif
+            getMCTS()->expand(leaf_node, calculateAlphaZeroActionPolicy(env_transition, alphazero_output, feature_rotation_, leaf_node == getMCTS()->getRootNode()), children_half_ply);
             getMCTS()->backup(node_path, alphazero_output->value_, env_transition.getReward());
         } else {
             getMCTS()->backup(node_path, env_transition.getEvalScore(), env_transition.getReward());
@@ -143,9 +201,11 @@ void ZeroActor::step()
     for (int batch_id = 0; batch_id < batch_size; batch_id++) {
         beforeNNEvaluation();
         assert(nn_evaluation_batch_id_ == batch_id);
-        if (mcts_search_data_.node_path_.back()->getVirtualLoss() == 0) {
+        const bool is_opp_fetch = getMCTS()->needsOppPolicy(mcts_search_data_.node_path_.back());
+        if (is_opp_fetch || mcts_search_data_.node_path_.back()->getVirtualLoss() == 0) {
             batch_queries.emplace_back(nn_evaluation_batch_id_, feature_rotation_, mcts_search_data_.node_path_);
         }
+        if (is_opp_fetch) { break; }
         for (auto node : mcts_search_data_.node_path_) { node->addVirtualLoss(); }
     }
     std::vector<std::shared_ptr<NetworkOutput>> network_output;
@@ -164,7 +224,9 @@ void ZeroActor::step()
         mcts_search_data_.node_path_ = std::get<2>(query);
         afterNNEvaluation(network_output[nn_evaluation_batch_id_], true);
         auto virtual_loss = mcts_search_data_.node_path_.back()->getVirtualLoss();
-        for (auto node : mcts_search_data_.node_path_) { node->removeVirtualLoss(virtual_loss); }
+        if (virtual_loss > 0) {
+            for (auto node : mcts_search_data_.node_path_) { node->removeVirtualLoss(virtual_loss); }
+        }
     }
 }
 
