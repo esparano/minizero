@@ -117,9 +117,13 @@ def test_env_signature_keying_and_mismatch_guard():
         sig_nr = env_signature_from_cfg(cfg_noredir)
         sig_r = env_signature_from_cfg(cfg_redir)
         sig_12 = env_signature_from_cfg(cfg_12p)
-        assert env_signature_slug(sig_nr) == "6p_8x8_noredir_t100"
-        assert env_signature_slug(sig_r) == "6p_8x8_redir_t100"
-        assert env_signature_slug(sig_12) == "12p_12x12_noredir_t200"
+        assert env_signature_slug(sig_nr) == "6p_8x8_noredir_t100_sim"
+        assert env_signature_slug(sig_r) == "6p_8x8_redir_t100_sim"
+        assert env_signature_slug(sig_12) == "12p_12x12_noredir_t200_sim"
+
+        cfg_alt = td_path / "noredir_alt.cfg"
+        cfg_alt.write_text(base_txt + "env_galcon_simultaneous_moves=false\n")
+        assert env_signature_slug(env_signature_from_cfg(cfg_alt)) == "6p_8x8_noredir_t100"
 
         # Save a noredir pool under keyed folder
         pool_root = td_path / "pools"
@@ -131,7 +135,7 @@ def test_env_signature_keying_and_mismatch_guard():
         )
         pool.save()
         loaded = FrozenBenchmarkPool.load(nr_pool_path)
-        assert loaded.env_slug == "6p_8x8_noredir_t100"
+        assert loaded.env_slug == "6p_8x8_noredir_t100_sim"
 
         # Matching cfg passes validation & auto-resolves
         loaded.validate_compatible(cfg_noredir)
@@ -269,8 +273,8 @@ def test_canonical_arena_ladder_resolution_readonly_and_validation():
     import pytest
     from tools.benchmark_pool import default_canonical_6p_ladder_path, sync_arena_bots
 
-    cfg_64ch = MINIZERO_ROOT / "cfg" / "galcon_sampled_gaz_64ch.cfg"
-    canon_path = default_pool_path_for_cfg(cfg_64ch)
+    cfg_noredir = MINIZERO_ROOT / "cfg" / "galcon_gaz_matched.cfg"
+    canon_path = default_pool_path_for_cfg(cfg_noredir)
     assert canon_path.name == "g2_200x200_6p_sym_ns0-10_np15-100_t100_noredir.json"
     assert canon_path.is_file()
 
@@ -282,29 +286,22 @@ def test_canonical_arena_ladder_resolution_readonly_and_validation():
     assert pool.is_canonical_arena_ladder is True
     assert pool.get("bot:random").elo == 0.0
     assert "bot:hivemind" in pool.rung_map
-    pool.validate_compatible(cfg_64ch)
+    pool.validate_compatible(cfg_noredir)
 
     # Read-only protections: MiniZero must never overwrite or re-calibrate canonical arena ladders.
     with pytest.raises(RuntimeError, match="Refusing to overwrite canonical"):
         pool.save()
     with pytest.raises(RuntimeError, match="canonical galcon-bot-arena ladder"):
-        sync_arena_bots(canon_path, cfg_64ch)
+        sync_arena_bots(canon_path, cfg_noredir)
 
-    # Redirect cfg must reject the noredir ladder and auto-resolve to the canonical redir ladder.
-    with tempfile.TemporaryDirectory(prefix="mz_canon_redir_") as td:
-        cfg_redir = Path(td) / "redir_6p.cfg"
-        cfg_redir.write_text(
-            cfg_64ch.read_text().replace(
-                "env_galcon_enable_fleet_redirection=false",
-                "env_galcon_enable_fleet_redirection=true",
-            )
-        )
-        with pytest.raises(ValueError, match="allow_redirect"):
-            pool.validate_compatible(cfg_redir)
-        redir_path = default_pool_path_for_cfg(cfg_redir)
-        assert redir_path.name == "g2_200x200_6p_sym_ns0-10_np15-100_t100_redir.json"
-        assert redir_path.is_file()
-        FrozenBenchmarkPool.load(redir_path).validate_compatible(cfg_redir)
+    # Redirect cfg (promoted 64ch baseline) must reject the noredir ladder and auto-resolve to the canonical redir ladder.
+    cfg_redir = MINIZERO_ROOT / "cfg" / "galcon_sampled_gaz_64ch.cfg"
+    with pytest.raises(ValueError, match="allow_redirect"):
+        pool.validate_compatible(cfg_redir)
+    redir_path = default_pool_path_for_cfg(cfg_redir)
+    assert redir_path.name == "g2_200x200_6p_sym_ns0-10_np15-100_t100_redir.json"
+    assert redir_path.is_file()
+    FrozenBenchmarkPool.load(redir_path).validate_compatible(cfg_redir)
 
 
 def test_arena_sim_spec_and_redir_order_translation():
