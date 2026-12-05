@@ -3173,6 +3173,149 @@ def test_entity_transformer_optimizations_parity_and_unified():
         assert _bucket_entity_p(p_val, 64) == cpp_b, f"bucketEntityP mismatch at p_act={p_val}"
 
 
+def test_katago_aux_heads_jit_and_dataloader():
+    """Verify training-only 3s/7s/12s KataGo auxiliary heads (network, TorchScript, and DataLoader)."""
+    from minizero.network.py.create_network import create_network
+    import minizero.learner.train as train_mod
+
+    # 1. Network parity, TorchScript export, and zero SP inference overhead
+    common_kw = dict(
+        game_name="galcon_entity_20p_p64_f50",
+        num_input_channels=38,
+        input_channel_height=164,
+        input_channel_width=1,
+        num_hidden_channels=32,
+        hidden_channel_height=164,
+        hidden_channel_width=1,
+        num_action_feature_channels=4,
+        num_blocks=2,
+        action_size=1 + 20 * 4096 + 3200,
+        num_value_hidden_channels=32,
+        discrete_value_size=1,
+        network_type_name="alphazero",
+        norm_type="LN",
+        policy_head_type="factored_spatial",
+        policy_head_embed_dim=32,
+        block_type="entity_transformer_fast",
+        num_send_pcts=20,
+        pair_action_size=1 + 4096 + 3200,
+        pct_head_hidden_dim=32,
+        max_planets=64,
+        max_fleets_per_side=50,
+    )
+    torch.manual_seed(11)
+    net_no_aux = create_network(**common_kw, use_aux_heads=False).eval()
+    torch.manual_seed(11)
+    net_aux = create_network(**common_kw, use_aux_heads=True).eval()
+    assert net_no_aux.aux_own_head is None and net_no_aux.aux_prod_head is None
+    assert net_aux.aux_own_head is not None and net_aux.aux_prod_head is not None
+
+    x = torch.zeros((4, 38, 164, 1), dtype=torch.float32)
+    x[:, -2, :, :] = 1.0
+    x[:, 0, :20, 0] = 1.0
+    x[:, 1:3, :20, 0] = torch.randn(4, 2, 20) * 0.5
+    x[:, 3, :5, 0] = 1.0
+    x[:, 4, 5:10, 0] = 1.0
+    x[:, 5, 10:20, 0] = 1.0
+    x[:, 8, :20, 0] = 0.2
+
+    with torch.no_grad():
+        o_no = net_no_aux.forward_with_counts(x, 20, 0, 0)
+        assert "aux_own_logit" not in o_no and "aux_prod_logit" not in o_no
+        o_sp = net_aux(x)
+        assert "aux_own_logit" not in o_sp and "aux_prod_logit" not in o_sp
+        o_op = net_aux.forward_with_counts(x, 20, 0, 0)
+        assert o_op["aux_own_logit"].shape == (4, 20, 3, 3)
+        assert o_op["aux_prod_logit"].shape == (4, 3)
+
+    # TorchScript exportability + exact SP/OP parity
+    ts_aux = torch.jit.script(net_aux)
+    with torch.no_grad():
+        o_ts_sp = ts_aux(x)
+        assert "aux_own_logit" not in o_ts_sp
+        torch.testing.assert_close(o_ts_sp["value"], o_sp["value"], atol=1e-5, rtol=1e-5)
+        o_ts_op = ts_aux.forward_with_counts(x, 20, 0, 0)
+        torch.testing.assert_close(o_ts_op["aux_own_logit"], o_op["aux_own_logit"], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(o_ts_op["aux_prod_logit"], o_op["aux_prod_logit"], atol=1e-5, rtol=1e-5)
+
+    # 2. C++ DataLoader sample_data_pct_aux on a 20p simultaneous SGF
+    cfg_src = MINIZERO_ROOT / "cfg" / "galcon_20p_etf_4l80_sim025.cfg"
+    with tempfile.TemporaryDirectory(prefix="mz_galcon_aux_") as td:
+        td_p = Path(td)
+        cfg_aux = td_p / "aux_20p.cfg"
+        cfg_txt = (
+            cfg_src.read_text(encoding="utf-8")
+            .replace("learner_batch_size=256", "learner_batch_size=4")
+            .replace("learner_num_thread=8", "learner_num_thread=2")
+            + "\nlearner_aux_ownership_loss_scale=0.20\nlearner_aux_prod_share_loss_scale=0.05\n"
+        )
+        cfg_aux.write_text(cfg_txt, encoding="utf-8")
+        assert mz_py.load_config_file(str(cfg_aux))
+        assert abs(mz_py.get_aux_ownership_loss_scale() - 0.20) < 1e-6
+        assert abs(mz_py.get_aux_prod_share_loss_scale() - 0.05) < 1e-6
+
+        # Build a valid 60-tick (120-ply) simultaneous 20p SGF using legal moves
+        env = mz_py.Environment()
+        env.reset_seed(12345)
+        moves_sgf = []
+        for ply in range(120):
+            if env.is_terminal():
+                break
+            player_ch = "B" if env.turn() == 1 else "W"
+            legal = env.legal_actions()
+            act = legal[1] if (ply % 6 == 0 and len(legal) > 1) else 0
+            assert env.act(act)
+            moves_sgf.append(f";{player_ch}[{act}]C[P:{act}:1.0]")
+        sgf_dir = td_p / "sgf"
+        sgf_dir.mkdir()
+        (sgf_dir / "1.sgf").write_text(
+            f"(;FF[4]GM[1]SZ[8]SD[12345]RE[1.000000]{''.join(moves_sgf)})\n",
+            encoding="utf-8",
+        )
+
+        old_py = getattr(train_mod, "py", None)
+        train_mod.py = mz_py
+        try:
+            dl = train_mod.MinizeroDadaLoader(str(cfg_aux))
+            assert dl.use_aux_heads
+            dl.load_data(str(td_p), 1, 1)
+            batches = list(dl.iter_batches(2, device=torch.device("cpu"), prefetch=True))
+            dl.close()
+        finally:
+            if old_py is not None:
+                train_mod.py = old_py
+
+        assert len(batches) == 2
+        for batch in batches:
+            features, _, _, _, _, loss_scale, _, _, ecounts, aux_batch = batch
+            assert aux_batch is not None
+            aux_own, aux_prod = aux_batch
+            assert aux_own.shape == (4, 64, 3)
+            assert aux_prod.shape == (4, 3)
+            assert ((aux_own[:, :20, :] >= 0) & (aux_own[:, :20, :] <= 2)).all()
+            assert (aux_own[:, 20:, :] == -1).all()
+            assert ((aux_prod >= 0.0) & (aux_prod <= 1.0)).all()
+
+        # Verify finite aux loss + gradients flowing into both aux heads and trunk
+        net_aux.train()
+        features, _, _, _, _, loss_scale, _, _, ecounts, aux_batch = batches[0]
+        p_act, f_own, f_ene = ecounts
+        out_tr = net_aux.forward_with_counts(features, p_act, f_own, f_ene)
+        aux_own, aux_prod = aux_batch
+        own_t = aux_own[:, :p_act, :].to(torch.long)
+        ce = torch.nn.functional.cross_entropy(
+            out_tr["aux_own_logit"].reshape(-1, 3), own_t.reshape(-1), ignore_index=-1
+        )
+        bce = torch.nn.functional.binary_cross_entropy_with_logits(out_tr["aux_prod_logit"], aux_prod)
+        loss = out_tr["value"].mean() + 0.20 * ce + 0.05 * bce
+        loss.backward()
+        assert torch.isfinite(loss)
+        assert net_aux.aux_own_head.weight.grad is not None and torch.isfinite(net_aux.aux_own_head.weight.grad).all()
+        assert net_aux.aux_prod_head.weight.grad is not None and torch.isfinite(net_aux.aux_prod_head.weight.grad).all()
+        assert net_aux.planet_in[0].weight.grad is not None and torch.isfinite(net_aux.planet_in[0].weight.grad).all()
+
+
+
 
 
 

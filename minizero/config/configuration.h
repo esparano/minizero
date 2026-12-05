@@ -71,6 +71,8 @@ extern float learner_learning_rate;
 extern float learner_momentum;
 extern float learner_weight_decay;
 extern float learner_value_loss_scale;
+extern float learner_aux_ownership_loss_scale;
+extern float learner_aux_prod_share_loss_scale;
 extern float learner_grad_clip_value;
 extern int learner_num_thread;
 extern std::string learner_torch_compile;

@@ -2429,6 +2429,72 @@ std::vector<float> GalconEnvLoader::getFeatures(const int pos, utils::Rotation r
     return env.getFeatures(rotation);
 }
 
+void GalconEnvLoader::getFeaturesAndAuxTargets(
+    const int pos,
+    utils::Rotation rotation,
+    std::vector<float>& out_features,
+    std::vector<int8_t>& out_aux_own,
+    std::vector<float>& out_aux_prod_share) const
+{
+    static constexpr int kAuxHorizons = 3;
+    const int max_planets = GalconEnv::computeMaxPlanets();
+    out_aux_own.assign(static_cast<size_t>(max_planets) * static_cast<size_t>(kAuxHorizons), static_cast<int8_t>(-1));
+    out_aux_prod_share.assign(static_cast<size_t>(kAuxHorizons), 0.5f);
+
+    GalconEnv env;
+    env.reset(getMapSeed());
+    const int total_actions = static_cast<int>(action_pairs_.size());
+    const int limit = std::min(pos, total_actions);
+    int idx = 0;
+    for (; idx < limit; ++idx) {
+        const bool ok = env.act(action_pairs_[idx].first);
+        assert(ok);
+        (void)ok;
+    }
+    out_features = env.getFeatures(rotation);
+
+    const int32_t cur_player = (env.getTurn() == Player::kPlayer1) ? 1 : 2;
+    const int32_t opp_player = 3 - cur_player;
+    const int start_step = env.getStepCount();
+    const double dt = std::max(1e-3, static_cast<double>(config::env_galcon_tick_seconds));
+    const int horizon_ticks[kAuxHorizons] = {
+        std::max(1, static_cast<int>(std::lround(3.0 / dt))),
+        std::max(1, static_cast<int>(std::lround(7.0 / dt))),
+        std::max(1, static_cast<int>(std::lround(12.0 / dt))),
+    };
+
+    for (int h = 0; h < kAuxHorizons; ++h) {
+        const int target_step = start_step + horizon_ticks[h];
+        while (idx < total_actions && !env.isTerminal() && env.getStepCount() < target_step) {
+            const bool ok = env.act(action_pairs_[idx].first);
+            assert(ok);
+            (void)ok;
+            ++idx;
+        }
+        const SimState* st = env.getSimState();
+        if (!st) { continue; }
+        SimStateView view;
+        sim_get_state_view(st, &view);
+        const int np = std::min(static_cast<int>(view.n_planets), max_planets);
+        double my_prod = 0.0;
+        double en_prod = 0.0;
+        for (int p = 0; p < np; ++p) {
+            const int32_t own = view.p_owner[p];
+            int8_t cls = 2; // neutral
+            if (own == cur_player) {
+                cls = 0;
+                my_prod += std::max(0.0, view.p_prod[p]);
+            } else if (own == opp_player) {
+                cls = 1;
+                en_prod += std::max(0.0, view.p_prod[p]);
+            }
+            out_aux_own[static_cast<size_t>(p) * static_cast<size_t>(kAuxHorizons) + static_cast<size_t>(h)] = cls;
+        }
+        const double total_owned_prod = my_prod + en_prod;
+        out_aux_prod_share[static_cast<size_t>(h)] = (total_owned_prod > 1e-6) ? static_cast<float>(my_prod / total_owned_prod) : 0.5f;
+    }
+}
+
 std::vector<float> GalconEnvLoader::getActionFeatures(const int pos, utils::Rotation rotation) const
 {
     const int w = GalconEnv::computeGridWidth();

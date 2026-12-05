@@ -881,6 +881,12 @@ class MiniZeroEloDaemon:
                 self.learner_tb.add_scalar("learner_iter/policy_pct_accuracy_avg", row["accuracy_policy_pct"], step)
             if "loss_value" in row:
                 self.learner_tb.add_scalar("learner_iter/value_loss_avg", row["loss_value"], step)
+            if "loss_aux_own" in row:
+                self.learner_tb.add_scalar("learner_iter/aux_own_loss_avg", row["loss_aux_own"], step)
+            if "loss_aux_prod" in row:
+                self.learner_tb.add_scalar("learner_iter/aux_prod_loss_avg", row["loss_aux_prod"], step)
+            if "accuracy_aux_own" in row:
+                self.learner_tb.add_scalar("learner_iter/aux_own_accuracy_avg", row["accuracy_aux_own"], step)
             if "loss_total" in row:
                 self.learner_tb.add_scalar("learner_iter/total_loss_avg", row["loss_total"], step)
             elif "loss_policy" in row and "loss_value" in row:

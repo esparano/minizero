@@ -66,6 +66,15 @@ class MinizeroDadaLoader:
             and str(py.get_env_galcon_obs_mode()).lower() == "entity"
             and py.get_nn_input_channel_height() == self.entity_max_planets + 2 * self.entity_max_fleets_per_side
         )
+        aux_own_s = float(py.get_aux_ownership_loss_scale()) if hasattr(py, "get_aux_ownership_loss_scale") else 0.0
+        aux_prod_s = float(py.get_aux_prod_share_loss_scale()) if hasattr(py, "get_aux_prod_share_loss_scale") else 0.0
+        self.use_aux_heads = (
+            (aux_own_s > 0.0 or aux_prod_s > 0.0)
+            and self.is_entity_obs
+            and self.use_pct_head
+            and hasattr(self.data_loader, "sample_data_pct_aux")
+        )
+        self.aux_num_horizons = 3
 
         # Double-buffered host arrays allow the C++ DataLoader slave threads to fill slot (1 - s)
         # asynchronously while the main thread transfers/trains on slot s (zero Python threads,
@@ -91,6 +100,8 @@ class MinizeroDadaLoader:
         pct_pair_idx = None
         pct_pair_weight = None
         pct_target = None
+        aux_own = None
+        aux_prod_share = None
         if py.get_nn_type_name() == "alphazero":
             action_features = None
             pol_dim = self.pair_action_size if self.use_pct_head else py.get_nn_action_size()
@@ -101,6 +112,9 @@ class MinizeroDadaLoader:
                 pct_pair_idx = np.zeros(bs * self.pct_max_pairs, dtype=np.int32)
                 pct_pair_weight = np.zeros(bs * self.pct_max_pairs, dtype=np.float32)
                 pct_target = np.zeros(bs * self.pct_max_pairs * self.num_send_pcts, dtype=np.float32)
+            if self.use_aux_heads:
+                aux_own = np.full(bs * self.entity_max_planets * self.aux_num_horizons, -1, dtype=np.int8)
+                aux_prod_share = np.full(bs * self.aux_num_horizons, 0.5, dtype=np.float32)
         else:
             action_features = np.zeros(bs * py.get_muzero_unrolling_step() * py.get_nn_num_action_feature_channels()
                                        * py.get_nn_hidden_channel_height() * py.get_nn_hidden_channel_width(), dtype=np.float32)
@@ -118,6 +132,8 @@ class MinizeroDadaLoader:
             "pct_pair_idx": pct_pair_idx,
             "pct_pair_weight": pct_pair_weight,
             "pct_target": pct_target,
+            "aux_own": aux_own,
+            "aux_prod_share": aux_prod_share,
         }
 
     def close(self):
@@ -158,13 +174,24 @@ class MinizeroDadaLoader:
     def _sample_raw(self, slot_idx):
         if self.use_pct_head:
             buf = self._buffer_slots[slot_idx]
-            self.data_loader.sample_data_pct(
-                *self._slot_args(slot_idx),
-                buf["pct_pair_idx"],
-                buf["pct_pair_weight"],
-                buf["pct_target"],
-                self.pct_max_pairs,
-            )
+            if self.use_aux_heads:
+                self.data_loader.sample_data_pct_aux(
+                    *self._slot_args(slot_idx),
+                    buf["pct_pair_idx"],
+                    buf["pct_pair_weight"],
+                    buf["pct_target"],
+                    self.pct_max_pairs,
+                    buf["aux_own"],
+                    buf["aux_prod_share"],
+                )
+            else:
+                self.data_loader.sample_data_pct(
+                    *self._slot_args(slot_idx),
+                    buf["pct_pair_idx"],
+                    buf["pct_pair_weight"],
+                    buf["pct_target"],
+                    self.pct_max_pairs,
+                )
             return buf
         self.data_loader.sample_data(*self._slot_args(slot_idx))
         return self._buffer_slots[slot_idx]
@@ -172,13 +199,24 @@ class MinizeroDadaLoader:
     def _start_sample_raw(self, slot_idx):
         if self.use_pct_head:
             buf = self._buffer_slots[slot_idx]
-            self.data_loader.start_sample_data_pct(
-                *self._slot_args(slot_idx),
-                buf["pct_pair_idx"],
-                buf["pct_pair_weight"],
-                buf["pct_target"],
-                self.pct_max_pairs,
-            )
+            if self.use_aux_heads:
+                self.data_loader.start_sample_data_pct_aux(
+                    *self._slot_args(slot_idx),
+                    buf["pct_pair_idx"],
+                    buf["pct_pair_weight"],
+                    buf["pct_target"],
+                    self.pct_max_pairs,
+                    buf["aux_own"],
+                    buf["aux_prod_share"],
+                )
+            else:
+                self.data_loader.start_sample_data_pct(
+                    *self._slot_args(slot_idx),
+                    buf["pct_pair_idx"],
+                    buf["pct_pair_weight"],
+                    buf["pct_target"],
+                    self.pct_max_pairs,
+                )
             return
         self.data_loader.start_sample_data(*self._slot_args(slot_idx))
 
@@ -227,7 +265,12 @@ class MinizeroDadaLoader:
             pct_pair_weight = self._to_device(buf["pct_pair_weight"], (bs, self.pct_max_pairs), device)
             pct_target = self._to_device(buf["pct_target"], (bs, self.pct_max_pairs, self.num_send_pcts), device)
             pct_batch = (pct_pair_idx, pct_pair_weight, pct_target)
-        return features, action_features, policy, value, reward, loss_scale, sampled_index, pct_batch, entity_counts
+        aux_batch = None
+        if self.use_aux_heads:
+            aux_own = self._to_device(buf["aux_own"], (bs, self.entity_max_planets, self.aux_num_horizons), device)
+            aux_prod_share = self._to_device(buf["aux_prod_share"], (bs, self.aux_num_horizons), device)
+            aux_batch = (aux_own, aux_prod_share)
+        return features, action_features, policy, value, reward, loss_scale, sampled_index, pct_batch, entity_counts, aux_batch
 
     def sample_data(self, device='cpu'):
         return self._pack_batch(self._sample_raw(0), device)
@@ -312,7 +355,11 @@ class Model:
                                       pair_action_size=py.get_nn_pair_action_size() if hasattr(py, "get_nn_pair_action_size") else 0,
                                       pct_head_hidden_dim=py.get_nn_pct_head_hidden_dim() if hasattr(py, "get_nn_pct_head_hidden_dim") else 64,
                                       max_planets=py.get_env_galcon_max_planets() if hasattr(py, "get_env_galcon_max_planets") else 64,
-                                      max_fleets_per_side=py.get_env_galcon_max_fleets_per_side() if hasattr(py, "get_env_galcon_max_fleets_per_side") else 50)
+                                      max_fleets_per_side=py.get_env_galcon_max_fleets_per_side() if hasattr(py, "get_env_galcon_max_fleets_per_side") else 50,
+                                      use_aux_heads=(
+                                          (float(py.get_aux_ownership_loss_scale()) if hasattr(py, "get_aux_ownership_loss_scale") else 0.0) > 0.0
+                                          or (float(py.get_aux_prod_share_loss_scale()) if hasattr(py, "get_aux_prod_share_loss_scale") else 0.0) > 0.0
+                                      ))
         self.network.to(self.device)
         use_fused = (self.device.type == "cuda")
         if py.get_optimizer().lower() == "adam":
@@ -533,7 +580,7 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
             for pg in model.optimizer.param_groups:
                 pg["lr"] = base_lr
         model.optimizer.zero_grad(set_to_none=True)
-        features, action_features, label_policy, label_value, label_reward, loss_scale, sampled_index, pct_batch, entity_counts = batch
+        features, action_features, label_policy, label_value, label_reward, loss_scale, sampled_index, pct_batch, entity_counts, aux_batch = batch
 
         if entity_counts is not None and entity_counts not in model.seen_entity_shapes:
             model.seen_entity_shapes.add(entity_counts)
@@ -587,6 +634,41 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
             else:
                 loss_policy = loss_policy_pair
             loss = loss_policy + py.get_value_loss_scale() * loss_value
+            aux_own_scale = float(py.get_aux_ownership_loss_scale()) if hasattr(py, "get_aux_ownership_loss_scale") else 0.0
+            aux_prod_scale = float(py.get_aux_prod_share_loss_scale()) if hasattr(py, "get_aux_prod_share_loss_scale") else 0.0
+            if aux_batch is not None and "aux_own_logit" in network_output and "aux_prod_logit" in network_output:
+                aux_own_t, aux_prod_t = aux_batch
+                aux_own_logit = network_output["aux_own_logit"]  # (B, p_act, 3, 3)
+                p_act = aux_own_logit.shape[1]
+                own_target = aux_own_t[:, :p_act, :].to(torch.long)
+                ce_own = nn.functional.cross_entropy(
+                    aux_own_logit.reshape(-1, 3),
+                    own_target.reshape(-1),
+                    ignore_index=-1,
+                    reduction="none",
+                ).view(aux_own_logit.shape[0], p_act, 3)
+                own_valid = own_target >= 0
+                own_valid_f = own_valid.to(ce_own.dtype)
+                per_sample_own = (ce_own * own_valid_f).sum(dim=(1, 2)) / own_valid_f.sum(dim=(1, 2)).clamp_min(1.0)
+                loss_aux_own = (per_sample_own * loss_scale).mean()
+
+                bce_prod = nn.functional.binary_cross_entropy_with_logits(
+                    network_output["aux_prod_logit"],
+                    aux_prod_t,
+                    reduction="none",
+                ).mean(dim=1)
+                loss_aux_prod = (bce_prod * loss_scale).mean()
+
+                if aux_own_scale > 0.0:
+                    loss = loss + aux_own_scale * loss_aux_own
+                if aux_prod_scale > 0.0:
+                    loss = loss + aux_prod_scale * loss_aux_prod
+                with torch.no_grad():
+                    pred_own = aux_own_logit.detach().argmax(dim=-1)
+                    acc_aux_own = ((pred_own == own_target) & own_valid).float().sum() / own_valid.float().sum().clamp_min(1.0)
+                step_metrics['loss_aux_own'] = loss_aux_own
+                step_metrics['loss_aux_prod'] = loss_aux_prod
+                step_metrics['accuracy_aux_own'] = acc_aux_own
 
             step_metrics['loss_total'] = loss
             step_metrics['loss_policy'] = loss_policy

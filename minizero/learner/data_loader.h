@@ -2,6 +2,7 @@
 
 #include "environment.h"
 #include "paralleler.h"
+#include <cstdint>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -30,7 +31,9 @@ public:
           pct_pair_idx_(nullptr),
           pct_pair_weight_(nullptr),
           pct_target_(nullptr),
-          pct_max_pairs_(0) {}
+          pct_max_pairs_(0),
+          aux_own_(nullptr),
+          aux_prod_share_(nullptr) {}
     virtual ~BatchDataPtr() = default;
 
     float* features_;
@@ -44,6 +47,8 @@ public:
     float* pct_pair_weight_;
     float* pct_target_;
     int pct_max_pairs_;
+    int8_t* aux_own_;
+    float* aux_prod_share_;
 };
 
 class ReplayBuffer {

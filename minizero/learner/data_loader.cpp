@@ -199,10 +199,23 @@ void DataLoaderThread::setAlphaZeroTrainingData(int batch_index)
     const EnvironmentLoader& env_loader = getSharedData()->replay_buffer_.env_loaders_[env_id];
     Rotation rotation = static_cast<Rotation>(Random::randInt() % static_cast<int>(Rotation::kRotateSize));
     float loss_scale = getSharedData()->replay_buffer_.getLossScale(p);
-    std::vector<float> features = env_loader.getFeatures(pos, rotation);
+    auto data_ptr = getSharedData()->getDataPtr();
+    std::vector<float> features;
+#if GALCON
+    if (data_ptr->aux_own_ != nullptr && data_ptr->aux_prod_share_ != nullptr) {
+        std::vector<int8_t> aux_own;
+        std::vector<float> aux_prod_share;
+        env_loader.getFeaturesAndAuxTargets(pos, rotation, features, aux_own, aux_prod_share);
+        std::copy(aux_own.begin(), aux_own.end(), data_ptr->aux_own_ + aux_own.size() * static_cast<size_t>(batch_index));
+        std::copy(aux_prod_share.begin(), aux_prod_share.end(), data_ptr->aux_prod_share_ + aux_prod_share.size() * static_cast<size_t>(batch_index));
+    } else {
+        features = env_loader.getFeatures(pos, rotation);
+    }
+#else
+    features = env_loader.getFeatures(pos, rotation);
+#endif
     std::vector<float> value = env_loader.getValue(pos);
 
-    auto data_ptr = getSharedData()->getDataPtr();
     data_ptr->loss_scale_[batch_index] = loss_scale;
     data_ptr->sampled_index_[2 * batch_index] = p.first;
     data_ptr->sampled_index_[2 * batch_index + 1] = p.second;

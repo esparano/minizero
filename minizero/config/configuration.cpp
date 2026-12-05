@@ -69,6 +69,8 @@ float learner_learning_rate = 0.02;
 float learner_momentum = 0.9;
 float learner_weight_decay = 0.0001;
 float learner_value_loss_scale = 1.0f;
+float learner_aux_ownership_loss_scale = 0.0f;
+float learner_aux_prod_share_loss_scale = 0.0f;
 float learner_grad_clip_value = 0.0f;
 int learner_num_thread = 8;
 std::string learner_torch_compile = "";
@@ -204,6 +206,8 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("learner_momentum", learner_momentum, "hyperparameter for momentum; only for sgd", "Learner");
     cl.addParameter("learner_weight_decay", learner_weight_decay, "hyperparameter for weight decay; usually 0.0001 for sgd, 0 for adam, 0.01 for adamw", "Learner");
     cl.addParameter("learner_value_loss_scale", learner_value_loss_scale, "hyperparameter for scaling of the value loss", "Learner");
+    cl.addParameter("learner_aux_ownership_loss_scale", learner_aux_ownership_loss_scale, "loss weight for training-only 3s/7s/12s per-planet ownership auxiliary head (0 disables)", "Learner");
+    cl.addParameter("learner_aux_prod_share_loss_scale", learner_aux_prod_share_loss_scale, "loss weight for training-only 3s/7s/12s future production share auxiliary head (0 disables)", "Learner");
     cl.addParameter("learner_grad_clip_value", learner_grad_clip_value, "global gradient norm clip threshold (0 disables clipping)", "Learner");
     cl.addParameter("learner_num_thread", learner_num_thread, "the number of threads for training", "Learner");
     cl.addParameter("learner_torch_compile", learner_torch_compile, "optional torch.compile mode for OP on CUDA: empty, default, or reduce-overhead", "Learner");

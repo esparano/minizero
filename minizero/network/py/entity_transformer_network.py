@@ -568,6 +568,7 @@ class GalconEntityTransformerNetwork(nn.Module):
         pair_action_size: int = 0,
         pct_head_hidden_dim: int = 64,
         variant: str = "bipartite",
+        use_aux_heads: bool = False,
     ):
         super(GalconEntityTransformerNetwork, self).__init__()
         self.game_name = game_name
@@ -689,6 +690,18 @@ class GalconEntityTransformerNetwork(nn.Module):
         self.val_norm = nn.LayerNorm(self.num_value_hidden_channels)
         self.val_fc2 = nn.Linear(self.num_value_hidden_channels, 1)
 
+        # Optional training-only KataGo-style dense auxiliary heads (3s/7s/12s):
+        # - aux_own_head: per-planet 3-class ownership {mine, enemy, neutral} x 3 horizons = 9 logits
+        # - aux_prod_head: global future production share logits x 3 horizons = 3 logits
+        # Never invoked in forward() (zero SP/LibTorch inference overhead).
+        self.use_aux_heads = bool(use_aux_heads)
+        if self.use_aux_heads:
+            self.aux_own_head: Optional[nn.Linear] = nn.Linear(d_model, 9)
+            self.aux_prod_head: Optional[nn.Linear] = nn.Linear(4 * d_model, 3)
+        else:
+            self.aux_own_head = None
+            self.aux_prod_head = None
+
         # Zero-init dst projections, unary biases, edge logit projections, and pass output for uniform init
         nn.init.zeros_(self.send_dst_proj.weight)
         nn.init.zeros_(self.send_dst_proj.bias)
@@ -799,6 +812,7 @@ class GalconEntityTransformerNetwork(nn.Module):
         p_act: int,
         f_own_act: int,
         f_ene_act: int,
+        include_aux: bool = False,
     ) -> Dict[str, torch.Tensor]:
         bsz = state.shape[0]
         device = state.device
@@ -1009,6 +1023,9 @@ class GalconEntityTransformerNetwork(nn.Module):
             pct_feat[:, self.policy_ch + 2, :p_act, 0] = py
             pct_feat[:, self.policy_ch + 3, :p_act, 0] = pr
             out["pct_feat"] = pct_feat
+        if include_aux and self.aux_own_head is not None and self.aux_prod_head is not None:
+            out["aux_own_logit"] = self.aux_own_head(h_p).float().reshape(bsz, p_act, 3, 3)
+            out["aux_prod_logit"] = self.aux_prod_head(val_in).float()
         return out
 
     @torch.jit.export
@@ -1019,7 +1036,7 @@ class GalconEntityTransformerNetwork(nn.Module):
         f_own_act: int,
         f_ene_act: int,
     ) -> Dict[str, torch.Tensor]:
-        return self._forward_core(state, p_act, f_own_act, f_ene_act)
+        return self._forward_core(state, p_act, f_own_act, f_ene_act, include_aux=self.use_aux_heads)
 
     def forward(self, state: torch.Tensor) -> Dict[str, torch.Tensor]:
         p_max = self.max_planets
@@ -1037,4 +1054,4 @@ class GalconEntityTransformerNetwork(nn.Module):
         p_act = int(counts_cpu[0].item())
         f_own_act = int(counts_cpu[1].item())
         f_ene_act = int(counts_cpu[2].item())
-        return self._forward_core(state, p_act, f_own_act, f_ene_act)
+        return self._forward_core(state, p_act, f_own_act, f_ene_act, include_aux=False)

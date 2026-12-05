@@ -232,6 +232,7 @@ public:
     bool loadFromString(const std::string& content) override;
     void loadFromEnvironment(const GalconEnv& env, const std::vector<std::vector<std::pair<std::string, std::string>>>& action_info_history = {}) override;
     std::vector<float> getFeatures(const int pos, utils::Rotation rotation = utils::Rotation::kRotationNone) const override;
+    void getFeaturesAndAuxTargets(const int pos, utils::Rotation rotation, std::vector<float>& out_features, std::vector<int8_t>& out_aux_own, std::vector<float>& out_aux_prod_share) const;
     std::vector<float> getActionFeatures(const int pos, utils::Rotation rotation = utils::Rotation::kRotationNone) const override;
     std::vector<float> getValue(const int pos) const override;
     inline std::vector<float> getReward(const int pos) const override
