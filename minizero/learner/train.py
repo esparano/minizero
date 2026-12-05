@@ -24,6 +24,8 @@ def _bucket_entity_p(p_act, p_max):
         return min(8, p_max)
     if p_act <= 16:
         return min(16, p_max)
+    if p_act <= 20:
+        return min(20, p_max)
     if p_act <= 26:
         return min(26, p_max)
     if p_act <= 32:
