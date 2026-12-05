@@ -94,6 +94,7 @@ public:
         if (p_act <= 6) { return std::min(6, p_max); }
         if (p_act <= 8) { return std::min(8, p_max); }
         if (p_act <= 16) { return std::min(16, p_max); }
+        if (p_act <= 20) { return std::min(20, p_max); }
         if (p_act <= 26) { return std::min(26, p_max); }
         if (p_act <= 32) { return std::min(32, p_max); }
         if (p_act <= 48) { return std::min(48, p_max); }

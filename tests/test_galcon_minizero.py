@@ -3140,6 +3140,38 @@ def test_entity_transformer_optimizations_parity_and_unified():
     loss.backward()
     assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in net_uni.parameters() if p.requires_grad)
 
+    # Verify exact 20p bucket parity (p_act=20 vs p_act=26) and C++/Python bucket table sync
+    net_fast.eval()
+    net_uni.eval()
+    torch.manual_seed(99)
+    x20 = torch.zeros((4, 32, 164, 1), dtype=torch.float32)
+    x20[:, -2, :, :] = 1.0
+    x20[:, 0, :20, 0] = 1.0
+    x20[:, 1:3, :20, 0] = torch.randn(4, 2, 20) * 0.5
+    x20[:, 3, :6, 0] = 1.0
+    x20[:, 8, :20, 0] = 0.2
+    x20[:, 0, 64:74, 0] = 1.0
+    x20[:, 1:3, 64:74, 0] = torch.randn(4, 2, 10) * 0.5
+    x20[:, 0, 114:124, 0] = 1.0
+    x20[:, 1:3, 114:124, 0] = torch.randn(4, 2, 10) * 0.5
+    with torch.no_grad():
+        for net in (net_fast, net_uni):
+            o20 = net.forward_with_counts(x20, 20, 16, 16)
+            o26 = net.forward_with_counts(x20, 26, 16, 16)
+            for key in ("policy_logit", "policy", "value", "pct_feat"):
+                assert (o20[key] - o26[key]).abs().max().item() < 1e-5
+
+    import re as _re
+    from minizero.learner.train import _bucket_entity_p
+    hdr_src = (Path(__file__).resolve().parents[1] / "minizero" / "network" / "alphazero_network.h").read_text()
+    m_fn = _re.search(r"bucketEntityP\(int p_act, int p_max\)\s*\{(.*?)\n    \}", hdr_src, _re.S)
+    assert m_fn is not None
+    cpp_thresh = [int(v) for v in _re.findall(r"if \(p_act <= (\d+)\)", m_fn.group(1))]
+    assert 20 in cpp_thresh
+    for p_val in range(1, 65):
+        cpp_b = next((t for t in cpp_thresh if p_val <= t), 64)
+        assert _bucket_entity_p(p_val, 64) == cpp_b, f"bucketEntityP mismatch at p_act={p_val}"
+
 
 
 
