@@ -341,7 +341,7 @@ def test_arena_sim_spec_and_redir_order_translation():
         def get_fleets(self):
             return [
                 {
-                    "id": 10, "owner": 1, "ships": 20.0, "x": -12.5, "y": -12.5,
+                    "id": 10, "owner": 1, "ships": 30.0, "x": -12.5, "y": -12.5,
                     "source": 1, "target_id": 2, "radius": 6.0, "num_units": 4,
                 }
             ]
@@ -357,15 +357,16 @@ def test_arena_sim_spec_and_redir_order_translation():
 
     class _RedirFirstBot:
         def act(self, sim, player):
-            assert sim.tick == 3
+            # GalconEnv::act() advances 1 full tick per ply, so sim.tick == env.step_count()
+            assert sim.tick == 6
             assert sim.max_ticks == 150
-            # Emits multiple orders; MiniZero picks the first legal order (1 action/tick)
+            # Emits multiple orders; MiniZero picks the highest-ship legal order (30-ship redir > 25-ship send)
             return [RedirOrder(fleet_id=10, dst_id=2), SendOrder(src_id=1, dst_id=2, percent=50)]
 
     env = _FakeEnv()
     rng = np.random.RandomState(0)
 
-    # With redirect enabled: RedirOrder is translated to 1 + 4096 + 27*64 + 63
+    # With redirect enabled: RedirOrder (30 ships) beats SendOrder (25 ships) -> 1 + 4096 + 27*64 + 63
     sim_redir = _build_arena_sim(env, sim_spec=spec)
     assert sim_redir.allow_redirect is True and sim_redir.max_ticks == 150
     act_redir = _bot_pick_action(_RedirFirstBot(), "dummy", env, 1, rng, sim_spec=spec)
@@ -375,6 +376,67 @@ def test_arena_sim_spec_and_redir_order_translation():
     spec_noredir = ArenaSimSpec(max_ticks=150, allow_redirect=False)
     act_send = _bot_pick_action(_RedirFirstBot(), "dummy", env, 1, rng, sim_spec=spec_noredir)
     assert act_send == 1 + 0 * 64 + 63
+
+
+def test_bot_pick_action_prefers_largest_ship_order_in_entity_and_grid_modes():
+    """Verify multi-select bots (e.g. wafflenn) don't get stuck sending 1 ship from depleted id=0."""
+    import numpy as np
+    from galcon_bot_arena.sim.sim import SendOrder
+    from tools.eval_galcon_bots import ArenaSimSpec, _bot_pick_action
+
+    class _MultiSelectEnv:
+        def get_planets(self):
+            return [
+                {"id": 0, "owner": 1, "ships": 1.6, "x": -87.5, "y": -87.5, "production": 100.0, "radius": 24.0},
+                {"id": 1, "owner": 1, "ships": 85.0, "x": -12.5, "y": -12.5, "production": 90.0, "radius": 22.0},
+                {"id": 2, "owner": 0, "ships": 25.0, "x": 87.5, "y": 87.5, "production": 80.0, "radius": 20.0},
+            ]
+
+        def get_fleets(self):
+            return []
+
+        def step_count(self):
+            return 14
+
+        def episode_half_x(self):
+            return 100.0
+
+        def episode_half_y(self):
+            return 100.0
+
+        def episode_max_steps(self):
+            return 240
+
+        def legal_actions(self):
+            # Allow all 70% sends (pct_idx=13 for num_send_pcts=20) from both planets in entity & grid modes
+            ent_pair = 64 * 64
+            ent_small = 1 + 13 * ent_pair + 0 * 64 + 2
+            ent_large = 1 + 13 * ent_pair + 1 * 64 + 2
+            grid_pair = 64 * 64
+            grid_small = 1 + 13 * grid_pair + 0 * 64 + 63
+            grid_large = 1 + 13 * grid_pair + 27 * 64 + 63
+            return [0, ent_small, ent_large, grid_small, grid_large]
+
+    class _WaffleLikeMultiBot:
+        def act(self, sim, player):
+            assert sim.tick == 14
+            assert sim.max_ticks == 240
+            # Ascending planet ID order: depleted home (1.6 ships) comes before 85-ship staging planet
+            return [
+                SendOrder(src_id=0, dst_id=2, percent=70),
+                SendOrder(src_id=1, dst_id=2, percent=70),
+            ]
+
+    env = _MultiSelectEnv()
+    rng = np.random.RandomState(0)
+
+    spec_ent = ArenaSimSpec(obs_mode="entity", max_planets=64, num_send_pcts=20, allow_redirect=True)
+    act_ent = _bot_pick_action(_WaffleLikeMultiBot(), "wafflenn", env, 1, rng, sim_spec=spec_ent)
+    assert act_ent == 1 + 13 * (64 * 64) + 1 * 64 + 2
+
+    spec_grid = ArenaSimSpec(obs_mode="grid", grid_w=8, grid_h=8, num_send_pcts=20, allow_redirect=True)
+    act_grid = _bot_pick_action(_WaffleLikeMultiBot(), "wafflenn", env, 1, rng, sim_spec=spec_grid)
+    assert act_grid == 1 + 13 * (64 * 64) + 27 * 64 + 63
 
 
 def test_self_play_mode_locks_canonical_arena_bot_elos():

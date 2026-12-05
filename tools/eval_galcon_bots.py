@@ -261,8 +261,15 @@ def _build_arena_sim(
     max_y: Optional[float] = None,
 ) -> GalconSim:
     spec = sim_spec or ArenaSimSpec()
-    mx = spec.max_x if max_x is None else float(max_x)
-    my = spec.max_y if max_y is None else float(max_y)
+    if max_x is None:
+        mx = float(env.episode_half_x()) if hasattr(env, "episode_half_x") else spec.max_x
+    else:
+        mx = float(max_x)
+    if max_y is None:
+        my = float(env.episode_half_y()) if hasattr(env, "episode_half_y") else spec.max_y
+    else:
+        my = float(max_y)
+    ep_max_ticks = int(env.episode_max_steps()) if hasattr(env, "episode_max_steps") else spec.max_ticks
     planets = [
         ArenaPlanet(
             id=int(p["id"]),
@@ -296,8 +303,8 @@ def _build_arena_sim(
         height=2.0 * my,
         fleet_speed=spec.fleet_speed,
         tick_dt=spec.tick_dt,
-        max_ticks=spec.max_ticks,
-        tick=env.step_count() if spec.simultaneous_moves else (env.step_count() // 2),
+        max_ticks=ep_max_ticks,
+        tick=int(env.step_count()),
         allow_redirect=spec.allow_redirect,
         physics_substeps=spec.physics_substeps,
         use_cpp=False,
@@ -322,22 +329,33 @@ def _bot_pick_action(
         return int(non_pass[rng.randint(len(non_pass))]) if non_pass else 0
 
     spec = sim_spec or ArenaSimSpec()
-    sim = _build_arena_sim(env, sim_spec=spec)
+    mx = float(env.episode_half_x()) if hasattr(env, "episode_half_x") else spec.max_x
+    my = float(env.episode_half_y()) if hasattr(env, "episode_half_y") else spec.max_y
+    sim = _build_arena_sim(env, sim_spec=spec, max_x=mx, max_y=my)
     orders = bot.act(sim, player)
     if not orders:
         return 0
 
     legal_set = set(legal)
+    # Multi-order bots (wafflenn, hivemind, sparkyn) often emit orders in ascending
+    # planet/fleet ID order, where depleted home planets (id 0/1, ~1 ship) appear
+    # before large staging planets. When projecting onto MiniZero's 1-action/ply
+    # interface, pick the legal order that moves the most ships (tie-break: exact
+    # requested send %, then original order index).
+    best_key: Optional[Tuple[float, int, int]] = None
+    best_act = 0
+
     if spec.obs_mode == "entity":
         slots = spec.max_planets
         pair_count = slots * slots
         pid_to_idx = {pid: idx for idx, pid in enumerate(sorted(sim.planets.keys()))}
         fl_id_to_slot: Optional[Dict[int, int]] = None
-        for order in orders:
+        for ord_idx, order in enumerate(orders):
             if isinstance(order, SendOrder):
                 src_idx = pid_to_idx.get(order.src_id)
                 dst_idx = pid_to_idx.get(order.dst_id)
-                if src_idx is None or dst_idx is None:
+                src_p = sim.planets.get(order.src_id)
+                if src_idx is None or dst_idx is None or src_p is None:
                     continue
                 if spec.num_send_pcts > 1:
                     raw_pct = float(getattr(order, "percent", 50.0))
@@ -346,11 +364,21 @@ def _bot_pick_action(
                     for k in range(pct_idx, spec.num_send_pcts):
                         act_id = 1 + k * pair_count + src_idx * slots + dst_idx
                         if act_id in legal_set:
-                            return act_id
+                            ratio = float(k + 1) / float(spec.num_send_pcts)
+                            ships_sent = float(math.floor(min(src_p.ships, src_p.ships * ratio)))
+                            key = (ships_sent, 1 if k == pct_idx else 0, -ord_idx)
+                            if best_key is None or key > best_key:
+                                best_key = key
+                                best_act = act_id
+                            break
                 else:
                     act_id = 1 + src_idx * slots + dst_idx
                     if act_id in legal_set:
-                        return act_id
+                        ships_sent = float(math.floor(min(src_p.ships, src_p.ships * spec.send_ratio)))
+                        key = (ships_sent, 1, -ord_idx)
+                        if best_key is None or key > best_key:
+                            best_key = key
+                            best_act = act_id
             elif isinstance(order, RedirOrder) and spec.allow_redirect:
                 dst_idx = pid_to_idx.get(order.dst_id)
                 if dst_idx is None:
@@ -363,33 +391,38 @@ def _bot_pick_action(
                     continue
                 act_id = 1 + spec.num_send_pcts * pair_count + slot * slots + dst_idx
                 if act_id in legal_set:
-                    return act_id
-        return 0
+                    fl = sim.fleets.get(order.fleet_id)
+                    ships_moved = float(fl.ships) if fl is not None else 0.0
+                    key = (ships_moved, 1, -ord_idx)
+                    if best_key is None or key > best_key:
+                        best_key = key
+                        best_act = act_id
+        return best_act
 
     grid_cells = spec.grid_cells
     pair_count = grid_cells * grid_cells
-    for order in orders:
+    for ord_idx, order in enumerate(orders):
         if isinstance(order, SendOrder):
             src_p = sim.planets.get(order.src_id)
             dst_p = sim.planets.get(order.dst_id)
             if src_p is None or dst_p is None:
                 continue
             src_cell = _cell_of(
-                src_p.x - spec.max_x,
-                src_p.y - spec.max_y,
+                src_p.x - mx,
+                src_p.y - my,
                 grid_w=spec.grid_w,
                 grid_h=spec.grid_h,
-                max_x=spec.max_x,
-                max_y=spec.max_y,
+                max_x=mx,
+                max_y=my,
                 sq=spec.grid_square_size,
             )
             dst_cell = _cell_of(
-                dst_p.x - spec.max_x,
-                dst_p.y - spec.max_y,
+                dst_p.x - mx,
+                dst_p.y - my,
                 grid_w=spec.grid_w,
                 grid_h=spec.grid_h,
-                max_x=spec.max_x,
-                max_y=spec.max_y,
+                max_x=mx,
+                max_y=my,
                 sq=spec.grid_square_size,
             )
             if spec.num_send_pcts > 1:
@@ -399,38 +432,51 @@ def _bot_pick_action(
                 for k in range(pct_idx, spec.num_send_pcts):
                     act_id = 1 + k * pair_count + src_cell * grid_cells + dst_cell
                     if act_id in legal_set:
-                        return act_id
+                        ratio = float(k + 1) / float(spec.num_send_pcts)
+                        ships_sent = float(math.floor(min(src_p.ships, src_p.ships * ratio)))
+                        key = (ships_sent, 1 if k == pct_idx else 0, -ord_idx)
+                        if best_key is None or key > best_key:
+                            best_key = key
+                            best_act = act_id
+                        break
             else:
                 act_id = 1 + src_cell * grid_cells + dst_cell
                 if act_id in legal_set:
-                    return act_id
+                    ships_sent = float(math.floor(min(src_p.ships, src_p.ships * spec.send_ratio)))
+                    key = (ships_sent, 1, -ord_idx)
+                    if best_key is None or key > best_key:
+                        best_key = key
+                        best_act = act_id
         elif isinstance(order, RedirOrder) and spec.allow_redirect:
             fleet = sim.fleets.get(order.fleet_id)
             dst_p = sim.planets.get(order.dst_id)
             if fleet is None or dst_p is None:
                 continue
             fleet_cell = _cell_of(
-                fleet.x - spec.max_x,
-                fleet.y - spec.max_y,
+                fleet.x - mx,
+                fleet.y - my,
                 grid_w=spec.grid_w,
                 grid_h=spec.grid_h,
-                max_x=spec.max_x,
-                max_y=spec.max_y,
+                max_x=mx,
+                max_y=my,
                 sq=spec.grid_square_size,
             )
             dst_cell = _cell_of(
-                dst_p.x - spec.max_x,
-                dst_p.y - spec.max_y,
+                dst_p.x - mx,
+                dst_p.y - my,
                 grid_w=spec.grid_w,
                 grid_h=spec.grid_h,
-                max_x=spec.max_x,
-                max_y=spec.max_y,
+                max_x=mx,
+                max_y=my,
                 sq=spec.grid_square_size,
             )
             act_id = 1 + spec.num_send_pcts * pair_count + fleet_cell * grid_cells + dst_cell
             if act_id in legal_set:
-                return act_id
-    return 0
+                key = (float(fleet.ships), 1, -ord_idx)
+                if best_key is None or key > best_key:
+                    best_key = key
+                    best_act = act_id
+    return best_act
 
 
 def _bot_pick_native_tokens(
