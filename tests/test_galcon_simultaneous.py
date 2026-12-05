@@ -41,7 +41,7 @@ from tools.galcon_behavior_metrics import GalconMetricsConfig, analyze_sgf_file
 
 @pytest.fixture(autouse=True)
 def _load_sim_config():
-    cfg_path = MINIZERO_ROOT / "cfg" / "galcon_sampled_gaz_64ch_sim.cfg"
+    cfg_path = MINIZERO_ROOT / "cfg" / "galcon_sampled_gaz_64ch.cfg"
     assert mz_py.load_config_file(str(cfg_path))
 
 
@@ -166,7 +166,7 @@ def test_simultaneous_native_multi_order_parity_with_galcon_sim():
         if hasattr(b, "reset"):
             b.reset()
 
-    spec = ArenaSimSpec.from_cfg(MINIZERO_ROOT / "cfg" / "galcon_sampled_gaz_64ch_sim.cfg")
+    spec = ArenaSimSpec.from_cfg(MINIZERO_ROOT / "cfg" / "galcon_sampled_gaz_64ch.cfg")
     saw_multi_order = False
     for _tick in range(30):
         if env.is_terminal() or sim.done:
@@ -253,7 +253,7 @@ def test_simultaneous_dataloader_per_tick_discount():
 
 def test_simultaneous_console_reg_genmove_and_native_bot_eval():
     """Verify Console reg_genmove + step_sim + eval_galcon_bots native multi-order bot match."""
-    cfg_path = MINIZERO_ROOT / "cfg" / "galcon_sampled_gaz_64ch_sim.cfg"
+    cfg_path = MINIZERO_ROOT / "cfg" / "galcon_sampled_gaz_64ch.cfg"
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         small_cfg = tmp_path / "sim_tiny.cfg"
@@ -321,7 +321,7 @@ def test_simultaneous_console_reg_genmove_and_native_bot_eval():
 
 def test_simultaneous_cpu_e2e_self_play_and_optimization():
     """Run a 2-iteration CPU-only self-play + learner loop with simultaneous moves."""
-    cfg_path = MINIZERO_ROOT / "cfg" / "galcon_sampled_gaz_64ch_sim.cfg"
+    cfg_path = MINIZERO_ROOT / "cfg" / "galcon_sampled_gaz_64ch.cfg"
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         run_dir = tmp_path / "sim_e2e_run"
@@ -401,7 +401,7 @@ def test_simultaneous_console_h2h_and_canonical_elo_ladder():
     from tools.benchmark_pool import FrozenBenchmarkPool
     from tools.elo_ladder_galcon import play_paired_match, resolve_benchmark_pool_arg
 
-    cfg_path = MINIZERO_ROOT / "cfg" / "galcon_sampled_gaz_64ch_sim.cfg"
+    cfg_path = MINIZERO_ROOT / "cfg" / "galcon_sampled_gaz_64ch.cfg"
     # Verify canonical 6p redir ladder auto-resolves and validates against the simultaneous config
     pool_path = resolve_benchmark_pool_arg("auto", cfg_path=cfg_path)
     assert pool_path is not None and pool_path.is_file()

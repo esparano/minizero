@@ -79,7 +79,7 @@ def env_signature_from_cfg(cfg_path: Path) -> Dict[str, object]:
         "num_planets": _int("env_galcon_num_planets", 6),
         "board_size": _int("env_board_size", 8),
         "enable_fleet_redirection": _bool("env_galcon_enable_fleet_redirection", False),
-        "simultaneous_moves": _bool("env_galcon_simultaneous_moves", False),
+        "simultaneous_moves": _bool("env_galcon_simultaneous_moves", True),
         "max_episode_steps": _int("env_galcon_max_episode_steps", 100),
         "send_ratio": _float("env_galcon_send_ratio", 0.5),
         "map_seed": _int("env_galcon_map_seed", -1),

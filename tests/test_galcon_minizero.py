@@ -69,7 +69,10 @@ def _rotate_world_xy(rot: int, x: float, y: float) -> tuple[float, float]:
 def _load_galcon_config():
     cfg_path = MINIZERO_ROOT / "cfg" / "galcon_gaz.cfg"
     assert mz_py.load_config_file(str(cfg_path))
-    assert mz_py.load_config_string("env_galcon_num_send_pcts=1:nn_pct_head_hidden_dim=64")
+    assert mz_py.load_config_string(
+        "env_galcon_obs_mode=grid:env_galcon_enable_fleet_redirection=false:"
+        "env_galcon_num_send_pcts=1:nn_pct_head_hidden_dim=64"
+    )
 
 
 def _encode_arena_obs_mask(handle: EnvCppSimHandle, cur_player: int, fleet_top_k: int = 3):
@@ -107,7 +110,8 @@ def _encode_arena_obs_mask(handle: EnvCppSimHandle, cur_player: int, fleet_top_k
 
 
 def test_bit_exact_parity_with_galcon_bot_arena():
-    """Verify MiniZero GalconEnv matches galcon-bot-arena C++ physics, obs, mask, and terminal logic."""
+    """Verify MiniZero GalconEnv matches galcon-bot-arena C++ physics, obs, mask, and terminal logic (alternating mode)."""
+    assert mz_py.load_config_string("env_galcon_simultaneous_moves=false")
     env = mz_py.Environment()
     env.reset_seed(12345)
 
@@ -1279,7 +1283,7 @@ def test_galcon_discounted_value_targets():
                 assert 0 <= env_id < len(outcomes)
                 assert 0 <= pos < T
                 seen_pos.add(pos)
-                expected = outcomes[env_id] * (gamma ** (T - pos))
+                expected = outcomes[env_id] * (gamma ** ((T // 2) - (pos // 2)))
                 assert math.isclose(float(value[i, 0]), expected, rel_tol=1e-5, abs_tol=1e-6), (
                     f"gamma={gamma}, env_id={env_id}, pos={pos}: got {value[i, 0]}, expected {expected}"
                 )
@@ -2245,17 +2249,16 @@ def test_variable_send_percentages_env_and_cross_replay():
         assert rem // 64 == env.rotate_position(src_cell, rot)
         assert rem % 64 == env.rotate_position(dst_cell, rot)
 
-    # Apply 35% send (35 ships launched from 100)
+    # Apply 35% send by P1, then check P2's simultaneous pre-tick legality (10 ships: 5%->0 illegal, 10%->1 legal)
     assert env.act(act_35)
-    fleets_after_p1 = env.get_fleets()
-    assert len(fleets_after_p1) == 1
-    assert abs(fleets_after_p1[0]["ships"] - 35.0) < 1e-6
-
-    # Now P2 has ~10.5 ships (10 + 0.5 prod from 1 tick): 5% = floor(0.525)=0 -> illegal; 10% = floor(1.05)=1 -> legal
     p2_cell = int(math.floor((planets[1]["y"] + 100.0) / 25.0)) * 8 + int(math.floor((planets[1]["x"] + 100.0) / 25.0))
     assert env.min_legal_pct_idx(p2_cell) == 1
     assert not env.is_legal_action(1 + 0 * 4096 + p2_cell * 64 + dst_cell)
     assert env.is_legal_action(1 + 1 * 4096 + p2_cell * 64 + dst_cell)
+    assert env.act(0)  # P2 PASS commits the simultaneous tick
+    fleets_after_p1 = env.get_fleets()
+    assert len(fleets_after_p1) == 1
+    assert abs(fleets_after_p1[0]["ships"] - 35.0) < 1e-6
     p2_ships_20 = [p["ships"] for p in env.get_planets()]
 
     # Verify cross-percentage opponent replay in a legacy num_send_pcts=1 env matches bit-for-bit!
@@ -2275,7 +2278,7 @@ def test_variable_send_percentages_env_and_cross_replay():
     )
     sx, sy = src_cell % 8, src_cell // 8
     dx, dy = dst_cell % 8, dst_cell // 8
-    assert env_legacy.act_str(1, f"S{sx},{sy}->{dx},{dy}@35")
+    assert env_legacy.step_simultaneous([f"S{sx},{sy}->{dx},{dy}@35"], [])
     fleets_legacy = env_legacy.get_fleets()
     assert len(fleets_legacy) == 1
     assert abs(fleets_legacy[0]["ships"] - 35.0) < 1e-6
@@ -2460,28 +2463,32 @@ def test_variable_pct_e2e_console_cross_match_and_dataloader():
         torch.jit.script(net20.eval()).save(str(pt20))
         torch.jit.script(net1.eval()).save(str(pt1))
 
-        # 1. Cross-percentage console match (P=20 vs P=1) for 16 plies on fixed seed
+        # 1. Cross-percentage console match (P=20 vs P=1, both noredir simultaneous) for 8 ticks on fixed seed
+        cfg_1_noredir = td_path / "cfg_p1_noredir.cfg"
+        cfg_1_noredir.write_text(
+            cfg_1.read_text(encoding="utf-8")
+            .replace("env_galcon_num_send_pcts=20", "env_galcon_num_send_pcts=1")
+            .replace("env_galcon_enable_fleet_redirection=true", "env_galcon_enable_fleet_redirection=false"),
+            encoding="utf-8",
+        )
         assert mz_py.load_config_file(str(cfg_20))
         env = mz_py.Environment()
         env.reset_seed(777)
-        spec20 = ArenaSimSpec.from_cfg(cfg_20)
         p20 = MiniZeroConsolePlayer(pt20, cfg_20, simulations=8, gpu_id=-1)
-        p1 = MiniZeroConsolePlayer(pt1, cfg_1, simulations=8, gpu_id=-1)
+        p1 = MiniZeroConsolePlayer(pt1, cfg_1_noredir, simulations=8, gpu_id=-1)
         try:
             p20.reset_seed(777)
             p1.reset_seed(777)
-            for _ in range(16):
+            for _ in range(8):
                 if env.is_terminal():
                     break
-                cur = env.turn()
-                if cur == 1:
-                    tok = p20.genmove_token(cur)
-                    p1.play_token(cur, tok)
-                else:
-                    tok = p1.genmove_token(cur)
-                    p20.play_token(cur, tok)
-                aid = token_to_action_id(tok, spec20)
-                assert env.act(aid), f"Illegal cross-pct move {tok} -> {aid}"
+                tok1 = p20.reg_genmove_token(1)
+                tok2 = p1.reg_genmove_token(2)
+                p1_toks = [] if (not tok1 or tok1.upper() == "PASS" or tok1 == "0") else [tok1]
+                p2_toks = [] if (not tok2 or tok2.upper() == "PASS" or tok2 == "0") else [tok2]
+                p20.step_simultaneous(p1_toks, p2_toks)
+                p1.step_simultaneous(p1_toks, p2_toks)
+                assert env.step_simultaneous(p1_toks, p2_toks), f"Illegal cross-pct step p1={p1_toks} p2={p2_toks}"
         finally:
             p20.close()
             p1.close()
@@ -2741,19 +2748,18 @@ def test_entity_mode_env_cross_mode_match_and_dataloader():
         try:
             p_ent.reset_seed(321)
             p_grid.reset_seed(321)
-            for _ in range(20):
+            for _ in range(10):
                 if env_m.is_terminal():
                     break
-                cur = env_m.turn()
-                if cur == 1:
-                    tok = p_ent.genmove_token(cur)
-                    p_grid.play_token(cur, tok)
-                    aid = token_to_action_id(tok, spec_ent)
-                    assert env_m.act(aid), f"Illegal entity move {tok} -> {aid}"
-                else:
-                    tok = p_grid.genmove_token(cur)
-                    p_ent.play_token(cur, tok)
-                    assert env_m.act_str(cur, tok), f"Illegal cross-mode grid move {tok}"
+                tok1 = p_ent.reg_genmove_token(1)
+                tok2 = p_grid.reg_genmove_token(2)
+                p1_toks = [] if (not tok1 or tok1.upper() == "PASS" or tok1 == "0") else [tok1]
+                p2_toks = [] if (not tok2 or tok2.upper() == "PASS" or tok2 == "0") else [tok2]
+                p_ent.step_simultaneous(p1_toks, p2_toks)
+                p_grid.step_simultaneous(p1_toks, p2_toks)
+                assert env_m.step_simultaneous(p1_toks, p2_toks), (
+                    f"Illegal simultaneous cross-mode step p1={p1_toks} p2={p2_toks}"
+                )
         finally:
             p_ent.close()
             p_grid.close()
@@ -2830,24 +2836,22 @@ def test_galcon_single_owner_3s_rule_in_minizero_env():
                 [16.0, 16.0, 16.0, 16.0],
                 seed=777,
             )
-            # P1 sends 20 ships to P2's home (1); P2 evacuates all 60 ships toward neutral (2) so P2's home has ~0.25 ships.
-            assert env.act_str(1, "PS0->1@80")
-            assert env.act_str(2, "PS1->2@100")
+            # P1 sends 20 ships to P2's home (1); P2 evacuates all 60 ships toward neutral (2) simultaneously.
+            assert env.step_simultaneous(["PS0->1@80"], ["PS1->2@100"])
 
             # Keep redirecting P2's 60-ship fleet between neutral (2) and neutral (3) so P2 kites indefinitely with 0 planets
             # (and MORE ships in space than P1!) after P1 captures planet 1.
             single_owner_ticks = 0
-            steps = 2
+            steps = 1
             while not env.is_terminal() and steps < 60:
-                cur = env.turn()
                 fleets = env.get_fleets()
                 p2_fleets = [f for f in fleets if int(f["owner"]) == 2]
-                if cur == 2 and p2_fleets:
+                p2_toks = []
+                if p2_fleets:
                     fl = p2_fleets[0]
                     new_tgt = 3 if int(fl["target_idx"]) != 3 else 2
-                    assert env.act_str(2, f"PF{int(fl['id'])}->{new_tgt}")
-                else:
-                    assert env.act(0)
+                    p2_toks = [f"FR{int(fl['id'])}->{new_tgt}"]
+                assert env.step_simultaneous([], p2_toks)
                 steps += 1
                 owners = {int(p["owner"]) for p in env.get_planets() if int(p["owner"]) > 0}
                 if len(owners) <= 1:
@@ -2944,7 +2948,7 @@ def test_phase2_multisize_10buckets_dynamic_horizon_gamma_and_fleet_ranking():
         )
         for b in range(bs):
             pos = int(sampled_index[2 * b + 1])
-            expected_v = expected_g77 ** (T - pos)
+            expected_v = expected_g77 ** ((T // 2) - (pos // 2))
             assert abs(float(value[b]) - expected_v) < 1e-4, f"pos={pos}: got {value[b]} vs {expected_v}"
 
         # Verify TorchScript export and forward pass for both 4L x d=80 and 6L x d=128 with 38ch inputs

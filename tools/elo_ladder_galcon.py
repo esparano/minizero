@@ -44,6 +44,7 @@ from tools.benchmark_pool import (
     DEFAULT_BENCHMARK_POOL_DIR,
     DEFAULT_BENCHMARK_POOL_PATH,
     FrozenBenchmarkPool,
+    _parse_cfg_kv,
     default_canonical_6p_ladder_path,
     default_pool_path_for_cfg,
     env_signature_from_cfg,
@@ -629,7 +630,10 @@ class MiniZeroEloDaemon:
                     else:
                         rung_cfg = rung.resolved_cfg_path(self.benchmark_pool.pool_dir)
                         if rung_cfg is not None and rung_cfg.is_file():
-                            if ArenaSimSpec.from_cfg(rung_cfg).simultaneous_moves:
+                            # Require explicit env_galcon_simultaneous_moves=true on saved rung configs so
+                            # legacy pre-simultaneous neural rungs (which omit the key) are never misclassified.
+                            rung_kv = _parse_cfg_kv(rung_cfg)
+                            if rung_kv.get("env_galcon_simultaneous_moves", "false").lower() in ("1", "true", "yes", "on"):
                                 compatible_rungs.append(rung)
                 if compatible_rungs:
                     self.benchmark_pool.rungs = sorted(compatible_rungs, key=lambda r: (r.elo, r.rung_id))

@@ -50,7 +50,7 @@ class ArenaSimSpec:
     tick_dt: float = 0.25
     max_ticks: int = 100
     allow_redirect: bool = False
-    simultaneous_moves: bool = False
+    simultaneous_moves: bool = True
     physics_substeps: int = 5
     send_ratio: float = 0.5
     num_send_pcts: int = 1
@@ -131,7 +131,7 @@ class ArenaSimSpec:
             tick_dt=_f("env_galcon_tick_seconds", 0.25),
             max_ticks=_i("env_galcon_max_episode_steps", 100),
             allow_redirect=_b("env_galcon_enable_fleet_redirection", False),
-            simultaneous_moves=_b("env_galcon_simultaneous_moves", False),
+            simultaneous_moves=_b("env_galcon_simultaneous_moves", True),
             physics_substeps=_i("env_galcon_physics_substeps", 5),
             send_ratio=_f("env_galcon_send_ratio", 0.5),
             num_send_pcts=max(1, _i("env_galcon_num_send_pcts", 1)),
