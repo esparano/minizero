@@ -119,6 +119,7 @@ int env_galcon_fleet_top_k = 3;
 int env_galcon_physics_substeps = 5;
 bool env_galcon_enable_fleet_redirection = false;
 bool env_galcon_enable_multiselect = false;
+bool env_galcon_multiselect_allow_joint = true;
 bool env_galcon_simultaneous_moves = true;
 int env_galcon_map_seed = -1;
 int env_galcon_landing_buckets = 7;
@@ -273,6 +274,7 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("env_galcon_physics_substeps", env_galcon_physics_substeps, "20 Hz physics substeps per tick", "Environment");
     cl.addParameter("env_galcon_enable_fleet_redirection", env_galcon_enable_fleet_redirection, "enable mid-flight fleet redirection actions", "Environment");
     cl.addParameter("env_galcon_enable_multiselect", env_galcon_enable_multiselect, "enable target-first multi-select composite actions (select subset of friendly planets and fleets -> 1 target per tick)", "Environment");
+    cl.addParameter("env_galcon_multiselect_allow_joint", env_galcon_multiselect_allow_joint, "true = allow selecting both friendly planets and fleets simultaneously in one move; false = planets-only OR fleets-only per move", "Environment");
     cl.addParameter("env_galcon_simultaneous_moves", env_galcon_simultaneous_moves, "enable simultaneous-move 0.25s ticks (both players act on same pre-tick state)", "Environment");
     cl.addParameter("env_galcon_map_seed", env_galcon_map_seed, "fixed map seed (>=0) or -1 for random map per episode", "Environment");
     cl.addParameter("env_galcon_landing_buckets", env_galcon_landing_buckets, "number of landing ETA buckets (10, 7, or 3)", "Environment");

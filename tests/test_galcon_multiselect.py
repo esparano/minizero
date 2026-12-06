@@ -76,6 +76,37 @@ def test_ms_token_and_simultaneous_env_execution():
     assert all(int(f["target_idx"]) == 6 for f in fleets_after_2)
 
 
+def test_ms_disallow_joint_planet_and_fleet_selection():
+    from build.galcon import minizero_py as mz_py
+
+    assert mz_py.load_config_string(_load_ms_cfg_str(num_planets=8, max_steps=80) + ":env_galcon_multiselect_allow_joint=false")
+    env = mz_py.Environment()
+    assert env.is_multiselect()
+    assert not env.is_multiselect_allow_joint()
+    env.reset_seed(12345)
+    planets = env.get_planets()
+    p_id = [int(p["id"]) for p in planets]
+    p_owner = [1, 1, 1, 2, 2, 0, 0, 0]
+    p_ships = [50.0, 40.0, 30.0, 50.0, 40.0, 10.0, 10.0, 10.0]
+    p_x = [float(p["x"]) for p in planets]
+    p_y = [float(p["y"]) for p in planets]
+    p_prod = [float(p["production"]) for p in planets]
+    p_radius = [float(p["radius"]) for p in planets]
+    env.reset_with_planets(p_id, p_owner, p_ships, p_x, p_y, p_prod, p_radius, 77)
+
+    # Tick 1: Launch a fleet from planet 2 -> 5
+    assert env.step_simultaneous(["MS5_50_4_0"], ["PASS"])
+    # Tick 2: Joint planet+fleet token MUST be rejected by act_str (isLegalAction) when allow_joint=false
+    env.set_turn(1)
+    assert not env.act_str(1, "MS6_50_3_1"), "Joint planet+fleet action must be illegal when allow_joint=false"
+    # Planets-only multi-select MUST succeed
+    assert env.act_str(1, "MS6_50_3_0")
+    assert env.act_str(2, "PASS")
+    # Fleets-only redirect MUST also succeed
+    env.set_turn(1)
+    assert env.act_str(1, "MS7_50_0_1")
+
+
 def test_ms_network_torchscript_and_console_smoke(tmp_path: Path):
     from build.galcon import minizero_py as mz_py
     from minizero.network.py.create_network import create_network

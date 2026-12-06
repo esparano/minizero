@@ -615,6 +615,38 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
             out_log_pi_pct = static_cast<double>(raw_pct[static_cast<size_t>(out_pct_idx)]) - log_z;
         };
 
+        const bool allow_joint = env_transition.isMultiselectAllowJoint();
+        const double inv_mask_temp_cfg = 1.0 / static_cast<double>(std::max(1e-3f, config::actor_multiselect_mask_temp));
+        auto enforce_joint = [&](const CachedSel& sel, uint64_t& pmask, uint64_t& fmask, bool greedy_draw) {
+            if (allow_joint || pmask == 0ULL || fmask == 0ULL) { return; }
+            float best_p = -std::numeric_limits<float>::infinity();
+            const int p_lim = std::min(p_max, 64);
+            for (int i = 0; i < p_lim; ++i) {
+                if ((pmask & (1ULL << static_cast<unsigned>(i))) && sel.p_logits[static_cast<size_t>(i)] > best_p) {
+                    best_p = sel.p_logits[static_cast<size_t>(i)];
+                }
+            }
+            float best_f = -std::numeric_limits<float>::infinity();
+            const int f_lim = std::min(f_side, 64);
+            for (int f = 0; f < f_lim; ++f) {
+                if ((fmask & (1ULL << static_cast<unsigned>(f))) && sel.f_logits[static_cast<size_t>(f)] > best_f) {
+                    best_f = sel.f_logits[static_cast<size_t>(f)];
+                }
+            }
+            bool pick_fleets = false;
+            if (greedy_draw) {
+                pick_fleets = (best_f > best_p);
+            } else {
+                const double pf = 1.0 / (1.0 + std::exp(-static_cast<double>(best_f - best_p) * inv_mask_temp_cfg));
+                pick_fleets = (utils::Random::randReal() < pf);
+            }
+            if (pick_fleets) {
+                pmask = 0ULL;
+            } else {
+                fmask = 0ULL;
+            }
+        };
+
         // Fast deterministic raw-policy path (e.g., eval --simulations 0)
         if (config::actor_num_simulation <= 1 && !use_root_temp && !config::actor_use_gumbel_noise && !config::actor_use_dirichlet_noise) {
             size_t best_pos = 0;
@@ -639,6 +671,7 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
                     const uint64_t bit = 1ULL << static_cast<unsigned>(s);
                     if ((sel.legal_fmask & bit) && sel.f_logits[static_cast<size_t>(s)] > 0.0f) { fmask |= bit; }
                 }
+                enforce_joint(sel, pmask, fmask, /*greedy_draw=*/true);
                 if (pmask == 0ULL && fmask == 0ULL) { fallback_best_entity(sel, pmask, fmask); }
                 int pct_idx = 0;
                 double dummy_lp = 0.0;
@@ -651,7 +684,7 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
         }
 
         const int num_samples = std::max(1, config::actor_sampled_action_size);
-        const double inv_mask_temp = 1.0 / static_cast<double>(std::max(1e-3f, config::actor_multiselect_mask_temp));
+        const double inv_mask_temp = inv_mask_temp_cfg;
         const double w_mask = static_cast<double>(config::actor_multiselect_mask_prior_weight);
         const double w_pct = static_cast<double>(config::actor_multiselect_pct_prior_weight);
         std::discrete_distribution<size_t> tgt_dist(beta_tgt.begin(), beta_tgt.end());
@@ -705,6 +738,7 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
                     if (utils::Random::randReal() < prob) { fmask |= bit; }
                 }
             }
+            enforce_joint(sel, pmask, fmask, greedy_draw);
             if (pmask == 0ULL && fmask == 0ULL) { fallback_best_entity(sel, pmask, fmask); }
 
             int pct_idx = 0;

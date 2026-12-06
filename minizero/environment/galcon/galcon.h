@@ -139,6 +139,7 @@ public:
     inline bool isSimultaneousMoves() const { return simultaneous_moves_; }
     inline bool hasPendingAction() const { return has_pending_action_; }
     inline bool isMultiselect() const { return enable_multiselect_; }
+    inline bool isMultiselectAllowJoint() const { return multiselect_allow_joint_; }
     inline const SimState* getSimState() const { return sim_state_; }
     std::vector<int32_t> getSortedFriendlyFleetIds(int32_t player) const;
     int getNumActivePlanets() const;
@@ -209,6 +210,7 @@ private:
     int landing_bucket_mode_;
     bool enable_fleet_redirection_;
     bool enable_multiselect_;
+    bool multiselect_allow_joint_;
     bool simultaneous_moves_;
     int num_send_pcts_;
     int grid_width_;

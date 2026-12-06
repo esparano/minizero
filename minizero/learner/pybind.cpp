@@ -149,6 +149,7 @@ PYBIND11_MODULE(minizero_py, m)
     m.def("get_env_galcon_max_planets", []() { return env::galcon::GalconEnv::computeMaxPlanets(); });
     m.def("get_env_galcon_max_fleets_per_side", []() { return env::galcon::GalconEnv::computeMaxFleetsPerSide(); });
     m.def("get_env_galcon_enable_multiselect", []() { return config::env_galcon_enable_multiselect; });
+    m.def("get_env_galcon_multiselect_allow_joint", []() { return config::env_galcon_multiselect_allow_joint; });
     m.def("is_simultaneous_moves", []() { return config::env_galcon_simultaneous_moves; });
 #else
     m.def("get_nn_num_send_pcts", []() { return 1; });
@@ -258,6 +259,7 @@ PYBIND11_MODULE(minizero_py, m)
         .def("min_legal_pct_idx", &Environment::getMinLegalPctIdx, py::arg("src_cell"))
         .def("is_entity_mode", &Environment::isEntityMode)
         .def("is_multiselect", &Environment::isMultiselect)
+        .def("is_multiselect_allow_joint", &Environment::isMultiselectAllowJoint)
         .def("legal_multiselect_masks", [](const Environment& env, int target_idx) {
             uint64_t pm = 0ULL, fm = 0ULL;
             env.getLegalMultiselectMasks(static_cast<int32_t>(target_idx), pm, fm);

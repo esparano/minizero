@@ -350,6 +350,7 @@ void GalconEnv::setUpEnv()
     config::env_galcon_grid_max_x = 100.0f;
     config::env_galcon_grid_max_y = 100.0f;
     config::env_galcon_enable_multiselect = false;
+    config::env_galcon_multiselect_allow_joint = true;
     config::env_board_size = 8;
 }
 
@@ -375,6 +376,7 @@ void GalconEnv::initConfig()
     landing_bucket_mode_ = config::env_galcon_landing_buckets;
     enable_fleet_redirection_ = config::env_galcon_enable_fleet_redirection;
     enable_multiselect_ = is_entity_mode_ && config::env_galcon_enable_multiselect;
+    multiselect_allow_joint_ = config::env_galcon_multiselect_allow_joint;
     simultaneous_moves_ = config::env_galcon_simultaneous_moves;
     num_send_pcts_ = std::max(1, config::env_galcon_num_send_pcts);
 
@@ -2151,9 +2153,19 @@ std::vector<GalconAction> GalconEnv::getLegalActions() const
             if (!pair_legal_mask_[static_cast<size_t>(1 + j)]) { continue; }
             uint64_t pmask = 0ULL, fmask = 0ULL;
             getLegalMultiselectMasks(j, pmask, fmask);
-            if (pmask != 0ULL || fmask != 0ULL) {
-                const int pct = std::max(default_pct, getMinLegalPctIdxForPlanetMask(pmask));
-                legal.push_back(GalconAction::makeMultiselect(turn_, static_cast<int16_t>(j), static_cast<int8_t>(pct), pmask, fmask));
+            if (multiselect_allow_joint_) {
+                if (pmask != 0ULL || fmask != 0ULL) {
+                    const int pct = std::max(default_pct, getMinLegalPctIdxForPlanetMask(pmask));
+                    legal.push_back(GalconAction::makeMultiselect(turn_, static_cast<int16_t>(j), static_cast<int8_t>(pct), pmask, fmask));
+                }
+            } else {
+                if (pmask != 0ULL) {
+                    const int pct = std::max(default_pct, getMinLegalPctIdxForPlanetMask(pmask));
+                    legal.push_back(GalconAction::makeMultiselect(turn_, static_cast<int16_t>(j), static_cast<int8_t>(pct), pmask, 0ULL));
+                }
+                if (fmask != 0ULL) {
+                    legal.push_back(GalconAction::makeMultiselect(turn_, static_cast<int16_t>(j), 0, 0ULL, fmask));
+                }
             }
         }
         return legal;
@@ -2200,6 +2212,7 @@ bool GalconEnv::isLegalAction(const GalconAction& action) const
         const uint64_t pmask = action.getMsPlanetMask();
         const uint64_t fmask = action.getMsFleetMask();
         if (tgt < 0 || (pmask == 0ULL && fmask == 0ULL)) { return pair_legal_mask_[0] != 0; }
+        if (!multiselect_allow_joint_ && pmask != 0ULL && fmask != 0ULL) { return false; }
         if (tgt >= getNumActivePlanets()) { return false; }
         uint64_t legal_p = 0ULL, legal_f = 0ULL;
         getLegalMultiselectMasks(tgt, legal_p, legal_f);

@@ -753,6 +753,18 @@ class MiniZeroPolicyPlayer:
                         best_l = v
                         best_is_f = True
                         best_idx = s
+                if (
+                    hasattr(env, "is_multiselect_allow_joint")
+                    and not env.is_multiselect_allow_joint()
+                    and pmask != 0
+                    and fmask != 0
+                ):
+                    best_p = max(float(sel_logits[i]) for i in range(min(p_max, 64)) if (pmask & (1 << i)))
+                    best_f = max(float(sel_logits[p_max + s]) for s in range(min(f_side, 64)) if (fmask & (1 << s)))
+                    if best_f > best_p:
+                        pmask = 0
+                    else:
+                        fmask = 0
                 if pmask == 0 and fmask == 0 and best_idx >= 0:
                     if best_is_f:
                         fmask |= (1 << best_idx)
