@@ -118,6 +118,9 @@ PYBIND11_MODULE(minizero_py, m)
     m.def("get_value_loss_scale", []() { return config::learner_value_loss_scale; });
     m.def("get_aux_ownership_loss_scale", []() { return config::learner_aux_ownership_loss_scale; });
     m.def("get_aux_prod_share_loss_scale", []() { return config::learner_aux_prod_share_loss_scale; });
+    m.def("get_multiselect_sel_loss_scale", []() { return config::learner_multiselect_sel_loss_scale; });
+    m.def("get_multiselect_pct_loss_scale", []() { return config::learner_multiselect_pct_loss_scale; });
+    m.def("get_nn_multiselect_hidden_dim", []() { return config::nn_multiselect_hidden_dim; });
     m.def("get_game_name", []() { return getEnvInstance().name(); });
     m.def("get_nn_num_input_channels", []() { return getEnvInstance().getNumInputChannels(); });
     m.def("get_nn_input_channel_height", []() { return getEnvInstance().getInputChannelHeight(); });
@@ -145,6 +148,7 @@ PYBIND11_MODULE(minizero_py, m)
     m.def("get_env_galcon_obs_mode", []() { return config::env_galcon_obs_mode; });
     m.def("get_env_galcon_max_planets", []() { return env::galcon::GalconEnv::computeMaxPlanets(); });
     m.def("get_env_galcon_max_fleets_per_side", []() { return env::galcon::GalconEnv::computeMaxFleetsPerSide(); });
+    m.def("get_env_galcon_enable_multiselect", []() { return config::env_galcon_enable_multiselect; });
     m.def("is_simultaneous_moves", []() { return config::env_galcon_simultaneous_moves; });
 #else
     m.def("get_nn_num_send_pcts", []() { return 1; });
@@ -152,6 +156,7 @@ PYBIND11_MODULE(minizero_py, m)
     m.def("get_env_galcon_obs_mode", []() { return std::string("grid"); });
     m.def("get_env_galcon_max_planets", []() { return 64; });
     m.def("get_env_galcon_max_fleets_per_side", []() { return 50; });
+    m.def("get_env_galcon_enable_multiselect", []() { return false; });
     m.def("is_simultaneous_moves", []() { return false; });
 #endif
     m.def("get_grad_clip_value", []() { return config::learner_grad_clip_value; });
@@ -252,6 +257,13 @@ PYBIND11_MODULE(minizero_py, m)
         .def("legal_pair_actions", &Environment::getLegalPairActions)
         .def("min_legal_pct_idx", &Environment::getMinLegalPctIdx, py::arg("src_cell"))
         .def("is_entity_mode", &Environment::isEntityMode)
+        .def("is_multiselect", &Environment::isMultiselect)
+        .def("legal_multiselect_masks", [](const Environment& env, int target_idx) {
+            uint64_t pm = 0ULL, fm = 0ULL;
+            env.getLegalMultiselectMasks(static_cast<int32_t>(target_idx), pm, fm);
+            return std::make_pair(pm, fm);
+        }, py::arg("target_idx"))
+        .def("min_legal_pct_for_planet_mask", &Environment::getMinLegalPctIdxForPlanetMask, py::arg("planet_mask"))
         .def("max_planets", &Environment::getMaxPlanets)
         .def("max_fleets_per_side", &Environment::getMaxFleetsPerSide)
         .def("sorted_friendly_fleet_ids", [](const Environment& env, int player) {
@@ -339,6 +351,8 @@ PYBIND11_MODULE(minizero_py, m)
                 data_ptr->pct_max_pairs_ = 0;
                 data_ptr->aux_own_ = nullptr;
                 data_ptr->aux_prod_share_ = nullptr;
+                data_ptr->ms_cand_tgt_ = nullptr;
+                data_ptr->ms_max_cands_ = 0;
                 data_loader.startSampleData();
             })
         .def(
@@ -357,6 +371,8 @@ PYBIND11_MODULE(minizero_py, m)
                 data_ptr->pct_max_pairs_ = pct_max_pairs;
                 data_ptr->aux_own_ = nullptr;
                 data_ptr->aux_prod_share_ = nullptr;
+                data_ptr->ms_cand_tgt_ = nullptr;
+                data_ptr->ms_max_cands_ = 0;
                 data_loader.startSampleData();
             })
         .def(
@@ -375,6 +391,62 @@ PYBIND11_MODULE(minizero_py, m)
                 data_ptr->pct_max_pairs_ = pct_max_pairs;
                 data_ptr->aux_own_ = static_cast<int8_t*>(aux_own.request().ptr);
                 data_ptr->aux_prod_share_ = static_cast<float*>(aux_prod_share.request().ptr);
+                data_ptr->ms_cand_tgt_ = nullptr;
+                data_ptr->ms_max_cands_ = 0;
+                data_loader.startSampleData();
+            })
+        .def(
+            "start_sample_data_ms", [](learner::DataLoader& data_loader, py::array_t<float>& features, py::array_t<float>& action_features, py::array_t<float>& policy, py::array_t<float>& value, py::array_t<float>& reward, py::array_t<float>& loss_scale, py::array_t<int>& sampled_index, py::array_t<int32_t>& ms_cand_tgt, py::array_t<int32_t>& ms_cand_pct, py::array_t<uint64_t>& ms_cand_pmask, py::array_t<uint64_t>& ms_cand_fmask, py::array_t<float>& ms_cand_weight, py::array_t<uint64_t>& ms_legal_pmask, py::array_t<uint64_t>& ms_legal_fmask, py::array_t<int32_t>& ms_fleet_tgt, int ms_max_cands) {
+                auto data_ptr = data_loader.getSharedData()->getDataPtr();
+                data_ptr->features_ = static_cast<float*>(features.request().ptr);
+                data_ptr->action_features_ = static_cast<float*>(action_features.request().ptr);
+                data_ptr->policy_ = static_cast<float*>(policy.request().ptr);
+                data_ptr->value_ = static_cast<float*>(value.request().ptr);
+                data_ptr->reward_ = static_cast<float*>(reward.request().ptr);
+                data_ptr->loss_scale_ = static_cast<float*>(loss_scale.request().ptr);
+                data_ptr->sampled_index_ = static_cast<int*>(sampled_index.request().ptr);
+                data_ptr->pct_pair_idx_ = nullptr;
+                data_ptr->pct_pair_weight_ = nullptr;
+                data_ptr->pct_target_ = nullptr;
+                data_ptr->pct_max_pairs_ = 0;
+                data_ptr->aux_own_ = nullptr;
+                data_ptr->aux_prod_share_ = nullptr;
+                data_ptr->ms_cand_tgt_ = static_cast<int32_t*>(ms_cand_tgt.request().ptr);
+                data_ptr->ms_cand_pct_ = static_cast<int32_t*>(ms_cand_pct.request().ptr);
+                data_ptr->ms_cand_pmask_ = static_cast<uint64_t*>(ms_cand_pmask.request().ptr);
+                data_ptr->ms_cand_fmask_ = static_cast<uint64_t*>(ms_cand_fmask.request().ptr);
+                data_ptr->ms_cand_weight_ = static_cast<float*>(ms_cand_weight.request().ptr);
+                data_ptr->ms_legal_pmask_ = static_cast<uint64_t*>(ms_legal_pmask.request().ptr);
+                data_ptr->ms_legal_fmask_ = static_cast<uint64_t*>(ms_legal_fmask.request().ptr);
+                data_ptr->ms_fleet_tgt_ = static_cast<int32_t*>(ms_fleet_tgt.request().ptr);
+                data_ptr->ms_max_cands_ = ms_max_cands;
+                data_loader.startSampleData();
+            })
+        .def(
+            "start_sample_data_ms_aux", [](learner::DataLoader& data_loader, py::array_t<float>& features, py::array_t<float>& action_features, py::array_t<float>& policy, py::array_t<float>& value, py::array_t<float>& reward, py::array_t<float>& loss_scale, py::array_t<int>& sampled_index, py::array_t<int32_t>& ms_cand_tgt, py::array_t<int32_t>& ms_cand_pct, py::array_t<uint64_t>& ms_cand_pmask, py::array_t<uint64_t>& ms_cand_fmask, py::array_t<float>& ms_cand_weight, py::array_t<uint64_t>& ms_legal_pmask, py::array_t<uint64_t>& ms_legal_fmask, py::array_t<int32_t>& ms_fleet_tgt, int ms_max_cands, py::array_t<int8_t>& aux_own, py::array_t<float>& aux_prod_share) {
+                auto data_ptr = data_loader.getSharedData()->getDataPtr();
+                data_ptr->features_ = static_cast<float*>(features.request().ptr);
+                data_ptr->action_features_ = static_cast<float*>(action_features.request().ptr);
+                data_ptr->policy_ = static_cast<float*>(policy.request().ptr);
+                data_ptr->value_ = static_cast<float*>(value.request().ptr);
+                data_ptr->reward_ = static_cast<float*>(reward.request().ptr);
+                data_ptr->loss_scale_ = static_cast<float*>(loss_scale.request().ptr);
+                data_ptr->sampled_index_ = static_cast<int*>(sampled_index.request().ptr);
+                data_ptr->pct_pair_idx_ = nullptr;
+                data_ptr->pct_pair_weight_ = nullptr;
+                data_ptr->pct_target_ = nullptr;
+                data_ptr->pct_max_pairs_ = 0;
+                data_ptr->aux_own_ = static_cast<int8_t*>(aux_own.request().ptr);
+                data_ptr->aux_prod_share_ = static_cast<float*>(aux_prod_share.request().ptr);
+                data_ptr->ms_cand_tgt_ = static_cast<int32_t*>(ms_cand_tgt.request().ptr);
+                data_ptr->ms_cand_pct_ = static_cast<int32_t*>(ms_cand_pct.request().ptr);
+                data_ptr->ms_cand_pmask_ = static_cast<uint64_t*>(ms_cand_pmask.request().ptr);
+                data_ptr->ms_cand_fmask_ = static_cast<uint64_t*>(ms_cand_fmask.request().ptr);
+                data_ptr->ms_cand_weight_ = static_cast<float*>(ms_cand_weight.request().ptr);
+                data_ptr->ms_legal_pmask_ = static_cast<uint64_t*>(ms_legal_pmask.request().ptr);
+                data_ptr->ms_legal_fmask_ = static_cast<uint64_t*>(ms_legal_fmask.request().ptr);
+                data_ptr->ms_fleet_tgt_ = static_cast<int32_t*>(ms_fleet_tgt.request().ptr);
+                data_ptr->ms_max_cands_ = ms_max_cands;
                 data_loader.startSampleData();
             })
         .def(
@@ -407,6 +479,8 @@ PYBIND11_MODULE(minizero_py, m)
                 data_ptr->pct_max_pairs_ = 0;
                 data_ptr->aux_own_ = nullptr;
                 data_ptr->aux_prod_share_ = nullptr;
+                data_ptr->ms_cand_tgt_ = nullptr;
+                data_ptr->ms_max_cands_ = 0;
                 py::gil_scoped_release release;
                 data_loader.sampleData();
             })
@@ -436,6 +510,8 @@ PYBIND11_MODULE(minizero_py, m)
                 data_ptr->pct_max_pairs_ = pct_max_pairs;
                 data_ptr->aux_own_ = nullptr;
                 data_ptr->aux_prod_share_ = nullptr;
+                data_ptr->ms_cand_tgt_ = nullptr;
+                data_ptr->ms_max_cands_ = 0;
                 py::gil_scoped_release release;
                 data_loader.sampleData();
             })
@@ -467,6 +543,96 @@ PYBIND11_MODULE(minizero_py, m)
                 data_ptr->pct_max_pairs_ = pct_max_pairs;
                 data_ptr->aux_own_ = static_cast<int8_t*>(aux_own_buf.ptr);
                 data_ptr->aux_prod_share_ = static_cast<float*>(aux_prod_buf.ptr);
+                data_ptr->ms_cand_tgt_ = nullptr;
+                data_ptr->ms_max_cands_ = 0;
+                py::gil_scoped_release release;
+                data_loader.sampleData();
+            })
+        .def(
+            "sample_data_ms", [](learner::DataLoader& data_loader, py::array_t<float>& features, py::array_t<float>& action_features, py::array_t<float>& policy, py::array_t<float>& value, py::array_t<float>& reward, py::array_t<float>& loss_scale, py::array_t<int>& sampled_index, py::array_t<int32_t>& ms_cand_tgt, py::array_t<int32_t>& ms_cand_pct, py::array_t<uint64_t>& ms_cand_pmask, py::array_t<uint64_t>& ms_cand_fmask, py::array_t<float>& ms_cand_weight, py::array_t<uint64_t>& ms_legal_pmask, py::array_t<uint64_t>& ms_legal_fmask, py::array_t<int32_t>& ms_fleet_tgt, int ms_max_cands) {
+                auto features_buf = features.request();
+                auto action_features_buf = action_features.request();
+                auto policy_buf = policy.request();
+                auto value_buf = value.request();
+                auto reward_buf = reward.request();
+                auto loss_scale_buf = loss_scale.request();
+                auto sampled_index_buf = sampled_index.request();
+                auto ms_tgt_buf = ms_cand_tgt.request();
+                auto ms_pct_buf = ms_cand_pct.request();
+                auto ms_pm_buf = ms_cand_pmask.request();
+                auto ms_fm_buf = ms_cand_fmask.request();
+                auto ms_w_buf = ms_cand_weight.request();
+                auto ms_lp_buf = ms_legal_pmask.request();
+                auto ms_lf_buf = ms_legal_fmask.request();
+                auto ms_ft_buf = ms_fleet_tgt.request();
+                auto data_ptr = data_loader.getSharedData()->getDataPtr();
+                data_ptr->features_ = static_cast<float*>(features_buf.ptr);
+                data_ptr->action_features_ = static_cast<float*>(action_features_buf.ptr);
+                data_ptr->policy_ = static_cast<float*>(policy_buf.ptr);
+                data_ptr->value_ = static_cast<float*>(value_buf.ptr);
+                data_ptr->reward_ = static_cast<float*>(reward_buf.ptr);
+                data_ptr->loss_scale_ = static_cast<float*>(loss_scale_buf.ptr);
+                data_ptr->sampled_index_ = static_cast<int*>(sampled_index_buf.ptr);
+                data_ptr->pct_pair_idx_ = nullptr;
+                data_ptr->pct_pair_weight_ = nullptr;
+                data_ptr->pct_target_ = nullptr;
+                data_ptr->pct_max_pairs_ = 0;
+                data_ptr->aux_own_ = nullptr;
+                data_ptr->aux_prod_share_ = nullptr;
+                data_ptr->ms_cand_tgt_ = static_cast<int32_t*>(ms_tgt_buf.ptr);
+                data_ptr->ms_cand_pct_ = static_cast<int32_t*>(ms_pct_buf.ptr);
+                data_ptr->ms_cand_pmask_ = static_cast<uint64_t*>(ms_pm_buf.ptr);
+                data_ptr->ms_cand_fmask_ = static_cast<uint64_t*>(ms_fm_buf.ptr);
+                data_ptr->ms_cand_weight_ = static_cast<float*>(ms_w_buf.ptr);
+                data_ptr->ms_legal_pmask_ = static_cast<uint64_t*>(ms_lp_buf.ptr);
+                data_ptr->ms_legal_fmask_ = static_cast<uint64_t*>(ms_lf_buf.ptr);
+                data_ptr->ms_fleet_tgt_ = static_cast<int32_t*>(ms_ft_buf.ptr);
+                data_ptr->ms_max_cands_ = ms_max_cands;
+                py::gil_scoped_release release;
+                data_loader.sampleData();
+            })
+        .def(
+            "sample_data_ms_aux", [](learner::DataLoader& data_loader, py::array_t<float>& features, py::array_t<float>& action_features, py::array_t<float>& policy, py::array_t<float>& value, py::array_t<float>& reward, py::array_t<float>& loss_scale, py::array_t<int>& sampled_index, py::array_t<int32_t>& ms_cand_tgt, py::array_t<int32_t>& ms_cand_pct, py::array_t<uint64_t>& ms_cand_pmask, py::array_t<uint64_t>& ms_cand_fmask, py::array_t<float>& ms_cand_weight, py::array_t<uint64_t>& ms_legal_pmask, py::array_t<uint64_t>& ms_legal_fmask, py::array_t<int32_t>& ms_fleet_tgt, int ms_max_cands, py::array_t<int8_t>& aux_own, py::array_t<float>& aux_prod_share) {
+                auto features_buf = features.request();
+                auto action_features_buf = action_features.request();
+                auto policy_buf = policy.request();
+                auto value_buf = value.request();
+                auto reward_buf = reward.request();
+                auto loss_scale_buf = loss_scale.request();
+                auto sampled_index_buf = sampled_index.request();
+                auto ms_tgt_buf = ms_cand_tgt.request();
+                auto ms_pct_buf = ms_cand_pct.request();
+                auto ms_pm_buf = ms_cand_pmask.request();
+                auto ms_fm_buf = ms_cand_fmask.request();
+                auto ms_w_buf = ms_cand_weight.request();
+                auto ms_lp_buf = ms_legal_pmask.request();
+                auto ms_lf_buf = ms_legal_fmask.request();
+                auto ms_ft_buf = ms_fleet_tgt.request();
+                auto aux_own_buf = aux_own.request();
+                auto aux_prod_buf = aux_prod_share.request();
+                auto data_ptr = data_loader.getSharedData()->getDataPtr();
+                data_ptr->features_ = static_cast<float*>(features_buf.ptr);
+                data_ptr->action_features_ = static_cast<float*>(action_features_buf.ptr);
+                data_ptr->policy_ = static_cast<float*>(policy_buf.ptr);
+                data_ptr->value_ = static_cast<float*>(value_buf.ptr);
+                data_ptr->reward_ = static_cast<float*>(reward_buf.ptr);
+                data_ptr->loss_scale_ = static_cast<float*>(loss_scale_buf.ptr);
+                data_ptr->sampled_index_ = static_cast<int*>(sampled_index_buf.ptr);
+                data_ptr->pct_pair_idx_ = nullptr;
+                data_ptr->pct_pair_weight_ = nullptr;
+                data_ptr->pct_target_ = nullptr;
+                data_ptr->pct_max_pairs_ = 0;
+                data_ptr->aux_own_ = static_cast<int8_t*>(aux_own_buf.ptr);
+                data_ptr->aux_prod_share_ = static_cast<float*>(aux_prod_buf.ptr);
+                data_ptr->ms_cand_tgt_ = static_cast<int32_t*>(ms_tgt_buf.ptr);
+                data_ptr->ms_cand_pct_ = static_cast<int32_t*>(ms_pct_buf.ptr);
+                data_ptr->ms_cand_pmask_ = static_cast<uint64_t*>(ms_pm_buf.ptr);
+                data_ptr->ms_cand_fmask_ = static_cast<uint64_t*>(ms_fm_buf.ptr);
+                data_ptr->ms_cand_weight_ = static_cast<float*>(ms_w_buf.ptr);
+                data_ptr->ms_legal_pmask_ = static_cast<uint64_t*>(ms_lp_buf.ptr);
+                data_ptr->ms_legal_fmask_ = static_cast<uint64_t*>(ms_lf_buf.ptr);
+                data_ptr->ms_fleet_tgt_ = static_cast<int32_t*>(ms_ft_buf.ptr);
+                data_ptr->ms_max_cands_ = ms_max_cands;
                 py::gil_scoped_release release;
                 data_loader.sampleData();
             });

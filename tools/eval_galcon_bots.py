@@ -177,10 +177,12 @@ def action_id_to_token(act_id: int, spec: ArenaSimSpec) -> str:
 
 
 def token_to_action_id(tok: str, spec: ArenaSimSpec) -> int:
-    """Parse a console token ('PASS', 'S...', 'R...', 'PS...', 'PR...', or int) into spec's action_id."""
+    """Parse a console token ('PASS', 'S...', 'R...', 'PS...', 'PR...', 'MS...', or int) into spec's action_id."""
     s = tok.strip()
     if s.upper() == "PASS" or s == "0":
         return 0
+    if len(s) >= 4 and s[:2].upper() == "MS":
+        return -1
     if len(s) >= 4 and s[0] in ("P", "p") and s[1] in ("S", "s", "R", "r") and "->" in s:
         is_redir = s[1] in ("R", "r")
         src_s, dst_rest = s[2:].split("->", 1)
@@ -707,6 +709,71 @@ class MiniZeroPolicyPlayer:
         best_a = max(legal, key=lambda a: float(logits[a]))
         return int(best_a)
 
+    def pick_token(self, env: mz_py.Environment, sim_spec: ArenaSimSpec) -> str:
+        if hasattr(env, "is_multiselect") and env.is_multiselect():
+            legal_targets = env.legal_pair_actions()
+            if len(legal_targets) <= 1:
+                return "PASS"
+            feat = torch.from_numpy(np.array(env.features(0), dtype=np.float32)).unsqueeze(0).to(self.device)
+            with torch.no_grad():
+                out = self.net(feat)
+                tgt_logits = out["policy_logit"][0].cpu().numpy()
+                best_tid = max(legal_targets, key=lambda tid: float(tgt_logits[tid]))
+                if best_tid == 0:
+                    return "PASS"
+                t = best_tid - 1
+                legal_pm, legal_fm = env.legal_multiselect_masks(t)
+                ms_feat = out["ms_feat"]
+                p_max = env.max_planets()
+                f_side = env.max_fleets_per_side()
+                tgt_t = torch.tensor([[t]], dtype=torch.long, device=self.device)
+                sel_logits = self.net.score_multiselect_sel(ms_feat, tgt_t, p_max, f_side)[0, 0].cpu().numpy()
+                pmask = 0
+                fmask = 0
+                best_l = -1e30
+                best_is_f = False
+                best_idx = -1
+                for i in range(min(p_max, 64)):
+                    if (legal_pm & (1 << i)) == 0:
+                        continue
+                    v = float(sel_logits[i])
+                    if v > 0.0:
+                        pmask |= (1 << i)
+                    if v > best_l:
+                        best_l = v
+                        best_is_f = False
+                        best_idx = i
+                for s in range(min(f_side, 64)):
+                    if (legal_fm & (1 << s)) == 0:
+                        continue
+                    v = float(sel_logits[p_max + s])
+                    if v > 0.0:
+                        fmask |= (1 << s)
+                    if v > best_l:
+                        best_l = v
+                        best_is_f = True
+                        best_idx = s
+                if pmask == 0 and fmask == 0 and best_idx >= 0:
+                    if best_is_f:
+                        fmask |= (1 << best_idx)
+                    else:
+                        pmask |= (1 << best_idx)
+                num_pcts = env.num_send_pcts()
+                pct_idx = 0
+                if pmask != 0 and num_pcts > 1:
+                    min_pct = env.min_legal_pct_for_planet_mask(pmask)
+                    pm_bits = np.array([[[1.0 if (pmask & (1 << i)) else 0.0 for i in range(p_max)]]], dtype=np.float32)
+                    pm_t = torch.from_numpy(pm_bits).to(self.device)
+                    pct_logits = self.net.score_multiselect_pct(ms_feat, tgt_t, pm_t)[0, 0].cpu().numpy()
+                    pct_idx = min_pct + int(np.argmax(pct_logits[min_pct:num_pcts]))
+                pct_int = (
+                    int(round(sim_spec.send_ratio * 100.0))
+                    if num_pcts <= 1
+                    else int(round((pct_idx + 1) * 100.0 / float(num_pcts)))
+                )
+                return f"MS{t}_{pct_int}_{pmask:x}_{fmask:x}"
+        return action_id_to_token(self.pick_action(env), sim_spec)
+
 
 def evaluate(
     model_pt: Path,
@@ -752,7 +819,7 @@ def evaluate(
                             else:
                                 assert policy_player is not None
                                 env.set_turn(mz_player)
-                                mz_tok = action_id_to_token(policy_player.pick_action(env), sim_spec)
+                                mz_tok = policy_player.pick_token(env, sim_spec)
                             opp_player = 2 if mz_player == 1 else 1
                             opp_toks = _bot_pick_native_tokens(bot, opp_name, env, opp_player, rng, sim_spec=sim_spec)
                             mz_toks = [] if (not mz_tok or mz_tok.upper() == "PASS" or mz_tok == "0") else [mz_tok]

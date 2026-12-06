@@ -2,7 +2,10 @@
 #include <algorithm>
 #include <limits>
 #include <memory>
+#include <string>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace minizero::actor {
 
@@ -35,6 +38,33 @@ std::string GumbelZero::getMCTSPolicy(const std::shared_ptr<MCTS>& mcts) const
                                        : value_pi;
 
     // calculate completed Q-values
+#if GALCON
+    if (config::env_galcon_enable_multiselect) {
+        std::vector<std::pair<std::string, float>> new_logits;
+        new_logits.reserve(static_cast<size_t>(mcts->getRootNode()->getNumChildren()));
+        float max_logit = -std::numeric_limits<float>::max();
+        float max_child_count = 0;
+        for (int i = 0; i < mcts->getRootNode()->getNumChildren(); ++i) { max_child_count = fmax(max_child_count, mcts->getRootNode()->getChild(i)->getCount()); }
+        for (int i = 0; i < mcts->getRootNode()->getNumChildren(); ++i) {
+            MCTSNode* child = mcts->getRootNode()->getChild(i);
+            float value = (child->getCount() == 0 ? non_visited_node_value : child->getNormalizedMean(mcts->getTreeValueBound(), discount));
+            float logit_without_noise = child->getPolicyLogit() - child->getPolicyNoise();
+            float score = logit_without_noise + (config::actor_gumbel_sigma_visit_c + max_child_count) * config::actor_gumbel_sigma_scale_c * value;
+            new_logits.emplace_back(child->getAction().toConsoleString(), score);
+            max_logit = fmax(max_logit, score);
+        }
+
+        std::ostringstream oss;
+        for (auto& logit : new_logits) {
+            logit.second = logit.second - max_logit;
+            if (logit.second < -38)
+                continue;
+            oss << (oss.str().empty() ? "" : ",")
+                << logit.first << ":" << exp(logit.second);
+        }
+        return oss.str();
+    }
+#endif
     std::unordered_map<int, float> new_logits;
     float max_logit = -std::numeric_limits<float>::max();
     float max_child_count = 0;

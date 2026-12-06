@@ -21,6 +21,7 @@ struct AlphaZeroBatchBuffers {
     torch::Tensor policy;
     torch::Tensor policy_logits;
     torch::Tensor pct_feat;
+    torch::Tensor ms_feat;
 };
 
 class AlphaZeroNetworkOutput : public NetworkOutput {
@@ -29,6 +30,7 @@ public:
     FloatView policy_;
     FloatView policy_logits_;
     FloatView pct_feat_;
+    FloatView ms_feat_;
     std::shared_ptr<AlphaZeroBatchBuffers> batch_buffers_;
 
     AlphaZeroNetworkOutput(int policy_size)
@@ -44,11 +46,13 @@ public:
                            FloatView policy,
                            FloatView policy_logits,
                            std::shared_ptr<AlphaZeroBatchBuffers> batch_buffers,
-                           FloatView pct_feat = FloatView())
+                           FloatView pct_feat = FloatView(),
+                           FloatView ms_feat = FloatView())
         : value_(value),
           policy_(policy),
           policy_logits_(policy_logits),
           pct_feat_(pct_feat),
+          ms_feat_(ms_feat),
           batch_buffers_(std::move(batch_buffers))
     {
     }
@@ -119,6 +123,9 @@ public:
         pct_feat_channels_ = 0;
         pct_hidden_dim_ = 0;
         pct_is_entity_ = false;
+        is_multiselect_ = false;
+        ms_d_model_ = 0;
+        ms_hidden_dim_ = 0;
         has_forward_with_counts_ = false;
         entity_max_planets_ = 0;
         entity_max_fleets_per_side_ = 0;
@@ -146,6 +153,22 @@ public:
         pct_edge_w_.clear();
         pct_out_w_.clear();
         pct_out_b_.clear();
+        is_multiselect_ = false;
+        ms_d_model_ = 0;
+        ms_hidden_dim_ = 0;
+        ms_sel_own_w_.clear();
+        ms_sel_tgt_w_.clear();
+        ms_sel_tgt_b_.clear();
+        ms_sel_prod_w_.clear();
+        ms_sel_extra_w_.clear();
+        ms_sel_out_w_.clear();
+        ms_sel_out_b_.clear();
+        ms_pct_glob_w_.clear();
+        ms_pct_tgt_w_.clear();
+        ms_pct_tgt_b_.clear();
+        ms_pct_sel_w_.clear();
+        ms_pct_out_w_.clear();
+        ms_pct_out_b_.clear();
         has_forward_with_counts_ = false;
         entity_max_planets_ = 0;
         entity_max_fleets_per_side_ = 0;
@@ -163,17 +186,41 @@ public:
             }
         }
 
+        auto copy_vec = [](const torch::Tensor& t, std::vector<float>& dst) {
+            torch::Tensor c = t.to(at::kCPU).to(torch::kFloat32).contiguous();
+            dst.assign(c.data_ptr<float>(), c.data_ptr<float>() + c.numel());
+        };
+
+        if (network_.find_method("is_multiselect")) {
+            std::vector<torch::jit::IValue> dummy_ms;
+            is_multiselect_ = network_.get_method("is_multiselect")(dummy_ms).toBool();
+        }
+
         if (network_.find_method("get_num_send_pcts")) {
             std::vector<torch::jit::IValue> dummy;
             num_send_pcts_ = std::max(1, static_cast<int>(network_.get_method("get_num_send_pcts")(dummy).toInt()));
             if (network_.find_method("get_pair_action_size")) {
                 pair_action_size_ = static_cast<int>(network_.get_method("get_pair_action_size")(dummy).toInt());
             }
-            if (num_send_pcts_ > 1) {
-                auto copy_vec = [](const torch::Tensor& t, std::vector<float>& dst) {
-                    torch::Tensor c = t.to(at::kCPU).to(torch::kFloat32).contiguous();
-                    dst.assign(c.data_ptr<float>(), c.data_ptr<float>() + c.numel());
-                };
+            if (is_multiselect_) {
+                auto wdict = network_.get_method("get_multiselect_head_weights")(dummy).toGenericDict();
+                torch::Tensor sel_own_w = wdict.at("sel_own_w").toTensor();
+                ms_hidden_dim_ = static_cast<int>(sel_own_w.size(0));
+                ms_d_model_ = static_cast<int>(sel_own_w.size(1));
+                copy_vec(sel_own_w, ms_sel_own_w_);
+                copy_vec(wdict.at("sel_tgt_w").toTensor(), ms_sel_tgt_w_);
+                copy_vec(wdict.at("sel_tgt_b").toTensor(), ms_sel_tgt_b_);
+                copy_vec(wdict.at("sel_prod_w").toTensor(), ms_sel_prod_w_);
+                copy_vec(wdict.at("sel_extra_w").toTensor(), ms_sel_extra_w_);
+                copy_vec(wdict.at("sel_out_w").toTensor(), ms_sel_out_w_);
+                copy_vec(wdict.at("sel_out_b").toTensor(), ms_sel_out_b_);
+                copy_vec(wdict.at("pct_glob_w").toTensor(), ms_pct_glob_w_);
+                copy_vec(wdict.at("pct_tgt_w").toTensor(), ms_pct_tgt_w_);
+                copy_vec(wdict.at("pct_tgt_b").toTensor(), ms_pct_tgt_b_);
+                copy_vec(wdict.at("pct_sel_w").toTensor(), ms_pct_sel_w_);
+                copy_vec(wdict.at("pct_out_w").toTensor(), ms_pct_out_w_);
+                copy_vec(wdict.at("pct_out_b").toTensor(), ms_pct_out_b_);
+            } else if (num_send_pcts_ > 1) {
                 auto wdict = network_.get_method("get_pct_head_weights")(dummy).toGenericDict();
                 torch::Tensor src_w = wdict.at("src_w").toTensor();
                 pct_hidden_dim_ = static_cast<int>(src_w.size(0));
@@ -196,11 +243,136 @@ public:
         clear();
     }
 
-    inline bool hasPctHead() const { return num_send_pcts_ > 1; }
+    inline bool hasPctHead() const { return !is_multiselect_ && num_send_pcts_ > 1; }
+    inline bool isMultiselect() const { return is_multiselect_; }
     inline int getNumSendPcts() const { return num_send_pcts_; }
-    inline int getPairActionSize() const { return (num_send_pcts_ > 1) ? pair_action_size_ : getActionSize(); }
+    inline int getPairActionSize() const { return (is_multiselect_ || num_send_pcts_ > 1) ? pair_action_size_ : getActionSize(); }
     inline int getPctFeatChannels() const { return pct_feat_channels_; }
     inline int getPctHiddenDim() const { return pct_hidden_dim_; }
+    inline int getEntityMaxPlanets() const { return entity_max_planets_; }
+    inline int getEntityMaxFleetsPerSide() const { return entity_max_fleets_per_side_; }
+
+    void evalMultiselectSelLogits(FloatView ms_feat,
+                                  int target_idx,
+                                  uint64_t legal_pmask,
+                                  uint64_t legal_fmask,
+                                  std::vector<float>& out_p_logits,
+                                  std::vector<float>& out_f_logits) const
+    {
+        const int d = ms_d_model_;
+        const int h_dim = ms_hidden_dim_;
+        const int stride = d + 4;
+        const int p_max = entity_max_planets_;
+        const int f_side = entity_max_fleets_per_side_;
+        assert(d <= 256 && h_dim <= 256);
+        assert(target_idx >= 0 && target_idx < p_max);
+
+        out_p_logits.assign(static_cast<size_t>(p_max), 0.0f);
+        out_f_logits.assign(static_cast<size_t>(f_side), 0.0f);
+
+        const float* base = ms_feat.data();
+        const float* t_row = base + static_cast<size_t>(1 + target_idx) * static_cast<size_t>(stride);
+        const float tx = t_row[d + 1];
+        const float ty = t_row[d + 2];
+        const float tr = t_row[d + 3];
+
+        float tgt_proj[256];
+        for (int h = 0; h < h_dim; ++h) {
+            const float* tw = ms_sel_tgt_w_.data() + static_cast<size_t>(h) * static_cast<size_t>(d);
+            float acc = ms_sel_tgt_b_[static_cast<size_t>(h)];
+            for (int c = 0; c < d; ++c) { acc += tw[c] * t_row[c]; }
+            tgt_proj[h] = acc;
+        }
+
+        auto score_entity = [&](const float* e_row, float is_fleet) -> float {
+            const float dx = e_row[d + 1] - tx;
+            const float dy = e_row[d + 2] - ty;
+            const float dist = std::sqrt(dx * dx + dy * dy + 1e-12f);
+            const float flight = std::max(0.0f, 4.0f * dist - e_row[d + 3] - tr);
+            const float log_eta = std::log1p(flight) / 3.0f;
+            const float inv_eta = 1.0f / (1.0f + 0.5f * flight);
+
+            float out_val = ms_sel_out_b_[0];
+            for (int h = 0; h < h_dim; ++h) {
+                const float* ow = ms_sel_own_w_.data() + static_cast<size_t>(h) * static_cast<size_t>(d);
+                const float* pw = ms_sel_prod_w_.data() + static_cast<size_t>(h) * static_cast<size_t>(d);
+                const float* ew = ms_sel_extra_w_.data() + static_cast<size_t>(h) * 4;
+                float acc = tgt_proj[h] + ew[0] * dist + ew[1] * log_eta + ew[2] * inv_eta + ew[3] * is_fleet;
+                for (int c = 0; c < d; ++c) {
+                    const float he = e_row[c];
+                    acc += ow[c] * he + pw[c] * (he * t_row[c]);
+                }
+                if (acc > 0.0f) { out_val += ms_sel_out_w_[static_cast<size_t>(h)] * acc; }
+            }
+            return out_val;
+        };
+
+        const int p_limit = std::min(p_max, 64);
+        for (int i = 0; i < p_limit; ++i) {
+            if ((legal_pmask & (1ULL << static_cast<unsigned>(i))) == 0ULL) { continue; }
+            const float* e_row = base + static_cast<size_t>(1 + i) * static_cast<size_t>(stride);
+            out_p_logits[static_cast<size_t>(i)] = score_entity(e_row, 0.0f);
+        }
+        const int f_limit = std::min(f_side, 64);
+        for (int s = 0; s < f_limit; ++s) {
+            if ((legal_fmask & (1ULL << static_cast<unsigned>(s))) == 0ULL) { continue; }
+            const float* e_row = base + static_cast<size_t>(1 + p_max + s) * static_cast<size_t>(stride);
+            out_f_logits[static_cast<size_t>(s)] = score_entity(e_row, 1.0f);
+        }
+    }
+
+    void evalMultiselectPctLogits(FloatView ms_feat,
+                                  int target_idx,
+                                  uint64_t planet_mask,
+                                  std::vector<float>& out_logits) const
+    {
+        const int d = ms_d_model_;
+        const int h_dim = ms_hidden_dim_;
+        const int stride = d + 4;
+        const int p_max = entity_max_planets_;
+        const int num_pcts = num_send_pcts_;
+        assert(d <= 256 && h_dim <= 256);
+        assert(target_idx >= 0 && target_idx < p_max);
+
+        const float* base = ms_feat.data();
+        const float* g_row = base;
+        const float* t_row = base + static_cast<size_t>(1 + target_idx) * static_cast<size_t>(stride);
+
+        float h_sel[256];
+        for (int c = 0; c < d; ++c) { h_sel[c] = 0.0f; }
+        int cnt = 0;
+        const int p_limit = std::min(p_max, 64);
+        for (int i = 0; i < p_limit; ++i) {
+            if ((planet_mask & (1ULL << static_cast<unsigned>(i))) == 0ULL) { continue; }
+            const float* p_row = base + static_cast<size_t>(1 + i) * static_cast<size_t>(stride);
+            for (int c = 0; c < d; ++c) { h_sel[c] += p_row[c]; }
+            ++cnt;
+        }
+        if (cnt > 1) {
+            const float inv = 1.0f / static_cast<float>(cnt);
+            for (int c = 0; c < d; ++c) { h_sel[c] *= inv; }
+        }
+
+        float hidden[256];
+        for (int h = 0; h < h_dim; ++h) {
+            const float* gw = ms_pct_glob_w_.data() + static_cast<size_t>(h) * static_cast<size_t>(d);
+            const float* tw = ms_pct_tgt_w_.data() + static_cast<size_t>(h) * static_cast<size_t>(d);
+            const float* sw = ms_pct_sel_w_.data() + static_cast<size_t>(h) * static_cast<size_t>(d);
+            float acc = ms_pct_tgt_b_[static_cast<size_t>(h)];
+            for (int c = 0; c < d; ++c) {
+                acc += gw[c] * g_row[c] + tw[c] * t_row[c] + sw[c] * h_sel[c];
+            }
+            hidden[h] = (acc > 0.0f) ? acc : 0.0f;
+        }
+
+        out_logits.resize(static_cast<size_t>(num_pcts));
+        for (int p = 0; p < num_pcts; ++p) {
+            const float* ow = ms_pct_out_w_.data() + static_cast<size_t>(p) * static_cast<size_t>(h_dim);
+            float acc = ms_pct_out_b_[static_cast<size_t>(p)];
+            for (int h = 0; h < h_dim; ++h) { acc += ow[h] * hidden[h]; }
+            out_logits[static_cast<size_t>(p)] = acc;
+        }
+    }
 
     void computePctGlobalProj(FloatView pct_feat, std::vector<float>& out_glob_proj) const
     {
@@ -456,6 +628,16 @@ public:
             pct_feat_ptr = buffers->pct_feat.data_ptr<float>();
         }
 
+        const float* ms_feat_ptr = nullptr;
+        size_t ms_feat_stride = 0;
+        if (isMultiselect()) {
+            buffers->ms_feat = forward_result.at("ms_feat").toTensor().to(torch::kFloat32).to(at::kCPU).contiguous();
+            const int ms_tokens = 1 + entity_max_planets_ + entity_max_fleets_per_side_;
+            ms_feat_stride = static_cast<size_t>(ms_tokens) * static_cast<size_t>(ms_d_model_ + 4);
+            assert(buffers->ms_feat.numel() == static_cast<int64_t>(batch_size_) * static_cast<int64_t>(ms_feat_stride));
+            ms_feat_ptr = buffers->ms_feat.data_ptr<float>();
+        }
+
         const int discrete_value_size = getDiscreteValueSize();
         const float* policy_ptr = need_policy ? buffers->policy.data_ptr<float>() : nullptr;
         const float* logits_ptr = buffers->policy_logits.data_ptr<float>();
@@ -481,7 +663,10 @@ public:
             FloatView pct_view = pct_feat_ptr
                                      ? FloatView(pct_feat_ptr + static_cast<size_t>(i) * pct_feat_stride, pct_feat_stride)
                                      : FloatView();
-            network_outputs.emplace_back(std::make_shared<AlphaZeroNetworkOutput>(val, policy_view, logits_view, buffers, pct_view));
+            FloatView ms_view = ms_feat_ptr
+                                    ? FloatView(ms_feat_ptr + static_cast<size_t>(i) * ms_feat_stride, ms_feat_stride)
+                                    : FloatView();
+            network_outputs.emplace_back(std::make_shared<AlphaZeroNetworkOutput>(val, policy_view, logits_view, buffers, pct_view, ms_view));
         }
 
         clear();
@@ -505,6 +690,9 @@ protected:
     int pct_feat_channels_;
     int pct_hidden_dim_;
     bool pct_is_entity_;
+    bool is_multiselect_;
+    int ms_d_model_;
+    int ms_hidden_dim_;
     bool has_forward_with_counts_;
     int entity_max_planets_;
     int entity_max_fleets_per_side_;
@@ -516,6 +704,19 @@ protected:
     std::vector<float> pct_edge_w_;
     std::vector<float> pct_out_w_;
     std::vector<float> pct_out_b_;
+    std::vector<float> ms_sel_own_w_;
+    std::vector<float> ms_sel_tgt_w_;
+    std::vector<float> ms_sel_tgt_b_;
+    std::vector<float> ms_sel_prod_w_;
+    std::vector<float> ms_sel_extra_w_;
+    std::vector<float> ms_sel_out_w_;
+    std::vector<float> ms_sel_out_b_;
+    std::vector<float> ms_pct_glob_w_;
+    std::vector<float> ms_pct_tgt_w_;
+    std::vector<float> ms_pct_tgt_b_;
+    std::vector<float> ms_pct_sel_w_;
+    std::vector<float> ms_pct_out_w_;
+    std::vector<float> ms_pct_out_b_;
     std::mutex mutex_;
     std::vector<float> input_buffer_;
     std::vector<torch::Tensor> overflow_inputs_;

@@ -35,6 +35,9 @@ bool actor_use_sampled_actions = false;
 int actor_sampled_action_size = 8;
 bool actor_sampled_with_replacement = true;
 float actor_sampled_root_temperature = 1.0f;
+float actor_multiselect_mask_temp = 1.0f;
+float actor_multiselect_mask_prior_weight = 0.35f;
+float actor_multiselect_pct_prior_weight = 0.35f;
 float actor_resign_threshold = -0.9f;
 
 // zero parameters
@@ -71,6 +74,8 @@ float learner_weight_decay = 0.0001;
 float learner_value_loss_scale = 1.0f;
 float learner_aux_ownership_loss_scale = 0.0f;
 float learner_aux_prod_share_loss_scale = 0.0f;
+float learner_multiselect_sel_loss_scale = 1.0f;
+float learner_multiselect_pct_loss_scale = 0.5f;
 float learner_grad_clip_value = 0.0f;
 int learner_num_thread = 8;
 std::string learner_torch_compile = "";
@@ -86,6 +91,7 @@ std::string nn_block_type = "resnet";
 std::string nn_policy_head_type = "flat";
 int nn_policy_head_embed_dim = 32;
 int nn_pct_head_hidden_dim = 64;
+int nn_multiselect_hidden_dim = 80;
 std::string nn_entity_slice_mode = "legacy";
 bool nn_use_bf16 = false;
 
@@ -112,6 +118,7 @@ float env_galcon_neutral_max_production = 100.0f;
 int env_galcon_fleet_top_k = 3;
 int env_galcon_physics_substeps = 5;
 bool env_galcon_enable_fleet_redirection = false;
+bool env_galcon_enable_multiselect = false;
 bool env_galcon_simultaneous_moves = true;
 int env_galcon_map_seed = -1;
 int env_galcon_landing_buckets = 7;
@@ -172,6 +179,9 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("actor_sampled_action_size", actor_sampled_action_size, "number of action draws K per expanded node when actor_use_sampled_actions is true", "Actor");
     cl.addParameter("actor_sampled_with_replacement", actor_sampled_with_replacement, "true for Hubert et al. i.i.d. draws with replacement and empirical/IS prior; false for without-replacement Gumbel-Top-K", "Actor");
     cl.addParameter("actor_sampled_root_temperature", actor_sampled_root_temperature, "root proposal temperature for sampled actions when exploration noise is enabled (uses exact IS correction)", "Actor");
+    cl.addParameter("actor_multiselect_mask_temp", actor_multiselect_mask_temp, "Bernoulli mask exploration temperature on repeat target samples in multiselect mode", "Actor");
+    cl.addParameter("actor_multiselect_mask_prior_weight", actor_multiselect_mask_prior_weight, "weight on length-normalized Bernoulli mask log-prob in Gumbel multiselect prior", "Actor");
+    cl.addParameter("actor_multiselect_pct_prior_weight", actor_multiselect_pct_prior_weight, "weight on send-percentage log-prob in Gumbel multiselect prior", "Actor");
     cl.addParameter("actor_resign_threshold", actor_resign_threshold, "the threshold determining when to resign in the actor", "Actor");                                       // ref: AG, Sec. Methods
 
     // zero parameters
@@ -208,6 +218,8 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("learner_value_loss_scale", learner_value_loss_scale, "hyperparameter for scaling of the value loss", "Learner");
     cl.addParameter("learner_aux_ownership_loss_scale", learner_aux_ownership_loss_scale, "loss weight for training-only 3s/7s/12s per-planet ownership auxiliary head (0 disables)", "Learner");
     cl.addParameter("learner_aux_prod_share_loss_scale", learner_aux_prod_share_loss_scale, "loss weight for training-only 3s/7s/12s future production share auxiliary head (0 disables)", "Learner");
+    cl.addParameter("learner_multiselect_sel_loss_scale", learner_multiselect_sel_loss_scale, "loss weight for multiselect per-entity Bernoulli mask BCE loss", "Learner");
+    cl.addParameter("learner_multiselect_pct_loss_scale", learner_multiselect_pct_loss_scale, "loss weight for multiselect send-percentage cross-entropy loss", "Learner");
     cl.addParameter("learner_grad_clip_value", learner_grad_clip_value, "global gradient norm clip threshold (0 disables clipping)", "Learner");
     cl.addParameter("learner_num_thread", learner_num_thread, "the number of threads for training", "Learner");
     cl.addParameter("learner_torch_compile", learner_torch_compile, "optional torch.compile mode for OP on CUDA: empty, default, or reduce-overhead", "Learner");
@@ -223,6 +235,7 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("nn_policy_head_type", nn_policy_head_type, "policy head architecture: flat or factored_spatial", "Network");
     cl.addParameter("nn_policy_head_embed_dim", nn_policy_head_embed_dim, "embedding dim for factored_spatial policy head", "Network");
     cl.addParameter("nn_pct_head_hidden_dim", nn_pct_head_hidden_dim, "hidden dim for conditional send-percentage policy head", "Network");
+    cl.addParameter("nn_multiselect_hidden_dim", nn_multiselect_hidden_dim, "hidden dim for multiselect target/selection/pct policy MLPs", "Network");
     cl.addParameter("nn_entity_slice_mode", nn_entity_slice_mode, "entity transformer slicing mode: legacy (GPU->CPU sync), exact (CPU zero-sync), or bucket (CPU zero-sync bucketed shapes)", "Network");
     cl.addParameter("nn_use_bf16", nn_use_bf16, "enable CUDA BF16 autocast for SP inference and OP forward pass (CPU stays FP32)", "Network");
 
@@ -259,6 +272,7 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("env_galcon_fleet_top_k", env_galcon_fleet_top_k, "top-k fleets per cell per side encoded individually", "Environment");
     cl.addParameter("env_galcon_physics_substeps", env_galcon_physics_substeps, "20 Hz physics substeps per tick", "Environment");
     cl.addParameter("env_galcon_enable_fleet_redirection", env_galcon_enable_fleet_redirection, "enable mid-flight fleet redirection actions", "Environment");
+    cl.addParameter("env_galcon_enable_multiselect", env_galcon_enable_multiselect, "enable target-first multi-select composite actions (select subset of friendly planets and fleets -> 1 target per tick)", "Environment");
     cl.addParameter("env_galcon_simultaneous_moves", env_galcon_simultaneous_moves, "enable simultaneous-move 0.25s ticks (both players act on same pre-tick state)", "Environment");
     cl.addParameter("env_galcon_map_seed", env_galcon_map_seed, "fixed map seed (>=0) or -1 for random map per episode", "Environment");
     cl.addParameter("env_galcon_landing_buckets", env_galcon_landing_buckets, "number of landing ETA buckets (10, 7, or 3)", "Environment");

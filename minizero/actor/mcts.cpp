@@ -133,8 +133,14 @@ std::string MCTS::getSearchDistributionString() const
     for (int i = 0; i < root->getNumChildren(); ++i) {
         MCTSNode* child = root->getChild(i);
         if (child->getCount() == 0) { continue; }
-        oss << (oss.str().empty() ? "" : ",")
-            << child->getAction().getActionID() << ":" << child->getCount();
+        oss << (oss.str().empty() ? "" : ",");
+#if GALCON
+        if (config::env_galcon_enable_multiselect) {
+            oss << child->getAction().toConsoleString() << ":" << child->getCount();
+            continue;
+        }
+#endif
+        oss << child->getAction().getActionID() << ":" << child->getCount();
     }
     return oss.str();
 }

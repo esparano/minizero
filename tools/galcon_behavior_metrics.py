@@ -24,7 +24,7 @@ PLAYER_1 = 1
 PLAYER_2 = 2
 
 _SD_RE = re.compile(r"SD\[(\d+)\]")
-_MOVE_RE = re.compile(r";([BW])\[(\d+)\]")
+_MOVE_RE = re.compile(r";([BW])\[([^\]]+)\]")
 
 
 @dataclass(frozen=True)
@@ -652,12 +652,72 @@ def compute_sgf_action0_rate(sgf_path: Path) -> Optional[float]:
     with sgf_path.open("r", encoding="utf-8", errors="ignore") as f:
         for line in f:
             for m in _MOVE_RE.finditer(line):
+                tok = m.group(2).strip()
                 total_moves += 1
-                if m.group(2) == "0":
+                if tok == "0" or tok.upper() == "PASS":
                     action0_moves += 1
     if total_moves == 0:
         return None
     return float(action0_moves / total_moves)
+
+
+def _record_ms_token_in_tracker(tracker: GalconBehaviorTracker, env, player: int, tok: str) -> None:
+    """Record a multiselect token ('MS<tgt>_<pct>_<hex_pm>_<hex_fm>' or 'PASS') in GalconBehaviorTracker."""
+    s = tok.strip()
+    if not s or s == "0" or s.upper() == "PASS":
+        tracker.before_action(env, player, 0)
+        return
+    if len(s) >= 4 and s[:2].upper() == "MS":
+        parts = s[2:].split("_")
+        if len(parts) == 4:
+            try:
+                tgt = int(parts[0])
+                pct_int = int(parts[1])
+                pmask = int(parts[2], 16)
+                fmask = int(parts[3], 16)
+            except ValueError:
+                return
+            tracker._pass_history[player].append(0)
+            planets = env.get_planets()
+            fleets = env.get_fleets()
+            if 0 <= tgt < len(planets):
+                target = planets[tgt]
+                step_count = int(env.step_count())
+                ratio = max(0.01, min(1.0, float(pct_int) / 100.0))
+                for i in range(min(len(planets), 64)):
+                    if (pmask & (1 << i)) == 0 or i == tgt:
+                        continue
+                    src = planets[i]
+                    if int(src["owner"]) != player:
+                        continue
+                    src_ships = float(src["ships"])
+                    ships_to_send = float(math.floor(min(src_ships, src_ships * ratio)))
+                    if ships_to_send >= tracker.cfg.min_send_ships and ships_to_send > 0.0:
+                        tracker._record_applied_action(
+                            player=player,
+                            target=target,
+                            source=src,
+                            ships_sent=ships_to_send,
+                            is_redirect=False,
+                            fleets=fleets,
+                            step_count=step_count,
+                        )
+                if fmask != 0 and tracker.cfg.enable_fleet_redirection:
+                    fr_fleets = [fl for fl in fleets if int(fl["owner"]) == player]
+                    fr_fleets.sort(key=lambda fl: (-float(fl["ships"]), int(fl.get("id", 0))))
+                    for slot in range(min(len(fr_fleets), 64)):
+                        if (fmask & (1 << slot)) == 0:
+                            continue
+                        tracker._record_applied_action(
+                            player=player,
+                            target=target,
+                            source=None,
+                            ships_sent=float(fr_fleets[slot]["ships"]),
+                            is_redirect=True,
+                            fleets=fleets,
+                            step_count=step_count,
+                        )
+            return
 
 
 def analyze_sgf_file(
@@ -681,11 +741,11 @@ def analyze_sgf_file(
 
     total_moves = 0
     action0_moves = 0
-    replayable: List[Tuple[int, List[Tuple[int, int]]]] = []
+    replayable: List[Tuple[int, List[Tuple[int, str]]]] = []
     for ln in lines:
-        moves = [(PLAYER_1 if m.group(1) == "B" else PLAYER_2, int(m.group(2))) for m in _MOVE_RE.finditer(ln)]
+        moves = [(PLAYER_1 if m.group(1) == "B" else PLAYER_2, m.group(2).strip()) for m in _MOVE_RE.finditer(ln)]
         total_moves += len(moves)
-        action0_moves += sum(1 for _, a in moves if a == 0)
+        action0_moves += sum(1 for _, tok in moves if tok == "0" or tok.upper() == "PASS")
         sd_m = _SD_RE.search(ln)
         if sd_m is not None and moves:
             replayable.append((int(sd_m.group(1)), moves))
@@ -707,13 +767,19 @@ def analyze_sgf_file(
     for map_seed, moves in selected:
         env.reset_seed(map_seed)
         tracker.reset(env)
-        for _player_hint, act_id in moves:
+        for _player_hint, tok in moves:
             if env.is_terminal():
                 break
             cur = int(env.turn())
-            tracker.before_action(env, cur, act_id)
-            if not env.act(act_id):
-                break
+            if tok.isdigit():
+                act_id = int(tok)
+                tracker.before_action(env, cur, act_id)
+                if not env.act(act_id):
+                    break
+            else:
+                _record_ms_token_in_tracker(tracker, env, cur, tok)
+                if not env.act_str(cur, tok):
+                    break
             if not (hasattr(env, "has_pending_action") and env.has_pending_action()):
                 tracker.after_step(env)
         _, summary = tracker.finalize(env)

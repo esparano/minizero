@@ -438,6 +438,361 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
 {
     assert(alphazero_network_);
 #if GALCON
+    if (alphazero_network_->isMultiselect()) {
+        const int num_pcts = alphazero_network_->getNumSendPcts();
+        const int p_max = alphazero_network_->getEntityMaxPlanets();
+        const int f_side = alphazero_network_->getEntityMaxFleetsPerSide();
+        const std::vector<int> legal_targets = env_transition.getLegalPairActions();
+        assert(!legal_targets.empty());
+
+        const size_t num_targets = legal_targets.size();
+        std::vector<float> raw_tgt_logits(num_targets);
+        float max_tgt_logit = -std::numeric_limits<float>::infinity();
+        for (size_t i = 0; i < num_targets; ++i) {
+            const float logit = alphazero_output->policy_logits_[legal_targets[i]];
+            raw_tgt_logits[i] = logit;
+            if (logit > max_tgt_logit) { max_tgt_logit = logit; }
+        }
+
+        std::vector<float> log_pi_tgt(num_targets);
+        std::vector<float> pi_tgt(num_targets);
+        double sum_exp_pi = 0.0;
+        for (size_t i = 0; i < num_targets; ++i) { sum_exp_pi += std::exp(static_cast<double>(raw_tgt_logits[i] - max_tgt_logit)); }
+        const double log_z_pi = static_cast<double>(max_tgt_logit) + std::log(sum_exp_pi);
+        for (size_t i = 0; i < num_targets; ++i) {
+            log_pi_tgt[i] = static_cast<float>(static_cast<double>(raw_tgt_logits[i]) - log_z_pi);
+            pi_tgt[i] = std::exp(log_pi_tgt[i]);
+        }
+
+        const bool use_root_temp = is_root && (config::actor_use_gumbel_noise || config::actor_use_dirichlet_noise) && config::actor_sampled_root_temperature > 0.0f && std::abs(config::actor_sampled_root_temperature - 1.0f) > 1e-6f;
+        const double inv_temp = use_root_temp ? (1.0 / static_cast<double>(config::actor_sampled_root_temperature)) : 1.0;
+
+        std::vector<float> log_beta_tgt_storage;
+        std::vector<float> beta_tgt_storage;
+        if (use_root_temp) {
+            log_beta_tgt_storage.resize(num_targets);
+            beta_tgt_storage.resize(num_targets);
+            double max_s = -std::numeric_limits<double>::infinity();
+            for (size_t i = 0; i < num_targets; ++i) { max_s = std::max(max_s, static_cast<double>(raw_tgt_logits[i]) * inv_temp); }
+            double sum_s = 0.0;
+            for (size_t i = 0; i < num_targets; ++i) { sum_s += std::exp(static_cast<double>(raw_tgt_logits[i]) * inv_temp - max_s); }
+            const double log_z_beta = max_s + std::log(sum_s);
+            for (size_t i = 0; i < num_targets; ++i) {
+                log_beta_tgt_storage[i] = static_cast<float>(static_cast<double>(raw_tgt_logits[i]) * inv_temp - log_z_beta);
+                beta_tgt_storage[i] = std::exp(log_beta_tgt_storage[i]);
+            }
+        }
+        const std::vector<float>& log_beta_tgt = use_root_temp ? log_beta_tgt_storage : log_pi_tgt;
+        const std::vector<float>& beta_tgt = use_root_temp ? beta_tgt_storage : pi_tgt;
+
+        struct CachedSel {
+            bool ready = false;
+            int draw_count = 0;
+            uint64_t legal_pmask = 0ULL;
+            uint64_t legal_fmask = 0ULL;
+            int n_legal = 0;
+            std::vector<float> p_logits;
+            std::vector<float> f_logits;
+        };
+        std::vector<CachedSel> sel_cache(num_targets);
+
+        auto ensure_sel = [&](size_t tgt_pos) -> CachedSel& {
+            CachedSel& entry = sel_cache[tgt_pos];
+            if (entry.ready) { return entry; }
+            const int tgt_idx = legal_targets[tgt_pos] - 1;
+            env_transition.getLegalMultiselectMasks(tgt_idx, entry.legal_pmask, entry.legal_fmask);
+            alphazero_network_->evalMultiselectSelLogits(
+                alphazero_output->ms_feat_, tgt_idx, entry.legal_pmask, entry.legal_fmask,
+                entry.p_logits, entry.f_logits);
+            int cnt = 0;
+            const int p_lim = std::min(p_max, 64);
+            for (int i = 0; i < p_lim; ++i) {
+                if (entry.legal_pmask & (1ULL << static_cast<unsigned>(i))) { ++cnt; }
+            }
+            const int f_lim = std::min(f_side, 64);
+            for (int s = 0; s < f_lim; ++s) {
+                if (entry.legal_fmask & (1ULL << static_cast<unsigned>(s))) { ++cnt; }
+            }
+            entry.n_legal = std::max(1, cnt);
+            entry.ready = true;
+            return entry;
+        };
+
+        auto log_sigmoid = [](double x) -> double {
+            return (x >= 0.0) ? (-std::log1p(std::exp(-x))) : (x - std::log1p(std::exp(x)));
+        };
+
+        auto compute_mean_bern_logp = [&](const CachedSel& sel, uint64_t pmask, uint64_t fmask) -> double {
+            double sum_lp = 0.0;
+            const int p_lim = std::min(p_max, 64);
+            for (int i = 0; i < p_lim; ++i) {
+                const uint64_t bit = 1ULL << static_cast<unsigned>(i);
+                if ((sel.legal_pmask & bit) == 0ULL) { continue; }
+                const double l = static_cast<double>(sel.p_logits[static_cast<size_t>(i)]);
+                sum_lp += (pmask & bit) ? log_sigmoid(l) : log_sigmoid(-l);
+            }
+            const int f_lim = std::min(f_side, 64);
+            for (int s = 0; s < f_lim; ++s) {
+                const uint64_t bit = 1ULL << static_cast<unsigned>(s);
+                if ((sel.legal_fmask & bit) == 0ULL) { continue; }
+                const double l = static_cast<double>(sel.f_logits[static_cast<size_t>(s)]);
+                sum_lp += (fmask & bit) ? log_sigmoid(l) : log_sigmoid(-l);
+            }
+            return sum_lp / static_cast<double>(sel.n_legal);
+        };
+
+        auto fallback_best_entity = [&](const CachedSel& sel, uint64_t& pmask, uint64_t& fmask) {
+            float best_l = -std::numeric_limits<float>::infinity();
+            bool best_is_fleet = false;
+            int best_idx = -1;
+            const int p_lim = std::min(p_max, 64);
+            for (int i = 0; i < p_lim; ++i) {
+                if ((sel.legal_pmask & (1ULL << static_cast<unsigned>(i))) == 0ULL) { continue; }
+                if (sel.p_logits[static_cast<size_t>(i)] > best_l) {
+                    best_l = sel.p_logits[static_cast<size_t>(i)];
+                    best_is_fleet = false;
+                    best_idx = i;
+                }
+            }
+            const int f_lim = std::min(f_side, 64);
+            for (int s = 0; s < f_lim; ++s) {
+                if ((sel.legal_fmask & (1ULL << static_cast<unsigned>(s))) == 0ULL) { continue; }
+                if (sel.f_logits[static_cast<size_t>(s)] > best_l) {
+                    best_l = sel.f_logits[static_cast<size_t>(s)];
+                    best_is_fleet = true;
+                    best_idx = s;
+                }
+            }
+            if (best_idx >= 0) {
+                if (best_is_fleet) {
+                    fmask |= (1ULL << static_cast<unsigned>(best_idx));
+                } else {
+                    pmask |= (1ULL << static_cast<unsigned>(best_idx));
+                }
+            }
+        };
+
+        std::vector<float> raw_pct;
+        auto pick_pct = [&](int tgt_idx, uint64_t pmask, bool greedy, int& out_pct_idx, double& out_log_pi_pct) {
+            if (pmask == 0ULL || num_pcts <= 1) {
+                out_pct_idx = 0;
+                out_log_pi_pct = 0.0;
+                return;
+            }
+            const int min_pct = env_transition.getMinLegalPctIdxForPlanetMask(pmask);
+            alphazero_network_->evalMultiselectPctLogits(alphazero_output->ms_feat_, tgt_idx, pmask, raw_pct);
+            const int legal_cnt = std::max(1, num_pcts - min_pct);
+            float max_l = -std::numeric_limits<float>::infinity();
+            int best_k = 0;
+            for (int k = 0; k < legal_cnt; ++k) {
+                if (raw_pct[static_cast<size_t>(min_pct + k)] > max_l) {
+                    max_l = raw_pct[static_cast<size_t>(min_pct + k)];
+                    best_k = k;
+                }
+            }
+            double sum_e = 0.0;
+            for (int k = 0; k < legal_cnt; ++k) {
+                sum_e += std::exp(static_cast<double>(raw_pct[static_cast<size_t>(min_pct + k)] - max_l));
+            }
+            const double log_z = static_cast<double>(max_l) + std::log(sum_e);
+
+            if (greedy) {
+                out_pct_idx = min_pct + best_k;
+                out_log_pi_pct = static_cast<double>(raw_pct[static_cast<size_t>(out_pct_idx)]) - log_z;
+                return;
+            }
+            std::vector<double> beta_p(static_cast<size_t>(legal_cnt));
+            double max_s = -std::numeric_limits<double>::infinity();
+            for (int k = 0; k < legal_cnt; ++k) {
+                max_s = std::max(max_s, static_cast<double>(raw_pct[static_cast<size_t>(min_pct + k)]) * inv_temp);
+            }
+            for (int k = 0; k < legal_cnt; ++k) {
+                beta_p[static_cast<size_t>(k)] = std::exp(static_cast<double>(raw_pct[static_cast<size_t>(min_pct + k)]) * inv_temp - max_s);
+            }
+            std::discrete_distribution<int> pct_dist(beta_p.begin(), beta_p.end());
+            const int chosen_k = pct_dist(utils::Random::generator_);
+            out_pct_idx = min_pct + chosen_k;
+            out_log_pi_pct = static_cast<double>(raw_pct[static_cast<size_t>(out_pct_idx)]) - log_z;
+        };
+
+        // Fast deterministic raw-policy path (e.g., eval --simulations 0)
+        if (config::actor_num_simulation <= 1 && !use_root_temp && !config::actor_use_gumbel_noise && !config::actor_use_dirichlet_noise) {
+            size_t best_pos = 0;
+            for (size_t i = 1; i < num_targets; ++i) {
+                if (raw_tgt_logits[i] > raw_tgt_logits[best_pos]) { best_pos = i; }
+            }
+            const int tid = legal_targets[best_pos];
+            Action best_act;
+            if (tid == 0) {
+                best_act = Action::makeMultiselect(env_transition.getTurn(), -1, 0, 0ULL, 0ULL);
+            } else {
+                const int t = tid - 1;
+                const CachedSel& sel = ensure_sel(best_pos);
+                uint64_t pmask = 0ULL, fmask = 0ULL;
+                const int p_lim = std::min(p_max, 64);
+                for (int i = 0; i < p_lim; ++i) {
+                    const uint64_t bit = 1ULL << static_cast<unsigned>(i);
+                    if ((sel.legal_pmask & bit) && sel.p_logits[static_cast<size_t>(i)] > 0.0f) { pmask |= bit; }
+                }
+                const int f_lim = std::min(f_side, 64);
+                for (int s = 0; s < f_lim; ++s) {
+                    const uint64_t bit = 1ULL << static_cast<unsigned>(s);
+                    if ((sel.legal_fmask & bit) && sel.f_logits[static_cast<size_t>(s)] > 0.0f) { fmask |= bit; }
+                }
+                if (pmask == 0ULL && fmask == 0ULL) { fallback_best_entity(sel, pmask, fmask); }
+                int pct_idx = 0;
+                double dummy_lp = 0.0;
+                pick_pct(t, pmask, /*greedy=*/true, pct_idx, dummy_lp);
+                best_act = Action::makeMultiselect(env_transition.getTurn(), static_cast<int16_t>(t), static_cast<int8_t>(pct_idx), pmask, fmask);
+            }
+            std::vector<MCTS::ActionCandidate> out;
+            out.emplace_back(best_act, 1.0f, 0.0f);
+            return out;
+        }
+
+        const int num_samples = std::max(1, config::actor_sampled_action_size);
+        const double inv_mask_temp = 1.0 / static_cast<double>(std::max(1e-3f, config::actor_multiselect_mask_temp));
+        const double w_mask = static_cast<double>(config::actor_multiselect_mask_prior_weight);
+        const double w_pct = static_cast<double>(config::actor_multiselect_pct_prior_weight);
+        std::discrete_distribution<size_t> tgt_dist(beta_tgt.begin(), beta_tgt.end());
+
+        struct DrawnMS {
+            size_t tgt_pos;
+            int16_t tgt_idx;
+            int8_t pct_idx;
+            uint64_t pmask;
+            uint64_t fmask;
+            double within_score;
+        };
+        std::vector<DrawnMS> draws;
+        draws.reserve(static_cast<size_t>(num_samples));
+
+        for (int s = 0; s < num_samples; ++s) {
+            const size_t tgt_pos = tgt_dist(utils::Random::generator_);
+            const int tid = legal_targets[tgt_pos];
+            if (tid == 0) {
+                draws.push_back({tgt_pos, -1, 0, 0ULL, 0ULL, 0.0});
+                continue;
+            }
+            const int t = tid - 1;
+            CachedSel& sel = ensure_sel(tgt_pos);
+            uint64_t pmask = 0ULL;
+            uint64_t fmask = 0ULL;
+            const bool greedy_draw = (sel.draw_count == 0);
+            const int p_lim = std::min(p_max, 64);
+            const int f_lim = std::min(f_side, 64);
+
+            if (greedy_draw) {
+                for (int i = 0; i < p_lim; ++i) {
+                    const uint64_t bit = 1ULL << static_cast<unsigned>(i);
+                    if ((sel.legal_pmask & bit) && sel.p_logits[static_cast<size_t>(i)] > 0.0f) { pmask |= bit; }
+                }
+                for (int f = 0; f < f_lim; ++f) {
+                    const uint64_t bit = 1ULL << static_cast<unsigned>(f);
+                    if ((sel.legal_fmask & bit) && sel.f_logits[static_cast<size_t>(f)] > 0.0f) { fmask |= bit; }
+                }
+            } else {
+                for (int i = 0; i < p_lim; ++i) {
+                    const uint64_t bit = 1ULL << static_cast<unsigned>(i);
+                    if ((sel.legal_pmask & bit) == 0ULL) { continue; }
+                    const double prob = 1.0 / (1.0 + std::exp(-static_cast<double>(sel.p_logits[static_cast<size_t>(i)]) * inv_mask_temp));
+                    if (utils::Random::randReal() < prob) { pmask |= bit; }
+                }
+                for (int f = 0; f < f_lim; ++f) {
+                    const uint64_t bit = 1ULL << static_cast<unsigned>(f);
+                    if ((sel.legal_fmask & bit) == 0ULL) { continue; }
+                    const double prob = 1.0 / (1.0 + std::exp(-static_cast<double>(sel.f_logits[static_cast<size_t>(f)]) * inv_mask_temp));
+                    if (utils::Random::randReal() < prob) { fmask |= bit; }
+                }
+            }
+            if (pmask == 0ULL && fmask == 0ULL) { fallback_best_entity(sel, pmask, fmask); }
+
+            int pct_idx = 0;
+            double log_pi_pct = 0.0;
+            pick_pct(t, pmask, greedy_draw, pct_idx, log_pi_pct);
+            ++sel.draw_count;
+
+            const double mean_bern_lp = compute_mean_bern_logp(sel, pmask, fmask);
+            const double within_score = w_mask * mean_bern_lp + w_pct * log_pi_pct;
+            draws.push_back({tgt_pos, static_cast<int16_t>(t), static_cast<int8_t>(pct_idx), pmask, fmask, within_score});
+        }
+
+        // Group draws by target, then deduplicate (pct_idx, pmask, fmask) within each target.
+        // Target budget W_t = (N_t / K) * (pi_tgt / beta_tgt) preserves exact target-level
+        // prior mass with zero length-bias against PASS and zero multi-mask target inflation.
+        std::sort(draws.begin(), draws.end(), [](const DrawnMS& a, const DrawnMS& b) {
+            return std::tie(a.tgt_pos, a.pct_idx, a.pmask, a.fmask) < std::tie(b.tgt_pos, b.pct_idx, b.pmask, b.fmask);
+        });
+
+        struct UniqueCand {
+            Action action;
+            double log_w;
+        };
+        std::vector<UniqueCand> uniques;
+        uniques.reserve(draws.size());
+        double max_log_w = -std::numeric_limits<double>::infinity();
+
+        for (size_t i = 0; i < draws.size();) {
+            const size_t tpos = draws[i].tgt_pos;
+            size_t t_end = i;
+            while (t_end < draws.size() && draws[t_end].tgt_pos == tpos) { ++t_end; }
+            const size_t n_t = t_end - i;
+            const double log_W_t = std::log(static_cast<double>(n_t) / static_cast<double>(num_samples)) +
+                                   (use_root_temp ? (static_cast<double>(log_pi_tgt[tpos]) - static_cast<double>(log_beta_tgt[tpos])) : 0.0);
+
+            struct SubCand {
+                int16_t tgt_idx;
+                int8_t pct_idx;
+                uint64_t pmask;
+                uint64_t fmask;
+                double s_val;
+            };
+            std::vector<SubCand> subs;
+            double max_s = -std::numeric_limits<double>::infinity();
+            for (size_t k = i; k < t_end;) {
+                size_t cnt = 1;
+                while (k + cnt < t_end &&
+                       draws[k + cnt].pct_idx == draws[k].pct_idx &&
+                       draws[k + cnt].pmask == draws[k].pmask &&
+                       draws[k + cnt].fmask == draws[k].fmask) {
+                    ++cnt;
+                }
+                const double s_val = std::log(static_cast<double>(cnt)) + draws[k].within_score;
+                subs.push_back({draws[k].tgt_idx, draws[k].pct_idx, draws[k].pmask, draws[k].fmask, s_val});
+                if (s_val > max_s) { max_s = s_val; }
+                k += cnt;
+            }
+            double sum_exp_s = 0.0;
+            for (const auto& sc : subs) { sum_exp_s += std::exp(sc.s_val - max_s); }
+            const double log_z_s = max_s + std::log(sum_exp_s);
+            for (const auto& sc : subs) {
+                const double lw = log_W_t + (sc.s_val - log_z_s);
+                uniques.push_back({Action::makeMultiselect(env_transition.getTurn(), sc.tgt_idx, sc.pct_idx, sc.pmask, sc.fmask), lw});
+                if (lw > max_log_w) { max_log_w = lw; }
+            }
+            i = t_end;
+        }
+
+        double sum_w = 0.0;
+        std::vector<double> weights(uniques.size());
+        for (size_t k = 0; k < uniques.size(); ++k) {
+            weights[k] = std::exp(uniques[k].log_w - max_log_w);
+            sum_w += weights[k];
+        }
+
+        std::vector<MCTS::ActionCandidate> action_candidates;
+        action_candidates.reserve(uniques.size());
+        for (size_t k = 0; k < uniques.size(); ++k) {
+            const float prior = static_cast<float>(weights[k] / sum_w);
+            const float logit = std::log(std::max(prior, 1e-12f));
+            action_candidates.emplace_back(uniques[k].action, prior, logit);
+        }
+        sort(action_candidates.begin(), action_candidates.end(), [](const MCTS::ActionCandidate& lhs, const MCTS::ActionCandidate& rhs) {
+            return lhs.policy_ > rhs.policy_;
+        });
+        return action_candidates;
+    }
+
     if (alphazero_network_->hasPctHead()) {
         const int num_pcts = alphazero_network_->getNumSendPcts();
         const int grid_cells = env_transition.getGridCells();

@@ -37,6 +37,9 @@ extern bool actor_use_sampled_actions;
 extern int actor_sampled_action_size;
 extern bool actor_sampled_with_replacement;
 extern float actor_sampled_root_temperature;
+extern float actor_multiselect_mask_temp;
+extern float actor_multiselect_mask_prior_weight;
+extern float actor_multiselect_pct_prior_weight;
 extern float actor_resign_threshold;
 
 // zero parameters
@@ -73,6 +76,8 @@ extern float learner_weight_decay;
 extern float learner_value_loss_scale;
 extern float learner_aux_ownership_loss_scale;
 extern float learner_aux_prod_share_loss_scale;
+extern float learner_multiselect_sel_loss_scale;
+extern float learner_multiselect_pct_loss_scale;
 extern float learner_grad_clip_value;
 extern int learner_num_thread;
 extern std::string learner_torch_compile;
@@ -88,6 +93,7 @@ extern std::string nn_block_type;
 extern std::string nn_policy_head_type;
 extern int nn_policy_head_embed_dim;
 extern int nn_pct_head_hidden_dim;
+extern int nn_multiselect_hidden_dim;
 extern std::string nn_entity_slice_mode;
 extern bool nn_use_bf16;
 
@@ -116,6 +122,7 @@ extern float env_galcon_neutral_max_production;
 extern int env_galcon_fleet_top_k;
 extern int env_galcon_physics_substeps;
 extern bool env_galcon_enable_fleet_redirection;
+extern bool env_galcon_enable_multiselect;
 extern bool env_galcon_simultaneous_moves;
 extern int env_galcon_map_seed;
 extern int env_galcon_landing_buckets;

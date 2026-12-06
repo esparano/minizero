@@ -1,0 +1,315 @@
+import math
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+
+def _load_ms_cfg_str(num_planets: int = 8, max_steps: int = 60) -> str:
+    return (
+        "env_galcon_obs_mode=entity:"
+        "env_galcon_max_planets=64:"
+        "env_galcon_max_fleets_per_side=50:"
+        f"env_galcon_num_planets={num_planets}:"
+        "env_galcon_grid_square_size=25.0:"
+        "env_galcon_grid_max_x=150.0:"
+        "env_galcon_grid_max_y=120.0:"
+        f"env_galcon_max_episode_steps={max_steps}:"
+        "env_galcon_tick_seconds=0.25:"
+        "env_galcon_fleet_speed=40.0:"
+        "env_galcon_num_send_pcts=20:"
+        "env_galcon_enable_fleet_redirection=true:"
+        "env_galcon_enable_multiselect=true:"
+        "env_galcon_simultaneous_moves=true:"
+        "env_galcon_landing_buckets=10:"
+        "env_galcon_neutral_min_cost=0.0:"
+        "env_galcon_neutral_max_cost=20.0"
+    )
+
+
+def test_ms_token_and_simultaneous_env_execution():
+    from build.galcon import minizero_py as mz_py
+
+    assert mz_py.load_config_string(_load_ms_cfg_str(num_planets=8, max_steps=80))
+    env = mz_py.Environment()
+    env.reset_seed(12345)
+    assert env.is_multiselect()
+    assert env.policy_size() == 1 + 64
+    assert env.pair_policy_size() == 1 + 64
+
+    # Give P1 two planets and one fleet in flight via reset_with_planets + one initial send
+    planets = env.get_planets()
+    p_id = [int(p["id"]) for p in planets]
+    p_owner = [1, 1, 1, 2, 2, 0, 0, 0]
+    p_ships = [50.0, 40.0, 30.0, 50.0, 40.0, 10.0, 10.0, 10.0]
+    p_x = [float(p["x"]) for p in planets]
+    p_y = [float(p["y"]) for p in planets]
+    p_prod = [float(p["production"]) for p in planets]
+    p_radius = [float(p["radius"]) for p in planets]
+    env.reset_with_planets(p_id, p_owner, p_ships, p_x, p_y, p_prod, p_radius, 77)
+
+    # Tick 1: P1 sends from planet 2 to planet 5 (50%) so P1 has a fleet in flight
+    assert env.step_simultaneous(["MS5_50_4_0"], ["PASS"])
+    fleets_after_1 = [f for f in env.get_fleets() if int(f["owner"]) == 1]
+    assert len(fleets_after_1) == 1
+    assert int(fleets_after_1[0]["target_idx"]) == 5
+
+    # Verify legal multiselect masks for target 6: planets 0,1,2 and fleet slot 0 should all be legal
+    env.set_turn(1)
+    legal_pm, legal_fm = env.legal_multiselect_masks(6)
+    assert (legal_pm & 0b111) == 0b111
+    assert (legal_fm & 0b1) == 0b1
+
+    # Tick 2: Joint multi-select! Planets 0 & 1 send 50% AND fleet 0 redirects to target 6!
+    assert env.step_simultaneous(["MS6_50_3_1"], ["PASS"])
+    fleets_after_2 = [f for f in env.get_fleets() if int(f["owner"]) == 1]
+    assert len(fleets_after_2) == 3, f"Expected 1 redirected + 2 newly launched fleets, got {len(fleets_after_2)}"
+    assert all(int(f["target_idx"]) == 6 for f in fleets_after_2)
+
+
+def test_ms_network_torchscript_and_console_smoke(tmp_path: Path):
+    from build.galcon import minizero_py as mz_py
+    from minizero.network.py.create_network import create_network
+
+    assert mz_py.load_config_string(_load_ms_cfg_str(num_planets=8, max_steps=60))
+    env = mz_py.Environment()
+    env.reset_seed(42)
+
+    net = create_network(
+        game_name=env.name(),
+        num_input_channels=mz_py.get_nn_num_input_channels(),
+        input_channel_height=mz_py.get_nn_input_channel_height(),
+        input_channel_width=mz_py.get_nn_input_channel_width(),
+        num_hidden_channels=32,
+        hidden_channel_height=mz_py.get_nn_hidden_channel_height(),
+        hidden_channel_width=mz_py.get_nn_hidden_channel_width(),
+        num_action_feature_channels=mz_py.get_nn_num_action_feature_channels(),
+        num_blocks=2,
+        action_size=mz_py.get_nn_action_size(),
+        num_value_hidden_channels=32,
+        discrete_value_size=mz_py.get_nn_discrete_value_size(),
+        network_type_name="alphazero",
+        norm_type="LN",
+        policy_head_type="factored_spatial",
+        policy_head_embed_dim=32,
+        block_type="entity_transformer_fast",
+        num_send_pcts=20,
+        pair_action_size=mz_py.get_nn_pair_action_size(),
+        pct_head_hidden_dim=32,
+        max_planets=64,
+        max_fleets_per_side=50,
+        use_aux_heads=True,
+        enable_multiselect=True,
+        multiselect_hidden_dim=32,
+    )
+    # Give output projections non-zero weights to test non-trivial math
+    torch.manual_seed(0)
+    with torch.no_grad():
+        net.ms_sel_head.out_fc.weight.normal_(0.0, 0.2)
+        net.ms_sel_head.out_fc.bias.normal_(0.0, 0.1)
+        net.ms_pct_head.out_fc.weight.normal_(0.0, 0.2)
+        net.ms_pct_head.out_fc.bias.normal_(0.0, 0.1)
+        net.ms_target_head.tgt_out.weight.normal_(0.0, 0.2)
+        net.ms_target_head.pass_fc2.weight.normal_(0.0, 0.2)
+    net.eval()
+
+    scripted = torch.jit.script(net)
+    pt_path = tmp_path / "ms_test.pt"
+    scripted.save(str(pt_path))
+    reloaded = torch.jit.load(str(pt_path), map_location="cpu")
+    reloaded.eval()
+
+    assert reloaded.is_multiselect()
+    wdict = reloaded.get_multiselect_head_weights()
+    for k in (
+        "sel_own_w", "sel_tgt_w", "sel_tgt_b", "sel_prod_w", "sel_extra_w", "sel_out_w", "sel_out_b",
+        "pct_glob_w", "pct_tgt_w", "pct_tgt_b", "pct_sel_w", "pct_out_w", "pct_out_b",
+    ):
+        assert k in wdict, f"Missing weight key {k}"
+
+    feat = torch.from_numpy(np.array(env.features(0), dtype=np.float32)).unsqueeze(0)
+    with torch.no_grad():
+        out = reloaded.forward_with_counts(feat, 8, 0, 0)
+        assert out["policy_logit"].shape == (1, 65)
+        assert out["ms_feat"].shape == (1, 1 + 64 + 50, 32 + 4)
+        assert out["aux_own_logit"].shape == (1, 8, 3, 3)
+        assert out["aux_prod_logit"].shape == (1, 3)
+
+        tgt_t = torch.tensor([[3, 5]], dtype=torch.long)
+        sel_l = reloaded.score_multiselect_sel(out["ms_feat"], tgt_t, 8, 0)
+        assert sel_l.shape == (1, 2, 8)
+        assert torch.isfinite(sel_l).all()
+
+        pm_bits = torch.zeros((1, 2, 8), dtype=torch.float32)
+        pm_bits[0, 0, 0] = 1.0
+        pm_bits[0, 1, 0] = 1.0
+        pm_bits[0, 1, 1] = 1.0
+        pct_l = reloaded.score_multiselect_pct(out["ms_feat"], tgt_t, pm_bits)
+        assert pct_l.shape == (1, 2, 20)
+        assert torch.isfinite(pct_l).all()
+
+    # Verify C++ LibTorch console loads the scripted .pt and generates legal MS/PASS tokens
+    cfg_path = tmp_path / "ms_test.cfg"
+    cfg_path.write_text(
+        "\n".join(line for line in _load_ms_cfg_str(num_planets=8, max_steps=60).split(":")) + "\n"
+        "actor_num_simulation=8\n"
+        "actor_use_gumbel=true\n"
+        "actor_use_gumbel_noise=false\n"
+        "actor_gumbel_sample_size=8\n"
+        "actor_use_sampled_actions=true\n"
+        "actor_sampled_action_size=8\n"
+        "actor_sampled_with_replacement=true\n"
+        "actor_select_action_by_count=true\n"
+        "actor_select_action_by_softmax_count=false\n"
+        "nn_num_blocks=2\n"
+        "nn_num_hidden_channels=32\n"
+        "nn_num_value_hidden_channels=32\n"
+        "nn_block_type=entity_transformer_fast\n"
+        "nn_multiselect_hidden_dim=32\n"
+        "nn_entity_slice_mode=bucket\n"
+    )
+    from tools.eval_galcon_bots import MiniZeroConsolePlayer, MiniZeroPolicyPlayer, ArenaSimSpec
+
+    spec = ArenaSimSpec.from_cfg(cfg_path)
+    player = MiniZeroConsolePlayer(pt_path, cfg_path, simulations=1, gpu_id=-1)
+    py_player = MiniZeroPolicyPlayer(pt_path, gpu_id=-1)
+    try:
+        player.reset_seed(42)
+        env.reset_seed(42)
+        # Play 12 ticks comparing C++ LibTorch CPU head evaluator (simulations=1 greedy)
+        # against Python TorchScript score_multiselect_sel / score_multiselect_pct bit-for-bit!
+        for _tick in range(12):
+            if env.is_terminal():
+                break
+            cpp_tok1 = player.reg_genmove_token(1)
+            cpp_tok2 = player.reg_genmove_token(2)
+            env.set_turn(1)
+            py_tok1 = py_player.pick_token(env, spec)
+            env.set_turn(2)
+            py_tok2 = py_player.pick_token(env, spec)
+            assert cpp_tok1 == py_tok1, f"P1 C++/Py parity mismatch at tick {_tick}: cpp={cpp_tok1} vs py={py_tok1}"
+            assert cpp_tok2 == py_tok2, f"P2 C++/Py parity mismatch at tick {_tick}: cpp={cpp_tok2} vs py={py_tok2}"
+            player.step_simultaneous([cpp_tok1], [cpp_tok2])
+            assert env.step_simultaneous([cpp_tok1], [cpp_tok2])
+    finally:
+        player.close()
+
+    # Also verify MCTS search (simulations=8) produces valid tokens
+    mcts_player = MiniZeroConsolePlayer(pt_path, cfg_path, simulations=8, gpu_id=-1)
+    try:
+        mcts_player.reset_seed(42)
+        env.reset_seed(42)
+        tok1 = mcts_player.reg_genmove_token(1)
+        tok2 = mcts_player.reg_genmove_token(2)
+        assert tok1 == "PASS" or tok1.startswith("MS"), f"Unexpected P1 token: {tok1}"
+        assert tok2 == "PASS" or tok2.startswith("MS"), f"Unexpected P2 token: {tok2}"
+        mcts_player.step_simultaneous([tok1], [tok2])
+        assert env.step_simultaneous([tok1], [tok2])
+    finally:
+        mcts_player.close()
+
+
+def test_ms_e2e_cpu_training_and_bot_eval(tmp_path: Path):
+    """2-iteration CPU-only end-to-end training smoke test (SP + OP + SGF + aux + bot eval)."""
+    cfg_path = tmp_path / "ms_smoke.cfg"
+    cfg_path.write_text(
+        (ROOT / "cfg" / "galcon_20p_etf_4l80_sim025_vs010_aux_ms.cfg").read_text()
+        + "\n"
+        + "\n".join([
+            "nn_num_blocks=2",
+            "nn_num_hidden_channels=32",
+            "nn_num_value_hidden_channels=32",
+            "nn_policy_head_embed_dim=32",
+            "nn_pct_head_hidden_dim=32",
+            "nn_multiselect_hidden_dim=32",
+            "nn_use_bf16=false",
+            "learner_torch_compile=",
+            "actor_num_simulation=8",
+            "actor_gumbel_sample_size=8",
+            "actor_sampled_action_size=8",
+            "zero_num_games_per_iteration=4",
+            "zero_replay_buffer=4",
+            "zero_server_overlap_sp_op=false",
+            "learner_training_step=6",
+            "learner_training_display_step=3",
+            "learner_batch_size=16",
+            "learner_num_thread=2",
+            "env_galcon_num_planets=6",
+            "env_galcon_grid_max_x=100.0",
+            "env_galcon_grid_max_y=100.0",
+            "env_galcon_max_episode_steps=40",
+            "env_galcon_neutral_max_cost=15.0",
+        ])
+        + "\n"
+    )
+
+    run_name = f"pytest_ms_smoke_{os.getpid()}"
+    run_dir = tmp_path / run_name
+    env_vars = os.environ.copy()
+    env_vars["SP_BATCH"] = "8"
+    env_vars["SP_THREADS"] = "2"
+    env_vars["ENABLE_ELO"] = "0"
+
+    # Run train-galcon.sh directly with a clean unused port
+    cmd = [
+        "bash",
+        str(ROOT / "scripts" / "train-galcon.sh"),
+        str(run_dir),
+        "2",
+        str(cfg_path),
+        "cpu",
+        "19873",
+    ]
+    res = subprocess.run(cmd, cwd=str(ROOT), env=env_vars, capture_output=True, text=True, timeout=180)
+    assert res.returncode == 0, f"train-galcon.sh failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+
+    sgf1 = run_dir / "sgf" / "1.sgf"
+    sgf2 = run_dir / "sgf" / "2.sgf"
+    assert sgf1.is_file() and sgf2.is_file()
+    sgf1_txt = sgf1.read_text()
+    assert ";B[MS" in sgf1_txt or ";B[PASS]" in sgf1_txt, f"Expected MS/PASS moves in SGF: {sgf1_txt[:300]}"
+    assert "P[" in sgf1_txt
+
+    op_log = (run_dir / "op.log").read_text()
+    for metric in (
+        "loss_ms_tgt:",
+        "loss_ms_sel:",
+        "loss_ms_pct:",
+        "ms_sel_accuracy:",
+        "ms_avg_planets_selected:",
+        "ms_avg_fleets_selected:",
+        "loss_aux_own:",
+        "loss_aux_prod:",
+    ):
+        assert metric in op_log, f"Missing {metric} in op.log:\n{op_log[-2000:]}"
+    assert "NaN-Guard" not in op_log, f"Unexpected NaN-Guard in op.log:\n{op_log[-2000:]}"
+
+    model_pt = run_dir / "model" / "weight_iter_12.pt"
+    assert model_pt.is_file()
+
+    # Check SGF behavior analyzer works on multiselect SGFs
+    from build.galcon import minizero_py as mz_py
+    from tools.galcon_behavior_metrics import GalconMetricsConfig, analyze_sgf_file
+
+    assert mz_py.load_config_file(str(run_dir / f"{run_name}.cfg"))
+    env = mz_py.Environment()
+    a0_rate, beh = analyze_sgf_file(sgf1, env, cfg=GalconMetricsConfig.from_cfg_file(run_dir / f"{run_name}.cfg"))
+    assert a0_rate is not None and 0.0 <= a0_rate <= 1.0
+    assert "timeout_rate" in beh
+
+    # Check eval_galcon_bots.py works with both --simulations 0 (raw policy) and --simulations 8 (C++ MCTS)
+    from tools.eval_galcon_bots import evaluate
+
+    res0 = evaluate(model_pt, run_dir / f"{run_name}.cfg", ["waffleopt"], num_seeds=1, simulations=0, gpu_id=-1, base_seed=50000)
+    assert res0["waffleopt"]["games"] == 2
+    res8 = evaluate(model_pt, run_dir / f"{run_name}.cfg", ["waffleopt"], num_seeds=1, simulations=8, gpu_id=-1, base_seed=50000)
+    assert res8["waffleopt"]["games"] == 2
