@@ -1,0 +1,1012 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>MiniZero Galcon SP Cluster</title>
+<style>
+  :root {
+    --bg: #0f131a;
+    --card: #161c26;
+    --card2: #1c2432;
+    --border: #2a3446;
+    --text: #e6edf3;
+    --muted: #8b98ab;
+    --accent: #4c9aff;
+    --green: #3fb950;
+    --amber: #d29922;
+    --red: #f85149;
+    --purple: #a371f7;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.45;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding: 14px 24px; background: var(--card); border-bottom: 1px solid var(--border);
+    position: sticky; top: 0; z-index: 10;
+  }
+  header h1 { margin: 0; font-size: 18px; font-weight: 600; display: flex; align-items: center; gap: 10px; }
+  .header-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  main { max-width: 1440px; margin: 0 auto; padding: 20px 24px 60px; display: flex; flex-direction: column; gap: 20px; }
+
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
+  .kpi {
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px 16px; display: flex; flex-direction: column; gap: 4px;
+  }
+  .kpi .label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  .kpi .val { font-size: 22px; font-weight: 700; }
+  .kpi .sub { font-size: 12px; color: var(--muted); }
+
+  section.panel {
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
+  }
+  .panel-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    padding: 12px 16px; border-bottom: 1px solid var(--border); background: var(--card2);
+  }
+  .panel-head h2 { margin: 0; font-size: 15px; font-weight: 600; }
+  .panel-body { padding: 16px; }
+
+  button, select, input {
+    background: var(--card2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 10px; font-size: 13px; font-family: inherit;
+  }
+  button { cursor: pointer; font-weight: 500; transition: background .12s, border-color .12s; }
+  button:hover { background: #263144; border-color: #3f4f6b; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #0b111b; font-weight: 600; }
+  button.primary:hover { background: #6eb0ff; }
+  button.danger { background: rgba(248, 81, 73, .16); border-color: rgba(248, 81, 73, .45); color: #ff8e87; }
+  button.danger:hover { background: rgba(248, 81, 73, .28); }
+  button.sm { padding: 3px 8px; font-size: 12px; }
+
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px;
+    font-size: 11px; font-weight: 600; border: 1px solid transparent;
+  }
+  .b-green { background: rgba(63,185,80,.15); color: #56d364; border-color: rgba(63,185,80,.35); }
+  .b-amber { background: rgba(210,153,34,.15); color: #e3b341; border-color: rgba(210,153,34,.35); }
+  .b-red { background: rgba(248,81,73,.15); color: #ff7b72; border-color: rgba(248,81,73,.35); }
+  .b-blue { background: rgba(76,154,255,.15); color: #79c0ff; border-color: rgba(76,154,255,.35); }
+  .b-purple { background: rgba(163,113,247,.16); color: #d2a8ff; border-color: rgba(163,113,247,.35); }
+  .b-muted { background: rgba(139,152,171,.12); color: var(--muted); border-color: rgba(139,152,171,.25); }
+
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); font-weight: 600; }
+  tr:last-child td { border-bottom: none; }
+
+  .bar { width: 110px; height: 7px; background: #263144; border-radius: 999px; overflow: hidden; display: inline-block; vertical-align: middle; }
+  .bar > span { display: block; height: 100%; background: var(--accent); }
+  .bar.green > span { background: var(--green); }
+
+  .fleet-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 12px; }
+  .vm-card {
+    background: var(--card2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px 14px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .vm-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .slot-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 6px 8px; background: var(--card); border: 1px solid var(--border); border-radius: 6px; font-size: 12px;
+  }
+  .controls-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  dialog {
+    background: var(--card); color: var(--text); border: 1px solid var(--border);
+    border-radius: 10px; padding: 0; width: min(560px, 94vw);
+  }
+  dialog::backdrop { background: rgba(0,0,0,.65); }
+  .modal-body { padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 12px; color: var(--muted); }
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .muted { color: var(--muted); }
+  .chart-wrap { position: relative; width: 100%; height: 220px; }
+  .chart-svg { width: 100%; height: 100%; display: block; }
+  .chart-legend { display: flex; align-items: center; gap: 14px; font-size: 12px; color: var(--muted); }
+  .leg-dot { width: 10px; height: 3px; border-radius: 2px; display: inline-block; margin-right: 5px; vertical-align: middle; }
+  .chart-tooltip {
+    position: absolute; pointer-events: none; display: none;
+    background: rgba(15, 19, 26, 0.95); border: 1px solid var(--border); border-radius: 6px;
+    padding: 7px 10px; font-size: 12px; white-space: nowrap; z-index: 5;
+    box-shadow: 0 4px 16px rgba(0,0,0,0.45);
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>
+    <span>MiniZero Galcon SP Cluster</span>
+    <span id="status-pill" class="badge b-green">Live</span>
+  </h1>
+  <div class="header-actions">
+    <a id="tb-link" href="http://localhost:6006" target="_blank"><button type="button">TensorBoard</button></a>
+    <button type="button" class="primary" onclick="openAddModal('managed')">+ New Experiment</button>
+    <button type="button" onclick="openAddModal('external')">Attach Local Run</button>
+    <button type="button" onclick="spawnLocalCpuWorker()">+ Local CPU Worker</button>
+  </div>
+</header>
+
+<main>
+  <div class="kpi-grid" id="kpi-grid"></div>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Aggregate SP Rate Over Time</h2>
+      <div class="controls-bar">
+        <div class="chart-legend" id="chart-legend">
+          <span><i class="leg-dot" style="background:#4c9aff;"></i>Total</span>
+          <span><i class="leg-dot" style="background:#a371f7;"></i>Colab</span>
+          <span><i class="leg-dot" style="background:#3fb950;"></i>Local</span>
+        </div>
+        <select id="chart-mode-select" onchange="renderChart()">
+          <option value="rate" selected>SP Rate (games/min)</option>
+          <option value="cum">Cumulative Games</option>
+        </select>
+        <select id="chart-window-select" onchange="refreshHistory()">
+          <option value="900">15m</option>
+          <option value="3600" selected>1h</option>
+          <option value="21600">6h</option>
+          <option value="86400">24h</option>
+        </select>
+      </div>
+    </div>
+    <div class="panel-body" style="padding:12px 16px;">
+      <div class="chart-wrap" id="sp-chart-wrap">
+        <svg id="sp-chart-svg" class="chart-svg" viewBox="0 0 960 220" preserveAspectRatio="none"></svg>
+        <div id="sp-chart-tooltip" class="chart-tooltip mono"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Local System Resources Over Time</h2>
+      <div class="controls-bar">
+        <div class="chart-legend" id="sys-chart-legend">
+          <span><i class="leg-dot" style="background:#4c9aff;"></i>CPU</span>
+          <span><i class="leg-dot" style="background:#3fb950;"></i>RAM</span>
+          <span><i class="leg-dot" style="background:#f0883e;"></i>GPU</span>
+          <span><i class="leg-dot" style="background:#a371f7;"></i>VRAM</span>
+        </div>
+        <select id="sys-chart-mode-select" onchange="renderSysChart()">
+          <option value="all" selected>All (%)</option>
+          <option value="cpu_ram">CPU &amp; RAM (%)</option>
+          <option value="gpu_vram">GPU &amp; VRAM (%)</option>
+        </select>
+        <select id="sys-chart-window-select" onchange="refreshSysHistory()">
+          <option value="900">15m</option>
+          <option value="3600" selected>1h</option>
+          <option value="21600">6h</option>
+          <option value="86400">24h</option>
+        </select>
+      </div>
+    </div>
+    <div class="panel-body" style="padding:12px 16px;">
+      <div class="chart-wrap" id="sys-chart-wrap">
+        <svg id="sys-chart-svg" class="chart-svg" viewBox="0 0 960 220" preserveAspectRatio="none"></svg>
+        <div id="sys-chart-tooltip" class="chart-tooltip mono"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Experiments (Centralized Local Learners + Dynamic SP Routing)</h2>
+      <div class="controls-bar">
+        <label class="muted">Max Local GPU OPs:</label>
+        <select id="max-ops-select" onchange="updateMaxOps(this.value)">
+          <option value="1">1</option>
+          <option value="2">2</option>
+          <option value="3">3</option>
+          <option value="4">4</option>
+        </select>
+        <span id="op-gate-status" class="mono muted"></span>
+      </div>
+    </div>
+    <div class="panel-body" style="padding:0; overflow-x:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>Experiment</th>
+            <th>Status</th>
+            <th>Progress</th>
+            <th>SP / OP Balance</th>
+            <th>Assigned SP Slots</th>
+            <th>Frozen Elo</th>
+            <th>Priority</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="exp-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Worker Pool &amp; Colab Fleet (L4 &rarr; T4 High-RAM, Cap 4 VMs)</h2>
+      <div class="controls-bar">
+        <label class="muted">Local GPU SP:</label>
+        <span id="local-gpu-sp-count" class="mono muted" style="font-size:12px;">0 active</span>
+        <select id="gpu-sp-batch-select" title="Parallel games per local GPU SP worker">
+          <option value="96" selected>Batch 96</option>
+          <option value="128">Batch 128</option>
+          <option value="192">Batch 192</option>
+          <option value="256">Batch 256</option>
+          <option value="384">Batch 384</option>
+        </select>
+        <select id="gpu-sp-threads-select" title="CPU threads per local GPU SP worker">
+          <option value="3" selected>3 threads</option>
+          <option value="4">4 threads</option>
+          <option value="5">5 threads</option>
+          <option value="6">6 threads</option>
+        </select>
+        <button type="button" class="primary sm" onclick="spawnLocalGpuWorker()">+ Add GPU Worker</button>
+        <button type="button" class="danger sm" onclick="stopAllLocalGpuWorkers()" title="Stop all Hub-managed local GPU SP workers">Stop GPU</button>
+        <span class="muted">|</span>
+        <label class="muted">Target Local CPU:</label>
+        <select id="target-cpu-select" onchange="updateLocalCpuConfig()">
+          <option value="0">0</option>
+          <option value="1">1</option>
+          <option value="2">2</option>
+          <option value="3">3</option>
+          <option value="4">4</option>
+          <option value="5">5</option>
+          <option value="6">6</option>
+          <option value="7">7</option>
+          <option value="8">8</option>
+        </select>
+        <select id="cpu-threads-select" onchange="updateLocalCpuConfig()" title="CPU threads per local worker">
+          <option value="2">2T/w</option>
+          <option value="4" selected>4T/w</option>
+          <option value="6">6T/w</option>
+          <option value="8">8T/w</option>
+        </select>
+        <button type="button" class="danger sm" onclick="stopAllLocalWorkers()" title="Stop all local GPU and CPU SP workers">Stop All Local</button>
+        <span class="muted">|</span>
+        <label class="muted">Colab Auto-Max:</label>
+        <input type="checkbox" id="auto-scale-cb" onchange="updateFleetConfig()" />
+        <label class="muted">Target VMs:</label>
+        <select id="target-vms-select" onchange="updateFleetConfig()">
+          <option value="0">0</option>
+          <option value="1">1</option>
+          <option value="2">2</option>
+          <option value="3">3</option>
+          <option value="4">4</option>
+        </select>
+        <label class="muted">T4-HighMem Fallback:</label>
+        <input type="checkbox" id="t4-fallback-cb" onchange="updateFleetConfig()" />
+        <button type="button" class="danger sm" onclick="stopAllVms()">Stop All Colab VMs</button>
+      </div>
+    </div>
+    <div class="panel-body">
+      <div id="fleet-event" class="mono muted" style="margin-bottom:12px;"></div>
+      <div class="fleet-grid" id="fleet-grid"></div>
+    </div>
+  </section>
+</main>
+
+<dialog id="add-modal">
+  <div class="panel-head">
+    <h2 id="modal-title">Add Experiment</h2>
+    <button type="button" class="sm" onclick="document.getElementById('add-modal').close()">Close</button>
+  </div>
+  <form id="add-form" class="modal-body" onsubmit="submitExperiment(event)">
+    <input type="hidden" id="f-mode" value="managed" />
+    <div class="row2">
+      <div class="field">
+        <label>Experiment ID</label>
+        <input id="f-exp-id" required placeholder="exp_20p_etf_run2" />
+      </div>
+      <div class="field">
+        <label>Priority (0.1 &ndash; 10.0)</label>
+        <input id="f-priority" type="number" step="0.1" min="0.1" max="10" value="1.0" />
+      </div>
+    </div>
+    <div class="field">
+      <label>Run Directory (local WSL path)</label>
+      <input id="f-run-dir" required placeholder="/home/evan/minizero_runs/exp_20p_etf_run2" />
+    </div>
+    <div id="managed-fields">
+      <div class="field">
+        <label>Config File (.cfg)</label>
+        <input id="f-cfg-path" list="cfg-datalist" placeholder="/home/evan/MiniZero/cfg/galcon_sampled_gaz_64ch.cfg" />
+        <datalist id="cfg-datalist"></datalist>
+      </div>
+      <div class="row2" style="margin-top:10px;">
+        <div class="field">
+          <label>End Iteration</label>
+          <input id="f-end-iter" type="number" value="500" />
+        </div>
+        <div class="field">
+          <label>Repo / Worktree Dir</label>
+          <input id="f-repo-dir" value="/home/evan/MiniZero" />
+        </div>
+      </div>
+      <div class="field" style="margin-top:10px;">
+        <label>Extra Conf String (optional, colon-separated)</label>
+        <input id="f-extra-conf" placeholder="learner_num_thread=8" />
+      </div>
+      <div style="margin-top:10px;">
+        <label><input id="f-elo" type="checkbox" checked /> Run local CPU Elo ladder (elo_ladder_galcon.py)</label>
+      </div>
+    </div>
+    <div id="external-fields" style="display:none;">
+      <div class="row2">
+        <div class="field">
+          <label>Existing ZeroServer Port</label>
+          <input id="f-port" type="number" placeholder="9994" />
+        </div>
+        <div class="field">
+          <label>End Iteration (display)</label>
+          <input id="f-ext-end-iter" type="number" value="1500" />
+        </div>
+      </div>
+    </div>
+    <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:8px;">
+      <button type="button" onclick="document.getElementById('add-modal').close()">Cancel</button>
+      <button type="submit" class="primary">Submit</button>
+    </div>
+  </form>
+</dialog>
+
+<script>
+let lastState = null;
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function fmtDur(sec) {
+  if (sec == null) return '-';
+  sec = Math.max(0, Math.floor(sec));
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+async function api(url, opts) {
+  const res = await fetch(url, opts);
+  const data = await res.json();
+  if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function openAddModal(mode) {
+  document.getElementById('f-mode').value = mode;
+  document.getElementById('modal-title').textContent = mode === 'external' ? 'Attach Running Local Experiment' : 'Launch Managed Experiment';
+  document.getElementById('managed-fields').style.display = mode === 'managed' ? '' : 'none';
+  document.getElementById('external-fields').style.display = mode === 'external' ? '' : 'none';
+  document.getElementById('add-modal').showModal();
+}
+
+async function submitExperiment(ev) {
+  ev.preventDefault();
+  const mode = document.getElementById('f-mode').value;
+  const body = {
+    mode,
+    exp_id: document.getElementById('f-exp-id').value.trim(),
+    run_dir: document.getElementById('f-run-dir').value.trim(),
+    priority: parseFloat(document.getElementById('f-priority').value) || 1.0,
+  };
+  if (mode === 'managed') {
+    body.cfg_path = document.getElementById('f-cfg-path').value.trim();
+    body.end_iter = parseInt(document.getElementById('f-end-iter').value, 10) || 500;
+    body.repo_dir = document.getElementById('f-repo-dir').value.trim() || '/home/evan/MiniZero';
+    body.extra_conf = document.getElementById('f-extra-conf').value.trim();
+    body.enable_elo = document.getElementById('f-elo').checked;
+  } else {
+    body.port = parseInt(document.getElementById('f-port').value, 10);
+    body.end_iter = parseInt(document.getElementById('f-ext-end-iter').value, 10) || 1500;
+  }
+  try {
+    await api('/api/experiments', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+    document.getElementById('add-modal').close();
+    refresh();
+  } catch (e) {
+    alert('Error: ' + e.message);
+  }
+}
+
+async function expAction(expId, action, extra={}) {
+  try {
+    await api(`/api/experiments/${encodeURIComponent(expId)}/action`, {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ action, ...extra }),
+    });
+    refresh();
+  } catch (e) { alert('Action failed: ' + e.message); }
+}
+
+async function updateMaxOps(val) {
+  await api('/api/op_gate/config', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ max_concurrent: parseInt(val, 10) }) });
+  refresh();
+}
+
+async function updateFleetConfig() {
+  const body = {
+    auto_scale: document.getElementById('auto-scale-cb').checked,
+    target_vms: parseInt(document.getElementById('target-vms-select').value, 10),
+    allow_t4_fallback: document.getElementById('t4-fallback-cb').checked,
+  };
+  await api('/api/fleet/config', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+  refresh();
+}
+
+async function stopAllVms() {
+  if (!confirm('Stop all managed Colab VMs and set Target VMs to 0?')) return;
+  await api('/api/fleet/stop_all', { method: 'POST' });
+  refresh();
+}
+
+async function stopVm(session) {
+  await api(`/api/fleet/vm/${encodeURIComponent(session)}/stop`, { method: 'POST' });
+  refresh();
+}
+
+async function stopWorker(wid) {
+  await api(`/api/workers/${encodeURIComponent(wid)}/stop`, { method: 'POST' });
+  refresh();
+}
+
+async function spawnLocalGpuWorker() {
+  try {
+    const body = {
+      gpu: '0',
+      slots: 1,
+      sp_batch: parseInt(document.getElementById('gpu-sp-batch-select').value, 10),
+      sp_threads: parseInt(document.getElementById('gpu-sp-threads-select').value, 10),
+    };
+    await api('/api/workers/local', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify(body),
+    });
+    refresh();
+  } catch (e) { alert(e.message); }
+}
+
+async function stopAllLocalGpuWorkers() {
+  try {
+    const gpuWorkers = (lastState?.workers || []).filter(w => !w.is_colab && w.accelerator !== 'CPU' && !w.draining);
+    for (const w of gpuWorkers) {
+      await api(`/api/workers/${encodeURIComponent(w.worker_id)}/stop`, { method: 'POST' });
+    }
+    refresh();
+  } catch (e) { alert(e.message); }
+}
+
+async function stopAllLocalWorkers() {
+  try {
+    await api('/api/local_cpu/config', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ target_workers: 0 }),
+    });
+    const localWorkers = (lastState?.workers || []).filter(w => !w.is_colab && !w.draining);
+    for (const w of localWorkers) {
+      await api(`/api/workers/${encodeURIComponent(w.worker_id)}/stop`, { method: 'POST' });
+    }
+    refresh();
+  } catch (e) { alert(e.message); }
+}
+
+async function updateLocalCpuConfig() {
+  const body = {
+    target_workers: parseInt(document.getElementById('target-cpu-select').value, 10),
+    sp_threads: parseInt(document.getElementById('cpu-threads-select').value, 10),
+  };
+  await api('/api/local_cpu/config', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+  refresh();
+}
+
+async function spawnLocalCpuWorker() {
+  try {
+    const cur = lastState?.local_cpu_pool?.target_workers ?? 0;
+    const maxW = lastState?.local_cpu_pool?.max_workers ?? 8;
+    await api('/api/local_cpu/config', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ target_workers: Math.min(maxW, cur + 1) }),
+    });
+    refresh();
+  } catch (e) { alert(e.message); }
+}
+
+function render(s) {
+  lastState = s;
+  document.getElementById('tb-link').href = s.tensorboard_url;
+
+  const dl = document.getElementById('cfg-datalist');
+  if (dl.children.length === 0 && s.available_configs) {
+    dl.innerHTML = s.available_configs.map(c => `<option value="${esc(c)}"></option>`).join('');
+  }
+
+  // Sync fleet & OP controls without fighting user focus
+  const maxOpsEl = document.getElementById('max-ops-select');
+  if (document.activeElement !== maxOpsEl) maxOpsEl.value = String(s.op_arbiter.max_concurrent);
+  document.getElementById('op-gate-status').textContent =
+    `Active OPs: ${s.op_arbiter.active_count}/${s.op_arbiter.max_concurrent}` +
+    (s.op_arbiter.waiting_count ? ` (${s.op_arbiter.waiting_count} queued)` : '');
+
+  const autoCb = document.getElementById('auto-scale-cb');
+  const tgtSel = document.getElementById('target-vms-select');
+  const t4Cb = document.getElementById('t4-fallback-cb');
+  const cpuTgtSel = document.getElementById('target-cpu-select');
+  const cpuThrSel = document.getElementById('cpu-threads-select');
+  if (document.activeElement !== autoCb) autoCb.checked = !!s.fleet.auto_scale;
+  if (document.activeElement !== tgtSel) tgtSel.value = String(s.fleet.target_vms);
+  if (document.activeElement !== t4Cb) t4Cb.checked = !!s.fleet.allow_t4_fallback;
+  if (s.local_cpu_pool) {
+    if (document.activeElement !== cpuTgtSel) cpuTgtSel.value = String(s.local_cpu_pool.target_workers);
+    if (document.activeElement !== cpuThrSel) cpuThrSel.value = String(s.local_cpu_pool.sp_threads);
+  }
+  const gpuSpCountEl = document.getElementById('local-gpu-sp-count');
+  if (gpuSpCountEl) {
+    const localGpuWs = (s.workers || []).filter(w => !w.is_colab && w.accelerator !== 'CPU' && !w.draining);
+    gpuSpCountEl.textContent = `${localGpuWs.length} active`;
+  }
+
+  // KPIs
+  const lg = s.local_gpu || {};
+  const lc = s.local_cpu || {};
+  const usage = s.fleet.usage || {};
+  const vramUsedGb = lg.vram_used_mb != null ? (lg.vram_used_mb / 1024).toFixed(1) : null;
+  const vramTotalGb = lg.vram_total_mb != null ? (lg.vram_total_mb / 1024).toFixed(1) : null;
+  const vramPct = (lg.vram_used_mb != null && lg.vram_total_mb) ? Math.round(100 * lg.vram_used_mb / lg.vram_total_mb) : null;
+  const ramPct = lc.ram_pct != null ? Math.round(lc.ram_pct) : null;
+  const cpuTopo = lc.physical_cores ? `${lc.physical_cores}C / ${lc.cores}T` : `${lc.cores ?? '?'}T`;
+
+  const gpuExtra = vramPct != null
+    ? `<div class="mono" style="margin-top:4px; display:flex; align-items:center; justify-content:space-between; gap:6px;">
+         <span>VRAM <b>${vramUsedGb} / ${vramTotalGb} GB</b> (${vramPct}%)</span>
+       </div>
+       <div class="bar" style="width:100%; margin-top:3px;"><span style="width:${vramPct}%; background:${vramPct > 85 ? 'var(--red)' : 'var(--purple)'};"></span></div>`
+    : '';
+
+  const ramExtra = ramPct != null
+    ? `<div class="mono" style="margin-top:4px; display:flex; align-items:center; justify-content:space-between; gap:6px;">
+         <span>RAM <b>${lc.ram_used_gb} / ${lc.ram_total_gb} GB</b> (${ramPct}%)</span>
+       </div>
+       <div class="bar" style="width:100%; margin-top:3px;"><span style="width:${ramPct}%; background:${ramPct > 85 ? 'var(--red)' : 'var(--green)'};"></span></div>`
+    : '';
+
+  const colabGpm = s.workers
+    .filter(w => w.is_colab)
+    .reduce((acc, w) => acc + w.slots.reduce((a, sl) => a + Number(sl.games_per_min || 0), 0), 0);
+  const fleetCuPer1k = (usage.rate_per_hr > 0 && colabGpm > 0)
+    ? ((usage.rate_per_hr / (colabGpm * 60)) * 1000).toFixed(2)
+    : null;
+  const cuExtra = fleetCuPer1k != null
+    ? `<div class="mono" style="margin-top:4px; color:var(--accent);"><b>${fleetCuPer1k} CU / 1k games</b> (${colabGpm.toFixed(1)} g/m Colab)</div>`
+    : '';
+
+  const kpis = [
+    { label: 'Active Experiments', val: `${s.totals.running_experiments} / ${s.experiments.length}`, sub: 'Managed + Attached' },
+    { label: 'Aggregate SP Rate', val: `${s.totals.games_per_min.toFixed(1)} g/m`, sub: `${s.totals.slots} slots · ${s.totals.cumulative_games || 0} total games` },
+    { label: 'Colab VMs', val: `${s.fleet.vms.length} / ${s.fleet.max_vms}`, sub: s.fleet.auto_scale ? 'Auto-max enabled' : `Target: ${s.fleet.target_vms}` },
+    { label: 'Colab Compute Units', val: usage.balance != null ? `${usage.balance.toFixed(1)} CU` : '—', sub: usage.rate_per_hr != null ? `${usage.rate_per_hr.toFixed(2)} CU/hr (${usage.active_assignments ?? '?'} active)` : 'Polling...', extraHtml: cuExtra },
+    { label: 'Local GPU (OP)', val: lg.util != null ? `${lg.util}%` : '—', sub: lg.name ? lg.name.replace('NVIDIA GeForce ', '') : 'No GPU detected', extraHtml: gpuExtra },
+    { label: 'Local CPU & RAM', val: lc.cpu_pct != null ? `${lc.cpu_pct.toFixed(0)}%` : '—', sub: `${cpuTopo}` + (lc.load_1m != null ? ` · load ${lc.load_1m}` : ''), extraHtml: ramExtra },
+  ];
+  document.getElementById('kpi-grid').innerHTML = kpis.map(k =>
+    `<div class="kpi"><div class="label">${esc(k.label)}</div><div class="val">${esc(k.val)}</div><div class="sub">${esc(k.sub)}</div>${k.extraHtml || ''}</div>`
+  ).join('');
+
+  // Experiments Table
+  const tbody = document.getElementById('exp-tbody');
+  if (!s.experiments.length) {
+    tbody.innerHTML = `<tr><td colspan="8" class="muted" style="text-align:center; padding:24px;">No experiments yet. Click <b>+ New Experiment</b> or <b>Attach Local Run</b> to start distributing self-play games.</td></tr>`;
+  } else {
+    tbody.innerHTML = s.experiments.map(e => {
+      const tel = e.telemetry || {};
+      const rel = e.relay || {};
+      const pct = Math.min(100, Math.round(100 * (tel.current_iteration || 0) / Math.max(1, e.end_iter || 1)));
+      const stCls = e.status === 'running' ? (rel.sp_running ? 'b-green' : 'b-amber') : (e.status === 'completed' ? 'b-blue' : 'b-muted');
+      const stTxt = e.status === 'running' ? (rel.sp_running ? 'SP Running' : (tel.op_in_flight ? 'OP Waiting' : 'Connecting')) : e.status;
+
+      let balHtml = '<span class="muted">—</span>';
+      if (tel.last_sp_time_s != null && tel.last_op_time_s != null) {
+        const b = tel.actor_learner_balance;
+        const bCls = b < -0.25 ? 'b-red' : (b > 0.2 ? 'b-blue' : 'b-green');
+        const bTag = b < -0.25 ? 'SP-starved' : (b > 0.2 ? 'OP-bound' : 'Balanced');
+        balHtml = `<span class="badge ${bCls}">${bTag}</span><div class="mono muted">SP ${tel.last_sp_time_s}s · OP ${tel.last_op_time_s}s</div>`;
+      } else if (tel.op_in_flight) {
+        balHtml = `<span class="badge b-purple">OP running</span>`;
+      }
+
+      const eloHtml = tel.elo_rating != null
+        ? `<b>${tel.elo_rating}</b><div class="mono muted">@ ${tel.elo_step ?? '?'}</div>`
+        : `<span class="muted">—</span>`;
+
+      const nextAction = e.status === 'running'
+        ? `<button class="sm" onclick="expAction('${esc(e.exp_id)}','pause')">Pause</button>`
+        : `<button class="sm primary" onclick="expAction('${esc(e.exp_id)}','resume')">Start</button>`;
+
+      return `<tr>
+        <td>
+          <b>${esc(e.exp_id)}</b> <span class="badge b-muted">${esc(e.mode)}</span>
+          <div class="mono muted">:${esc(e.port)} · step ${esc(rel.model_iter ?? tel.model_step ?? 0)}</div>
+        </td>
+        <td><span class="badge ${stCls}">${esc(stTxt)}</span></td>
+        <td>
+          <div class="bar green"><span style="width:${pct}%"></span></div>
+          <span class="mono"> ${tel.current_iteration || 0}/${e.end_iter}</span>
+          <div class="mono muted">iter SP: ${tel.sp_collected || 0}/${tel.sp_target || 50} · +${rel.games_injected || 0} remote (${rel.games_per_min || 0} g/m)</div>
+        </td>
+        <td>${balHtml}</td>
+        <td><b>${e.assigned_slots || 0}</b> slots</td>
+        <td>${eloHtml}</td>
+        <td>
+          <button class="sm" onclick="expAction('${esc(e.exp_id)}','priority',{priority:Math.max(0.5,+(${e.priority}-0.5).toFixed(1))})">-</button>
+          <span class="mono" style="margin:0 6px;">${e.priority.toFixed(1)}x</span>
+          <button class="sm" onclick="expAction('${esc(e.exp_id)}','priority',{priority:Math.min(10,+(${e.priority}+0.5).toFixed(1))})">+</button>
+        </td>
+        <td style="white-space:nowrap;">
+          ${nextAction}
+          <button class="sm danger" onclick="if(confirm('Remove ${esc(e.exp_id)} from cluster?')) expAction('${esc(e.exp_id)}','delete')">Remove</button>
+        </td>
+      </tr>`;
+    }).join('');
+  }
+
+  // Fleet & Workers
+  document.getElementById('fleet-event').textContent =
+    `Fleet status: ${s.fleet.last_event}` +
+    (s.fleet.next_provision_in_s > 0 ? ` · next provision probe in ${fmtDur(s.fleet.next_provision_in_s)}` : '');
+
+  const workerBySession = {};
+  const standaloneWorkers = [];
+  for (const w of s.workers) {
+    if (w.session_name) workerBySession[w.session_name] = w;
+    else standaloneWorkers.push(w);
+  }
+
+  const cards = [];
+  for (const vm of s.fleet.vms) {
+    const w = workerBySession[vm.session_name];
+    const pctAge = Math.min(100, Math.round(100 * vm.uptime_s / (s.fleet.max_vm_hours * 3600)));
+    const stBadge = vm.state === 'ready'
+      ? (vm.tunnel_connected ? '<span class="badge b-green">Ready · Tunnel OK</span>' : '<span class="badge b-amber">Tunnel Reconnecting</span>')
+      : `<span class="badge b-purple">${esc(vm.state)}</span>`;
+    const slotsHtml = w
+      ? w.slots.map(sl => `<div class="slot-row">
+          <span><b>Slot ${sl.slot_idx}</b> &rarr; ${sl.leased_exp_id ? `<span class="badge b-blue">${esc(sl.leased_exp_id)}</span>` : '<span class="muted">Idle</span>'}</span>
+          <span class="mono">${sl.games_per_min} g/m ${sl.model_iter != null ? `· @${sl.model_iter}` : ''}</span>
+        </div>`).join('')
+      : `<div class="muted mono">Waiting for worker agent registration (${esc(vm.bootstrap_mode || 'bootstrapping')})...</div>`;
+    const sys = w ? (w.sys || {}) : {};
+    const tierCuHr = vm.tier_gpu === 'L4' ? 2.73 : (vm.tier_gpu === 'T4' ? (vm.high_mem ? 2.17 : 1.32) : null);
+    const vmGpm = w ? w.slots.reduce((a, sl) => a + Number(sl.games_per_min || 0), 0) : 0;
+    const vmCu1k = (tierCuHr != null && vmGpm > 0) ? ((tierCuHr / (vmGpm * 60)) * 1000).toFixed(2) : null;
+    cards.push(`<div class="vm-card">
+      <div class="vm-head">
+        <div><b>${esc(vm.session_name)}</b> <span class="badge b-blue">${esc(vm.tier_gpu)}${vm.high_mem ? ' HM' : ''}</span></div>
+        ${stBadge}
+      </div>
+      <div class="mono muted">
+        Uptime ${fmtDur(vm.uptime_s)} / ${s.fleet.max_vm_hours}h
+        <span class="bar" style="width:70px; margin-left:6px;"><span style="width:${pctAge}%"></span></span>
+        ${sys.gpu_util != null ? ` · GPU ${sys.gpu_util}%` : ''}
+        ${sys.vram_used_mb != null ? ` · VRAM ${(sys.vram_used_mb/1024).toFixed(1)}/${(sys.vram_total_mb/1024).toFixed(1)} GB` : ''}
+      </div>
+      ${vmCu1k != null ? `<div class="mono" style="color:var(--accent);"><b>${vmCu1k} CU / 1k games</b> · ${vmGpm.toFixed(1)} g/m (${tierCuHr.toFixed(2)} CU/hr)</div>` : ''}
+      ${slotsHtml}
+      ${vm.last_error ? `<div class="mono" style="color:var(--red);">${esc(vm.last_error)}</div>` : ''}
+      <div style="display:flex; justify-content:flex-end;">
+        <button class="sm danger" onclick="stopVm('${esc(vm.session_name)}')">Stop VM</button>
+      </div>
+    </div>`);
+  }
+
+  for (const w of standaloneWorkers) {
+    const sys = w.sys || {};
+    const slotsHtml = w.slots.map(sl => `<div class="slot-row">
+      <span><b>Slot ${sl.slot_idx}</b> &rarr; ${sl.leased_exp_id ? `<span class="badge b-blue">${esc(sl.leased_exp_id)}</span>` : '<span class="muted">Idle</span>'}</span>
+      <span class="mono">${sl.games_per_min} g/m ${sl.model_iter != null ? `· @${sl.model_iter}` : ''}</span>
+    </div>`).join('');
+    const allocTxt = w.sp_threads != null
+      ? `${w.num_slots > 1 ? `${w.num_slots}×` : ''}${w.sp_threads}T` + (w.sp_batch != null ? ` · batch ${w.sp_batch}` : '')
+      : `${w.cpu_count}T host`;
+    const memTxt = sys.vram_used_mb != null
+      ? ` · VRAM ${(sys.vram_used_mb/1024).toFixed(1)}/${(sys.vram_total_mb/1024).toFixed(1)} GB`
+      : (sys.rss_mb != null ? ` · RAM ${sys.rss_mb >= 1024 ? (sys.rss_mb/1024).toFixed(1) + ' GB' : Math.round(sys.rss_mb) + ' MB'}` : '');
+    cards.push(`<div class="vm-card">
+      <div class="vm-head">
+        <div><b>${esc(w.worker_id)}</b> <span class="badge b-muted">${esc(w.accelerator)}</span></div>
+        <span class="badge b-green" title="Last heartbeat received ${w.last_seen_s}s ago">Online · hb ${w.last_seen_s}s</span>
+      </div>
+      <div class="mono muted">${esc(allocTxt)}${esc(memTxt)} · ${w.games_uploaded} games sent${sys.gpu_util != null ? ` · GPU ${sys.gpu_util}%` : ''}</div>
+      ${slotsHtml}
+      <div style="display:flex; justify-content:flex-end;">
+        <button class="sm danger" onclick="stopWorker('${esc(w.worker_id)}')">Stop Worker</button>
+      </div>
+    </div>`);
+  }
+
+  document.getElementById('fleet-grid').innerHTML = cards.length
+    ? cards.join('')
+    : `<div class="muted">No active workers yet. Set <b>Target VMs</b> (or check <b>Auto-Max</b>) to spin up Colab L4/T4 SP workers, or click <b>+ Local CPU Worker</b>.</div>`;
+}
+
+let historyPoints = [];
+let sysHistoryPoints = [];
+
+function fmtClock(ts) {
+  const d = new Date(ts * 1000);
+  return d.toTimeString().slice(0, 8);
+}
+
+function renderChart() {
+  const svg = document.getElementById('sp-chart-svg');
+  const tip = document.getElementById('sp-chart-tooltip');
+  const mode = document.getElementById('chart-mode-select').value;
+  const legend = document.getElementById('chart-legend');
+  legend.style.visibility = mode === 'rate' ? 'visible' : 'hidden';
+
+  const W = 960, H = 220;
+  const padL = 52, padR = 16, padT = 14, padB = 28;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const pts = historyPoints || [];
+  if (pts.length < 2) {
+    svg.innerHTML = `<text x="${W/2}" y="${H/2}" text-anchor="middle" fill="#8b98ab" font-size="13">Collecting SP rate samples (updates every 10s)...</text>`;
+    return;
+  }
+
+  const tMin = pts[0].ts;
+  const tMax = Math.max(tMin + 1, pts[pts.length - 1].ts);
+  const yVal = (p) => mode === 'rate' ? Number(p.total_gpm || 0) : Number(p.cumulative_games || 0);
+  let yMax = Math.max(1, ...pts.map(yVal));
+  if (mode === 'rate') yMax = Math.max(1, yMax * 1.15);
+  else yMax = Math.max(1, yMax * 1.08);
+  const yMin = mode === 'cum' ? Math.min(...pts.map(yVal)) : 0;
+  const ySpan = Math.max(1, yMax - yMin);
+
+  const sx = (ts) => padL + ((ts - tMin) / (tMax - tMin)) * plotW;
+  const sy = (v) => padT + plotH - ((v - yMin) / ySpan) * plotH;
+
+  const poly = (fn) => pts.map(p => `${sx(p.ts).toFixed(1)},${sy(fn(p)).toFixed(1)}`).join(' ');
+
+  // Horizontal grid + Y labels
+  let grid = '';
+  const yTicks = 4;
+  for (let i = 0; i <= yTicks; i++) {
+    const v = yMin + (ySpan * i) / yTicks;
+    const y = sy(v).toFixed(1);
+    const lbl = mode === 'rate' ? v.toFixed(v >= 10 ? 0 : 1) : Math.round(v).toString();
+    grid += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#253042" stroke-width="1"/>`;
+    grid += `<text x="${padL - 8}" y="${Number(y) + 4}" text-anchor="end" fill="#8b98ab" font-size="11">${lbl}</text>`;
+  }
+
+  // X time labels
+  const xTicks = 5;
+  for (let i = 0; i <= xTicks; i++) {
+    const t = tMin + ((tMax - tMin) * i) / xTicks;
+    const x = sx(t).toFixed(1);
+    grid += `<text x="${x}" y="${H - 8}" text-anchor="middle" fill="#8b98ab" font-size="11">${fmtClock(t)}</text>`;
+  }
+
+  const mainPts = poly(yVal);
+  const areaPts = `${sx(pts[0].ts).toFixed(1)},${(padT + plotH).toFixed(1)} ${mainPts} ${sx(pts[pts.length - 1].ts).toFixed(1)},${(padT + plotH).toFixed(1)}`;
+
+  let lines = `
+    <defs>
+      <linearGradient id="spGrad" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#4c9aff" stop-opacity="0.32"/>
+        <stop offset="100%" stop-color="#4c9aff" stop-opacity="0.02"/>
+      </linearGradient>
+    </defs>
+    ${grid}
+    <polygon points="${areaPts}" fill="url(#spGrad)"/>
+  `;
+  if (mode === 'rate') {
+    lines += `<polyline fill="none" stroke="#a371f7" stroke-width="1.6" stroke-dasharray="5,4" points="${poly(p => Number(p.colab_gpm || 0))}"/>`;
+    lines += `<polyline fill="none" stroke="#3fb950" stroke-width="1.6" stroke-dasharray="4,3" points="${poly(p => Number(p.local_gpm || 0))}"/>`;
+  }
+  lines += `<polyline fill="none" stroke="#4c9aff" stroke-width="2.2" points="${mainPts}"/>`;
+  lines += `<line id="chart-hover-line" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="#6e7f99" stroke-width="1" stroke-dasharray="3,3" style="display:none;"/>`;
+  lines += `<circle id="chart-hover-dot" cx="0" cy="0" r="4" fill="#4c9aff" stroke="#0f131a" stroke-width="2" style="display:none;"/>`;
+  svg.innerHTML = lines;
+
+  svg.onmousemove = (ev) => {
+    const rect = svg.getBoundingClientRect();
+    const relX = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * W;
+    const clampedX = Math.max(padL, Math.min(W - padR, relX));
+    const targetTs = tMin + ((clampedX - padL) / plotW) * (tMax - tMin);
+    let best = pts[0], bestDist = Infinity;
+    for (const p of pts) {
+      const d = Math.abs(p.ts - targetTs);
+      if (d < bestDist) { bestDist = d; best = p; }
+    }
+    const px = sx(best.ts), py = sy(yVal(best));
+    const hl = document.getElementById('chart-hover-line');
+    const hd = document.getElementById('chart-hover-dot');
+    if (hl && hd) {
+      hl.setAttribute('x1', px.toFixed(1)); hl.setAttribute('x2', px.toFixed(1)); hl.style.display = '';
+      hd.setAttribute('cx', px.toFixed(1)); hd.setAttribute('cy', py.toFixed(1)); hd.style.display = '';
+    }
+    tip.innerHTML =
+      `<div><b>${fmtClock(best.ts)}</b></div>` +
+      `<div>Total: <b>${Number(best.total_gpm).toFixed(1)} g/m</b></div>` +
+      `<div style="color:#d2a8ff;">Colab: ${Number(best.colab_gpm).toFixed(1)} g/m (${best.colab_vms} VMs)</div>` +
+      `<div style="color:#56d364;">Local: ${Number(best.local_gpm).toFixed(1)} g/m</div>` +
+      `<div class="muted">Slots: ${best.active_slots} · Cum: ${best.cumulative_games}</div>`;
+    tip.style.display = 'block';
+    const wrapW = document.getElementById('sp-chart-wrap').clientWidth;
+    const leftPx = (px / W) * wrapW;
+    tip.style.left = (leftPx > wrapW * 0.68 ? Math.max(8, leftPx - tip.offsetWidth - 12) : leftPx + 12) + 'px';
+    tip.style.top = '12px';
+  };
+  svg.onmouseleave = () => {
+    tip.style.display = 'none';
+    const hl = document.getElementById('chart-hover-line');
+    const hd = document.getElementById('chart-hover-dot');
+    if (hl) hl.style.display = 'none';
+    if (hd) hd.style.display = 'none';
+  };
+}
+
+function renderSysChart() {
+  const svg = document.getElementById('sys-chart-svg');
+  const tip = document.getElementById('sys-chart-tooltip');
+  const mode = document.getElementById('sys-chart-mode-select').value;
+  if (!svg || !tip) return;
+
+  const W = 960, H = 220;
+  const padL = 52, padR = 16, padT = 14, padB = 28;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const pts = sysHistoryPoints || [];
+  if (pts.length < 2) {
+    svg.innerHTML = `<text x="${W/2}" y="${H/2}" text-anchor="middle" fill="#8b98ab" font-size="13">Collecting local CPU / RAM / GPU / VRAM samples (updates every 10s)...</text>`;
+    return;
+  }
+
+  const tMin = pts[0].ts;
+  const tMax = Math.max(tMin + 1, pts[pts.length - 1].ts);
+  const sx = (ts) => padL + ((ts - tMin) / (tMax - tMin)) * plotW;
+  const sy = (v) => padT + plotH - (Math.max(0, Math.min(100, v)) / 100.0) * plotH;
+  const poly = (fn) => pts.map(p => `${sx(p.ts).toFixed(1)},${sy(fn(p)).toFixed(1)}`).join(' ');
+
+  let grid = '';
+  for (const v of [0, 25, 50, 75, 100]) {
+    const y = sy(v).toFixed(1);
+    grid += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#253042" stroke-width="1"/>`;
+    grid += `<text x="${padL - 8}" y="${Number(y) + 4}" text-anchor="end" fill="#8b98ab" font-size="11">${v}%</text>`;
+  }
+  const y85 = sy(85).toFixed(1);
+  grid += `<line x1="${padL}" y1="${y85}" x2="${W - padR}" y2="${y85}" stroke="#f85149" stroke-opacity="0.35" stroke-width="1" stroke-dasharray="4,4"/>`;
+
+  const xTicks = 5;
+  for (let i = 0; i <= xTicks; i++) {
+    const t = tMin + ((tMax - tMin) * i) / xTicks;
+    const x = sx(t).toFixed(1);
+    grid += `<text x="${x}" y="${H - 8}" text-anchor="middle" fill="#8b98ab" font-size="11">${fmtClock(t)}</text>`;
+  }
+
+  const showCpu = (mode === 'all' || mode === 'cpu_ram');
+  const showGpu = (mode === 'all' || mode === 'gpu_vram');
+  const series = [
+    { key: 'cpu_pct',  color: '#4c9aff', width: 2.0, dash: '',    show: showCpu },
+    { key: 'ram_pct',  color: '#3fb950', width: 1.8, dash: '5,3', show: showCpu },
+    { key: 'gpu_pct',  color: '#f0883e', width: 2.0, dash: '',    show: showGpu },
+    { key: 'vram_pct', color: '#a371f7', width: 1.8, dash: '4,3', show: showGpu },
+  ];
+
+  let lines = grid;
+  for (const s of series) {
+    if (!s.show) continue;
+    const dashAttr = s.dash ? ` stroke-dasharray="${s.dash}"` : '';
+    lines += `<polyline fill="none" stroke="${s.color}" stroke-width="${s.width}"${dashAttr} points="${poly(p => Number(p[s.key] || 0))}"/>`;
+  }
+  lines += `<line id="sys-hover-line" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="#6e7f99" stroke-width="1" stroke-dasharray="3,3" style="display:none;"/>`;
+  for (const s of series) {
+    lines += `<circle id="sys-hover-${s.key}" cx="0" cy="0" r="3.5" fill="${s.color}" stroke="#0f131a" stroke-width="1.8" style="display:none;"/>`;
+  }
+  svg.innerHTML = lines;
+
+  svg.onmousemove = (ev) => {
+    const rect = svg.getBoundingClientRect();
+    const relX = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * W;
+    const clampedX = Math.max(padL, Math.min(W - padR, relX));
+    const targetTs = tMin + ((clampedX - padL) / plotW) * (tMax - tMin);
+    let best = pts[0], bestDist = Infinity;
+    for (const p of pts) {
+      const d = Math.abs(p.ts - targetTs);
+      if (d < bestDist) { bestDist = d; best = p; }
+    }
+    const px = sx(best.ts);
+    const hl = document.getElementById('sys-hover-line');
+    if (hl) {
+      hl.setAttribute('x1', px.toFixed(1));
+      hl.setAttribute('x2', px.toFixed(1));
+      hl.style.display = '';
+    }
+    for (const s of series) {
+      const dot = document.getElementById(`sys-hover-${s.key}`);
+      if (!dot) continue;
+      if (s.show) {
+        dot.setAttribute('cx', px.toFixed(1));
+        dot.setAttribute('cy', sy(Number(best[s.key] || 0)).toFixed(1));
+        dot.style.display = '';
+      } else {
+        dot.style.display = 'none';
+      }
+    }
+    const ramGb = Number(best.ram_total_gb || 0) > 0
+      ? ` (${Number(best.ram_used_gb || 0).toFixed(1)} / ${Number(best.ram_total_gb).toFixed(1)} GB)` : '';
+    const vramMb = Number(best.vram_total_mb || 0) > 0
+      ? ` (${Math.round(Number(best.vram_used_mb || 0))} / ${Math.round(Number(best.vram_total_mb))} MiB)` : '';
+    tip.innerHTML =
+      `<div><b>${fmtClock(best.ts)}</b></div>` +
+      `<div style="color:#79b8ff;">CPU: <b>${Number(best.cpu_pct || 0).toFixed(1)}%</b></div>` +
+      `<div style="color:#56d364;">RAM: <b>${Number(best.ram_pct || 0).toFixed(1)}%</b>${ramGb}</div>` +
+      `<div style="color:#ffa657;">GPU: <b>${Number(best.gpu_pct || 0).toFixed(1)}%</b></div>` +
+      `<div style="color:#d2a8ff;">VRAM: <b>${Number(best.vram_pct || 0).toFixed(1)}%</b>${vramMb}</div>`;
+    tip.style.display = 'block';
+    const wrapW = document.getElementById('sys-chart-wrap').clientWidth;
+    const leftPx = (px / W) * wrapW;
+    tip.style.left = (leftPx > wrapW * 0.65 ? Math.max(8, leftPx - tip.offsetWidth - 12) : leftPx + 12) + 'px';
+    tip.style.top = '12px';
+  };
+  svg.onmouseleave = () => {
+    tip.style.display = 'none';
+    const hl = document.getElementById('sys-hover-line');
+    if (hl) hl.style.display = 'none';
+    for (const s of series) {
+      const dot = document.getElementById(`sys-hover-${s.key}`);
+      if (dot) dot.style.display = 'none';
+    }
+  };
+}
+
+async function refreshHistory() {
+  try {
+    const win = document.getElementById('chart-window-select').value || '3600';
+    const data = await api(`/api/history?window_s=${encodeURIComponent(win)}`);
+    historyPoints = data.points || [];
+    renderChart();
+  } catch (e) {}
+}
+
+async function refreshSysHistory() {
+  try {
+    const win = document.getElementById('sys-chart-window-select').value || '3600';
+    const data = await api(`/api/sys_history?window_s=${encodeURIComponent(win)}`);
+    sysHistoryPoints = data.points || [];
+    renderSysChart();
+  } catch (e) {}
+}
+
+let tickCount = 0;
+async function refresh() {
+  try {
+    const state = await api('/api/state');
+    document.getElementById('status-pill').className = 'badge b-green';
+    document.getElementById('status-pill').textContent = 'Live';
+    render(state);
+    if (tickCount % 4 === 0) {
+      refreshHistory();
+      refreshSysHistory();
+    }
+    tickCount++;
+  } catch (e) {
+    document.getElementById('status-pill').className = 'badge b-red';
+    document.getElementById('status-pill').textContent = 'Disconnected';
+  }
+}
+
+refresh();
+setInterval(refresh, 2500);
+</script>
+</body>
+</html>

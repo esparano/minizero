@@ -1,0 +1,635 @@
+"""Unit and end-to-end integration tests for MiniZero's distributed SP cluster."""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import pytest
+from werkzeug.serving import make_server
+
+from tools.sp_cluster.colab_fleet import (
+    ColabCLIClient,
+    ColabFleetManager,
+    ManagedColabVM,
+    parse_colab_usage,
+)
+from tools.sp_cluster.hub import ClusterHub, create_app
+from tools.sp_cluster.op_arbiter import OpArbiter
+from tools.sp_cluster.scheduler import (
+    ExperimentDemand,
+    SchedulerConfig,
+    WorkerSlotState,
+    compute_slot_assignments,
+)
+from tools.sp_cluster.worker_agent import WorkerAgent
+from tools.sp_cluster.zero_relay import ZeroServerRelay, read_run_telemetry
+
+
+# ---------------------------------------------------------------------------
+# Mock ZeroServer (speaks exact MiniZero ZeroServer TCP protocol)
+# ---------------------------------------------------------------------------
+
+class MockZeroServer:
+    def __init__(self, run_dir: Path, initial_model_iter: int = 0) -> None:
+        self.run_dir = Path(run_dir)
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        (self.run_dir / 'model').mkdir(exist_ok=True)
+        (self.run_dir / 'exp.cfg').write_text('actor_num_simulation=50\n', encoding='utf-8')
+        self.write_model(initial_model_iter, b'PT_BYTES_ITER_' + str(initial_model_iter).encode())
+
+        self.model_iter = initial_model_iter
+        self.received_games: List[str] = []
+        self.worker_infos: List[str] = []
+        self._clients: List[socket.socket] = []
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+
+        self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._srv.bind(('127.0.0.1', 0))
+        self.port = self._srv.getsockname()[1]
+        self._srv.listen(8)
+        self._srv.settimeout(0.2)
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._thread.start()
+
+    def write_model(self, model_iter: int, content: bytes) -> Path:
+        p = self.run_dir / 'model' / f'weight_iter_{model_iter}.pt'
+        p.write_bytes(content)
+        return p
+
+    def _accept_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            conn.settimeout(0.2)
+            with self._lock:
+                self._clients.append(conn)
+            threading.Thread(target=self._client_loop, args=(conn,), daemon=True).start()
+
+    def _client_loop(self, conn: socket.socket) -> None:
+        buf = b''
+        while not self._stop.is_set():
+            try:
+                chunk = conn.recv(65536)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+            while b'\n' in buf:
+                raw, buf = buf.split(b'\n', 1)
+                line = raw.decode('utf-8', errors='replace').strip()
+                if line.startswith('Info '):
+                    with self._lock:
+                        self.worker_infos.append(line)
+                    model_p = self.run_dir / 'model' / f'weight_iter_{self.model_iter}.pt'
+                    msgs = [
+                        f'Job_SelfPlay {self.run_dir} nn_file_name={model_p}:program_auto_seed=false:program_seed=42',
+                        'update_config zero_current_iteration=1',
+                        f'load_model {model_p}',
+                        'reset_actors',
+                        'start',
+                    ]
+                    conn.sendall(('\n'.join(msgs) + '\n').encode('utf-8'))
+                elif line.startswith('SelfPlay '):
+                    with self._lock:
+                        self.received_games.append(line)
+
+    def broadcast(self, cmd: str) -> None:
+        data = (cmd + '\n').encode('utf-8')
+        with self._lock:
+            for c in list(self._clients):
+                try:
+                    c.sendall(data)
+                except OSError:
+                    pass
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self._srv.close()
+        except OSError:
+            pass
+        with self._lock:
+            for c in self._clients:
+                try:
+                    c.close()
+                except OSError:
+                    pass
+            self._clients.clear()
+
+
+# ---------------------------------------------------------------------------
+# 1. Scheduler tests
+# ---------------------------------------------------------------------------
+
+def test_scheduler_single_exp_and_weighted_fair_share():
+    slots = [
+        WorkerSlotState('w1:0', 'w1', 'L4'),
+        WorkerSlotState('w1:1', 'w1', 'L4'),
+        WorkerSlotState('w2:0', 'w2', 'T4'),
+        WorkerSlotState('w2:1', 'w2', 'T4'),
+    ]
+    # Single active exp gets all 4 slots
+    a1 = compute_slot_assignments([ExperimentDemand('exp_a', priority=1.0, accepting_sp=True)], slots, now=100.0)
+    assert list(a1.values()) == ['exp_a'] * 4
+
+    # Two equal exps split evenly across fast+slow slots
+    exps = [
+        ExperimentDemand('exp_a', priority=1.0, accepting_sp=True, last_sp_time_s=60.0, last_op_time_s=20.0),
+        ExperimentDemand('exp_b', priority=1.0, accepting_sp=True, last_sp_time_s=60.0, last_op_time_s=20.0),
+    ]
+    a2 = compute_slot_assignments(exps, slots, now=100.0)
+    assert sum(1 for v in a2.values() if v == 'exp_a') == 2
+    assert sum(1 for v in a2.values() if v == 'exp_b') == 2
+
+    # Higher priority exp gets more slots
+    exps_prio = [
+        ExperimentDemand('exp_a', priority=3.0, accepting_sp=True, last_sp_time_s=60.0, last_op_time_s=20.0),
+        ExperimentDemand('exp_b', priority=1.0, accepting_sp=True, last_sp_time_s=60.0, last_op_time_s=20.0),
+    ]
+    a3 = compute_slot_assignments(exps_prio, slots, now=100.0)
+    assert sum(1 for v in a3.values() if v == 'exp_a') >= 3
+
+
+def test_scheduler_immediate_preemption_on_op_backpressure_and_sticky_lease():
+    cfg = SchedulerConfig(min_lease_s=120.0, switch_hysteresis=1.25)
+    slots = [
+        WorkerSlotState('w1:0', 'w1', 'L4', current_exp_id='exp_a', assigned_since=90.0),
+        WorkerSlotState('w1:1', 'w1', 'L4', current_exp_id='exp_a', assigned_since=90.0),
+    ]
+    # Lease is only 10s old (<120s) and exp_a is still accepting SP -> stays sticky on exp_a!
+    exps_both = [
+        ExperimentDemand('exp_a', priority=1.0, accepting_sp=True),
+        ExperimentDemand('exp_b', priority=2.0, accepting_sp=True),
+    ]
+    a_sticky = compute_slot_assignments(exps_both, slots, now=100.0, config=cfg)
+    assert a_sticky == {'w1:0': 'exp_a', 'w1:1': 'exp_a'}
+
+    # Now exp_a pauses SP due to OP backpressure (accepting_sp=False) -> IMMEDIATE switch to exp_b!
+    exps_bp = [
+        ExperimentDemand('exp_a', priority=1.0, accepting_sp=False, op_in_flight=True),
+        ExperimentDemand('exp_b', priority=1.0, accepting_sp=True),
+    ]
+    a_preempt = compute_slot_assignments(exps_bp, slots, now=100.0, config=cfg)
+    assert a_preempt == {'w1:0': 'exp_b', 'w1:1': 'exp_b'}
+
+    # Draining slots always become None
+    slots_drain = [WorkerSlotState('w1:0', 'w1', 'L4', current_exp_id='exp_b', assigned_since=95.0, draining=True)]
+    assert compute_slot_assignments(exps_bp, slots_drain, now=100.0, config=cfg) == {'w1:0': None}
+
+
+# ---------------------------------------------------------------------------
+# 2. ZeroServerRelay & telemetry tests
+# ---------------------------------------------------------------------------
+
+def test_zero_relay_protocol_and_telemetry(tmp_path: Path):
+    run_dir = tmp_path / 'run1'
+    srv = MockZeroServer(run_dir, initial_model_iter=300)
+    relay = ZeroServerRelay('run1', '127.0.0.1', srv.port, run_dir)
+    relay.start()
+    try:
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            snap = relay.snapshot()
+            if snap['connected'] and snap['sp_running'] and snap['model_iter'] == 300:
+                break
+            time.sleep(0.05)
+        snap = relay.snapshot()
+        assert snap['connected'] is True
+        assert snap['sp_running'] is True
+        assert snap['model_iter'] == 300
+        assert snap['model_sha256'] is not None
+
+        # Valid game delivery
+        ok, reason = relay.submit_game('SelfPlay true 10 10 1.0 (;GM[galcon]NM[weight_iter_300.pt];) #')
+        assert ok and reason == 'ok'
+        # Invalid & stale rejection
+        ok_bad, _ = relay.submit_game('not a game')
+        assert not ok_bad
+        ok_stale, reason_stale = relay.submit_game(
+            'SelfPlay true 10 10 1.0 (;NM[weight_iter_0.pt];) #',
+            max_model_lag_steps=100,
+        )
+        assert not ok_stale and 'stale_model' in reason_stale
+
+        # Wait for mock server to record game
+        time.sleep(0.15)
+        assert len(srv.received_games) == 1
+
+        # Server pauses SP -> relay reflects sp_running=False immediately
+        srv.broadcast('stop')
+        time.sleep(0.15)
+        assert relay.snapshot()['sp_running'] is False
+
+        # Telemetry parsing
+        (run_dir / 'Training.log').write_text(
+            '[2026/12/06_01:39:14.432] [Optimization] Start.\n'
+            '[2026/12/06_01:39:14.432] [Iteration] =====78=====\n'
+            '[2026/12/06_01:39:14.432] [SelfPlay] Start 22800\n'
+            '[2026/12/06_01:39:33.237] [Optimization] Finished.\n'
+            '[2026/12/06_01:39:55.059] [SelfPlay Progress] 24 / 50\n'
+            '[2026/12/06_01:40:31.983] [SelfPlay] Finished.\n'
+            '[2026/12/06_01:40:31.983] [SelfPlay Avg. Game Lengths] 382.560000\n',
+            encoding='utf-8',
+        )
+        (run_dir / 'elo_ladder').mkdir()
+        (run_dir / 'elo_ladder' / 'state.json').write_text(
+            json.dumps({'benchmark_history': [{'step': 22800, 'rating': 1425.4}]}),
+            encoding='utf-8',
+        )
+        tel = read_run_telemetry(run_dir)
+        assert tel.current_iteration == 78
+        assert tel.model_step == 22800
+        assert tel.last_op_time_s == pytest.approx(18.81, abs=0.05)
+        assert tel.last_sp_time_s == pytest.approx(77.55, abs=0.05)
+        assert tel.actor_learner_balance is not None and tel.actor_learner_balance < -0.5
+        assert tel.elo_rating == 1425.4
+    finally:
+        relay.stop()
+        srv.close()
+
+
+# ---------------------------------------------------------------------------
+# 3. OpArbiter tests
+# ---------------------------------------------------------------------------
+
+def test_op_arbiter_concurrency_and_priority():
+    arb = OpArbiter(max_concurrent=1)
+    t1 = arb.acquire('exp_low', priority=1.0, timeout_s=1.0)
+    assert t1 is not None
+    # Second caller cannot acquire while cap=1
+    assert arb.acquire('exp_other', priority=1.0, timeout_s=0.1) is None
+
+    order: List[str] = []
+
+    def waiter(name: str, prio: float) -> None:
+        tok = arb.acquire(name, priority=prio, timeout_s=3.0)
+        assert tok is not None
+        order.append(name)
+        time.sleep(0.05)
+        arb.release(tok)
+
+    th_low = threading.Thread(target=waiter, args=('low', 1.0))
+    th_high = threading.Thread(target=waiter, args=('high', 5.0))
+    th_low.start()
+    time.sleep(0.03)
+    th_high.start()
+    time.sleep(0.05)
+    arb.release(t1)
+    th_low.join(timeout=3.0)
+    th_high.join(timeout=3.0)
+    assert order == ['high', 'low']
+
+
+# ---------------------------------------------------------------------------
+# 4. Full End-to-End Integration Test (Mock ZeroServer <-> Hub <-> WorkerAgent)
+# ---------------------------------------------------------------------------
+
+_MOCK_SP_BINARY = f"""#!{sys.executable}
+import os, sys, threading, time
+
+running = False
+current_model = "weight_iter_0.pt"
+stop = False
+lock = threading.Lock()
+pid = os.getpid()
+
+def emit_loop():
+    seq = 0
+    while not stop:
+        with lock:
+            r = running
+            m = current_model
+        if r:
+            seq += 1
+            sys.stdout.write(f"SelfPlay true 5 5 1.0 (;GM[galcon]PID[{{pid}}]NM[{{os.path.basename(m)}}]SEQ[{{seq}}];) #\\n")
+            sys.stdout.flush()
+        time.sleep(0.08)
+
+threading.Thread(target=emit_loop, daemon=True).start()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if line.startswith("load_model "):
+        with lock:
+            current_model = line.split(" ", 1)[1].strip()
+    elif line == "start":
+        with lock:
+            running = True
+    elif line == "stop":
+        with lock:
+            running = False
+    elif line == "quit":
+        stop = True
+        break
+"""
+
+
+def test_e2e_hub_worker_hot_reload_and_experiment_switch(tmp_path: Path):
+    mock_bin = tmp_path / 'mock_minizero_galcon.py'
+    mock_bin.write_text(_MOCK_SP_BINARY, encoding='utf-8')
+    mock_bin.chmod(mock_bin.stat().st_mode | stat.S_IEXEC)
+
+    srv_a = MockZeroServer(tmp_path / 'exp_a', initial_model_iter=0)
+    srv_b = MockZeroServer(tmp_path / 'exp_b', initial_model_iter=0)
+
+    # Pick a free port for Flask Hub
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        hub_port = s.getsockname()[1]
+
+    hub = ClusterHub(
+        host='127.0.0.1',
+        port=hub_port,
+        state_dir=tmp_path / 'state',
+        start_background=False,
+        scheduler_cfg=SchedulerConfig(min_lease_s=60.0),
+    )
+    app = create_app(hub)
+    http_srv = make_server('127.0.0.1', hub_port, app, threaded=True)
+    http_thread = threading.Thread(target=http_srv.serve_forever, daemon=True)
+    http_thread.start()
+
+    agent = WorkerAgent(
+        hub_url=f'http://127.0.0.1:{hub_port}',
+        worker_id='test_worker_1',
+        sp_executable=str(mock_bin),
+        num_slots=1,
+        gpu='cpu',
+        sp_batch=8,
+        sp_threads=1,
+        cache_dir=str(tmp_path / 'worker_cache'),
+        heartbeat_interval_s=0.25,
+    )
+    agent_thread = threading.Thread(target=agent.run, daemon=True)
+
+    try:
+        # Attach exp_a
+        hub.experiments.attach_external(exp_id='exp_a', run_dir=str(srv_a.run_dir), port=srv_a.port, priority=1.0)
+        agent_thread.start()
+
+        # 1. Wait for games from weight_iter_0.pt to land in MockZeroServer A
+        deadline = time.time() + 10.0
+        while time.time() < deadline and not any('weight_iter_0.pt' in g for g in srv_a.received_games):
+            time.sleep(0.1)
+        assert any('weight_iter_0.pt' in g for g in srv_a.received_games), f'Got: {srv_a.received_games}'
+        pid_before = srv_a.received_games[0].split('PID[')[1].split(']')[0]
+
+        # 2. Hot-reload model weight_iter_300.pt WITHOUT restarting the mock subprocess!
+        p300 = srv_a.write_model(300, b'NEW_WEIGHTS_300')
+        srv_a.broadcast(f'load_model {p300}')
+        deadline = time.time() + 10.0
+        while time.time() < deadline and not any('weight_iter_300.pt' in g for g in srv_a.received_games):
+            time.sleep(0.1)
+        games_300 = [g for g in srv_a.received_games if 'weight_iter_300.pt' in g]
+        assert games_300, 'Expected hot-reloaded games using weight_iter_300.pt'
+        pid_after = games_300[0].split('PID[')[1].split(']')[0]
+        assert pid_before == pid_after, 'Subprocess should hot-reload load_model in-place without restarting'
+
+        # 2b. Brief single-experiment OP pause (stop -> start) preserves warm subprocess PID!
+        srv_a.broadcast('stop')
+        time.sleep(0.4)
+        srv_a.broadcast('start')
+        count_before_resume = len(srv_a.received_games)
+        deadline = time.time() + 6.0
+        while time.time() < deadline and len(srv_a.received_games) <= count_before_resume:
+            time.sleep(0.1)
+        assert len(srv_a.received_games) > count_before_resume
+        pid_after_pause = srv_a.received_games[-1].split('PID[')[1].split(']')[0]
+        assert pid_after_pause == pid_before, 'Brief single-exp OP pause must keep subprocess warm without restart'
+
+        # 3. Attach exp_b and pause exp_a -> slot switches immediately to exp_b!
+        hub.experiments.attach_external(exp_id='exp_b', run_dir=str(srv_b.run_dir), port=srv_b.port, priority=1.0)
+        hub.experiments.pause_experiment('exp_a')
+        deadline = time.time() + 10.0
+        while time.time() < deadline and len(srv_b.received_games) == 0:
+            time.sleep(0.1)
+        assert len(srv_b.received_games) > 0, 'Worker slot should immediately switch to exp_b when exp_a is paused'
+
+        # 4. Verify Dashboard HTML, /api/state (including local_cpu), /api/history, and /api/sys_history
+        hub.sample_sp_rate_history(force=True)
+        client = app.test_client()
+        assert client.get('/').status_code == 200
+        st = client.get('/api/state').get_json()
+        assert st['totals']['workers'] == 1
+        assert st['totals']['cumulative_games'] >= 2
+        assert st['local_cpu']['cores'] >= 1
+        assert len(st['experiments']) == 2
+        hist = client.get('/api/history?window_s=3600').get_json()
+        assert hist['ok'] is True and len(hist['points']) >= 1
+        sys_hist = client.get('/api/sys_history?window_s=3600').get_json()
+        assert sys_hist['ok'] is True and len(sys_hist['points']) >= 1
+    finally:
+        agent.stop()
+        agent_thread.join(timeout=5.0)
+        http_srv.shutdown()
+        hub.stop()
+        srv_a.close()
+        srv_b.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. ColabFleetManager guardrails, fallback, recycling, and idle shutdown
+# ---------------------------------------------------------------------------
+
+class FakeColabCLI(ColabCLIClient):
+    def __init__(self, *, fail_l4: bool = False, fail_all: bool = False) -> None:
+        super().__init__(colab_bin='fake_colab')
+        self.fail_l4 = fail_l4
+        self.fail_all = fail_all
+        self.created: List[tuple] = []
+        self.stopped: List[str] = []
+        self.uploads: List[str] = []
+
+    def new_session(self, session: str, gpu: str, high_mem: bool = False) -> str:
+        # Preserve real guardrail check!
+        if gpu.upper() in ('A100', 'H100', 'G4', 'V100'):
+            return super().new_session(session, gpu, high_mem)
+        if self.fail_all:
+            raise RuntimeError('HTTP 429 quota exceeded: max concurrent runtimes reached')
+        if self.fail_l4 and gpu.upper() == 'L4':
+            raise RuntimeError('HTTP 503 L4 temporarily unavailable')
+        self.created.append((session, gpu.upper(), high_mem))
+        return 'ok'
+
+    def stop_session(self, session: str) -> str:
+        self.stopped.append(session)
+        return 'stopped'
+
+    def usage(self) -> Dict[str, Any]:
+        return parse_colab_usage('Current balance: 2400.0 compute units\nUsage rate: 2.73/hr\nActive assignments: 1\n')
+
+    def upload(self, session: str, local_path: Path, remote_path: str, retries: int = 3) -> None:
+        self.uploads.append(remote_path)
+
+    def exec_python(self, session: str, code: str, *, timeout_s: float = 600.0) -> Dict[str, Any]:
+        if 'torch_version' in code:
+            return {'torch_version': '2.14.0+cu130', 'cuda_version': '13.0', 'gpu': 'Tesla T4', 'cpus': 8}
+        return {'ok': True, 'ld_path': '/usr/lib', 'pid': 1234}
+
+
+def test_colab_fleet_guardrail_fallback_recycle_and_idle_shutdown(tmp_path: Path):
+    # 1. Hard GPU guardrail blocks A100/H100/G4
+    cli = FakeColabCLI(fail_l4=True)
+    with pytest.raises(ValueError, match='guardrail'):
+        cli.new_session('bad', gpu='A100')
+
+    # Pre-seed binary cache so bootstrap takes the fast prebuilt path
+    bin_cache = tmp_path / 'bin_cache'
+    bin_cache.mkdir()
+    mz_dir = tmp_path / 'MiniZero'
+    gb_dir = tmp_path / 'galcon'
+    mz_dir.mkdir()
+    gb_dir.mkdir()
+    from tools.sp_cluster.colab_fleet import compute_source_fingerprint
+    fp = compute_source_fingerprint(mz_dir, gb_dir)
+    cached_bin = bin_cache / f'minizero_galcon_{fp}_torch_2.14.0_cu130.tar.gz'
+    cached_bin.write_bytes(b'X' * 200_000)
+
+    now = [1000.0]
+    demand = [True]
+
+    def fake_tunnel(vm: ManagedColabVM) -> None:
+        vm.tunnel_connected = True
+
+    fleet = ColabFleetManager(
+        local_hub_port=8788,
+        has_sp_demand_fn=lambda: demand[0],
+        cli=cli,
+        minizero_dir=str(mz_dir),
+        galcon_dir=str(gb_dir),
+        bin_cache_dir=bin_cache,
+        max_vms=4,
+        target_vms=1,
+        auto_scale=False,
+        allow_t4_fallback=True,
+        max_vm_hours=22.0,
+        idle_shutdown_s=300.0,
+        clock=lambda: now[0],
+        tunnel_launcher=fake_tunnel,
+    )
+
+    # 2. L4 fails with 503 -> cleanly falls back to T4 --high-mem using prebuilt binary cache!
+    fleet._provision_one_vm()
+    snap = fleet.snapshot()
+    assert len(snap['vms']) == 1
+    assert snap['vms'][0]['tier_gpu'] == 'T4'
+    assert snap['vms'][0]['high_mem'] is True
+    assert snap['vms'][0]['bootstrap_mode'] == 'prebuilt'
+    assert snap['vms'][0]['state'] == 'ready'
+
+    # 3. Brief 30s dip in demand does NOT kill VM (< 300s idle_shutdown_s)
+    demand[0] = False
+    now[0] += 30.0
+    fleet.tick_once()
+    assert len(fleet.snapshot()['vms']) == 1
+
+    # 4. Demand returns, then VM exceeds 22h -> rolling recycle stops it cleanly
+    demand[0] = True
+    now[0] += 22.1 * 3600.0
+    fleet.tick_once()
+    assert any(s.startswith('mz-sp-1-') for s in cli.stopped)
+
+    # Wait briefly if replacement thread spawned, then verify idle auto-shutdown after >300s
+    time.sleep(0.2)
+    demand[0] = False
+    now[0] += 350.0
+    fleet.tick_once()
+    assert len(fleet.snapshot()['vms']) == 0
+
+
+def test_colab_fleet_quota_backoff(tmp_path: Path):
+    cli = FakeColabCLI(fail_all=True)
+    now = [5000.0]
+    fleet = ColabFleetManager(
+        local_hub_port=8788,
+        has_sp_demand_fn=lambda: True,
+        cli=cli,
+        bin_cache_dir=tmp_path / 'cache',
+        max_vms=4,
+        auto_scale=True,
+        quota_backoff_s=600.0,
+        clock=lambda: now[0],
+    )
+    fleet._provision_one_vm()
+    snap = fleet.snapshot()
+    assert len(snap['vms']) == 0
+    # Fast recovery (180s) when 0 VMs are running
+    assert snap['next_provision_in_s'] == pytest.approx(180.0, abs=1.0)
+
+
+def test_local_cpu_worker_autoscale_up_and_smart_down(tmp_path: Path):
+    hub = ClusterHub(
+        host='127.0.0.1',
+        port=18999,
+        state_dir=tmp_path / 'state',
+        start_background=False,
+    )
+    spawned_ids: List[str] = []
+
+    def fake_spawn(*, gpu='cpu', num_slots=1, sp_batch=16, sp_threads=4):
+        wid = f'local_cpu_fake_{len(spawned_ids) + 1}'
+        spawned_ids.append(wid)
+        hub.register_worker({
+            'worker_id': wid,
+            'hostname': 'local',
+            'accelerator': 'CPU',
+            'gpu_name': 'CPU',
+            'cpu_count': 32,
+            'num_slots': num_slots,
+        })
+        return {'ok': True, 'worker_id': wid, 'pid': 9999}
+
+    hub.spawn_local_worker = fake_spawn  # type: ignore
+    hub._has_any_sp_demand = lambda: True  # type: ignore
+
+    # Fake two experiments with different priorities (high=5.0 vs low=1.0)
+    hub.experiments.get_demands = lambda: [  # type: ignore
+        ExperimentDemand('exp_high', priority=5.0, accepting_sp=True, last_sp_time_s=80.0, last_op_time_s=15.0),
+        ExperimentDemand('exp_low', priority=1.0, accepting_sp=True, last_sp_time_s=20.0, last_op_time_s=20.0),
+    ]
+
+    try:
+        # 1. Scale up 0 -> 3 spawns 3 workers
+        snap = hub.configure_local_cpu(target_workers=3, sp_threads=4)
+        assert snap['target_workers'] == 3
+        assert snap['active_workers'] == 3
+        assert len(spawned_ids) == 3
+
+        # Assign leases: w1 -> idle, w2 -> exp_low, w3 -> exp_high
+        hub._workers['local_cpu_fake_1'].slot_leases = {0: (None, 0.0)}
+        hub._workers['local_cpu_fake_2'].slot_leases = {0: ('exp_low', 100.0)}
+        hub._workers['local_cpu_fake_3'].slot_leases = {0: ('exp_high', 100.0)}
+
+        # 2. Scale down 3 -> 1 should evict idle (w1) and low-priority (w2), keeping high-priority (w3)!
+        snap2 = hub.configure_local_cpu(target_workers=1)
+        assert snap2['active_workers'] == 1
+        assert snap2['worker_ids'] == ['local_cpu_fake_3']
+        assert hub._workers['local_cpu_fake_1'].shutdown_requested is True
+        assert hub._workers['local_cpu_fake_2'].shutdown_requested is True
+        assert hub._workers['local_cpu_fake_3'].shutdown_requested is False
+
+        # 3. Manually stopping w3 decrements target_workers 1 -> 0 so it isn't respawned
+        hub.stop_worker('local_cpu_fake_3')
+        snap3 = hub.local_cpu_pool_snapshot()
+        assert snap3['target_workers'] == 0
+        assert snap3['active_workers'] == 0
+    finally:
+        hub.stop()

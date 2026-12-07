@@ -20,7 +20,8 @@ MiniZero Galcon Experiment & Engineering TODOs
 3. Algorithm & MCTS Ideas (AlphaZero / Sampled AlphaZero)
 ---------------------------------------------------------
 [ ] Configurable interior FPU reduction: compare MiniZero's built-in pessimistic FPU ((sum_Q - 1) / (n + 1)) against KataGo/LC0 policy-mass-scaled FPU (parent_v - c_fpu * sqrt(visited_policy_mass)) via frozen-weight H2H before training.
-[ ] Playout Cap Randomization (KataGo-style): e.g. 25% full 200-400-sim turns (policy target trained) + 75% fast 32-50-sim turns (value target trained) for stronger search at lower wall-clock cost.
+[ ] [HIGH PRIORITY] Decoupled wider sampling (`actor_sampled_action_size=16`, `actor_gumbel_sample_size=8` at `50` sims on `20p` + `val_scale=0.10`): test casting a wider `K=16` candidate net at every node (better discovery on `86k`-action `20p` maps and lower-variance empirical prior) while keeping `m=8` Sequential Halving at the root (`2 -> 6 -> ~15` visits) to preserve full search depth at zero extra NN eval cost (vs. `K=16, m=16` thinning root visits or `sims=100` costing `2×` wall-clock).
+[ ] Playout Cap Randomization (KataGo-style, prioritized after `mz-l4-20p-ab2` Arm 4 `sims=100, K=16, m=16` beat Arm 3 `6L×128d` by `+98..+258 Elo` at matched `12k–42k` steps at `1.84×` wall-clock cost): stack on `4L×80d` + `learner_value_loss_scale=0.10` with ~25% full `100–150`-sim / `K=16, m=16` turns (train policy + pct + value) + ~75% fast `20–30`-sim / `K=8, m=8` turns (train value only, policy/pct loss masked via SGF flag) to capture deeper/broader search targets at `~40–55` avg sims/ply and higher unique games/hr.
 [ ] Value head & auxiliary targets:
     - Compare scalar tanh MSE (gamma=1.0) vs. 3-bin categorical WDL {-1, 0, +1} and gamma=0.99.
     - Add KataGo-style auxiliary heads (final ship/production margin, per-planet end-of-game ownership) to give dense gradient signal beyond +/-1 game outcomes.
