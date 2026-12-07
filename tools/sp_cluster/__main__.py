@@ -65,6 +65,7 @@ def cmd_hub(args: argparse.Namespace) -> int:
         local_gpu=args.local_gpu,
         max_concurrent_ops=args.max_ops,
         max_local_gpu_workers=args.max_local_gpu_workers,
+        pause_local_sp_during_op=args.pause_local_sp_during_op,
         max_vms=args.max_vms,
         target_vms=args.target_vms,
         auto_scale=args.auto_scale,
@@ -184,6 +185,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_hub.add_argument('--local-gpu', default='0')
     p_hub.add_argument('--max-ops', type=int, default=2, help='Max simultaneous local GPU OP learners')
     p_hub.add_argument('--max-local-gpu-workers', type=int, default=2, help='Max local GPU SP workers (serialized via GPU flock)')
+    p_hub.add_argument('--pause-local-sp-during-op', action='store_true', help='Coarsely pause local GPU SP workers during OP (unneeded when GPU flock is active)')
     p_hub.add_argument('--default-wave-s', type=float, default=600.0, help='Fallback estimated SP wave duration in seconds before first wave is measured')
     p_hub.add_argument('--wave-commit-fraction', type=float, default=0.30, help='Never preempt a wave past this fraction of its expected duration (default 0.30)')
     p_hub.add_argument('--max-vms', type=int, default=4, help='Hard cap on concurrent Colab VMs (max 4)')

@@ -785,3 +785,56 @@ def test_gpu_process_lock_cross_process_mutual_exclusion(tmp_path: Path, monkeyp
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+
+
+def test_pause_local_sp_during_op_toggle(tmp_path: Path):
+    srv = MockZeroServer(tmp_path / 'exp_op', initial_model_iter=0)
+    hub = ClusterHub(
+        host='127.0.0.1',
+        port=18998,
+        state_dir=tmp_path / 'state',
+        pause_local_sp_during_op=False,
+        start_background=False,
+    )
+    app = create_app(hub)
+    client = app.test_client()
+    try:
+        hub.experiments.attach_external(exp_id='exp_op', run_dir=str(srv.run_dir), port=srv.port, priority=1.0)
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            r = hub.experiments.get_relay('exp_op')
+            if r and r.snapshot().get('connected') and r.snapshot().get('model_iter') == 0:
+                break
+            time.sleep(0.05)
+
+        hub.register_worker({
+            'worker_id': 'local_gpu_test',
+            'hostname': 'local',
+            'accelerator': 'RTX5080',
+            'gpu_name': 'NVIDIA GeForce RTX 5080',
+            'cpu_count': 24,
+            'num_slots': 1,
+        })
+        tok = hub.op_arbiter.acquire('exp_op', priority=1.0, timeout_s=1.0)
+        assert tok is not None
+
+        # Default False: local GPU SP stays UNPAUSED during active OP (GPU flock handles mutual exclusion)
+        hb_off = hub.handle_heartbeat('local_gpu_test', {'slots': []})
+        assert hb_off['assignments']['0']['paused'] is False
+
+        # Live toggle True via /api/op_gate/config: local GPU SP pauses during active OP
+        res = client.post('/api/op_gate/config', json={'pause_local_sp_during_op': True}).get_json()
+        assert res['ok'] is True
+        assert res['op_arbiter']['pause_local_sp_during_op'] is True
+        hb_on = hub.handle_heartbeat('local_gpu_test', {'slots': []})
+        assert hb_on['assignments']['0']['paused'] is True
+
+        # Toggle back to False
+        res2 = client.post('/api/op_gate/config', json={'pause_local_sp_during_op': False}).get_json()
+        assert res2['op_arbiter']['pause_local_sp_during_op'] is False
+        hb_off2 = hub.handle_heartbeat('local_gpu_test', {'slots': []})
+        assert hb_off2['assignments']['0']['paused'] is False
+        hub.op_arbiter.release(tok)
+    finally:
+        hub.stop()
+        srv.close()

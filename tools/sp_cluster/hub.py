@@ -241,6 +241,7 @@ class ClusterHub:
         local_gpu: str = '0',
         max_concurrent_ops: int = 2,
         max_local_gpu_workers: int = 2,
+        pause_local_sp_during_op: bool = False,
         max_vms: int = 4,
         target_vms: int = 0,
         auto_scale: bool = False,
@@ -291,6 +292,7 @@ class ClusterHub:
         self._local_cpu_threads: int = int(self.store.get_setting('local_cpu_threads', 4))
         self._local_cpu_batch: int = int(self.store.get_setting('local_cpu_batch', 16))
         self._max_local_gpu_workers: int = max(1, int(self.store.get_setting('max_local_gpu_workers', max_local_gpu_workers)))
+        self._pause_local_sp_during_op: bool = bool(self.store.get_setting('pause_local_sp_during_op', pause_local_sp_during_op))
         # Shared measured wave duration cache keyed by (exp_id, accelerator, sp_batch)
         self._peer_wave_durations: Dict[tuple, float] = {}
         self._cumulative_games: int = self.store.get_last_cumulative_games()
@@ -533,7 +535,7 @@ class ClusterHub:
                     'model_sha256': rsnap.get('model_sha256'),
                     'updated_conf_str': rsnap.get('updated_conf_str') or '',
                     'reset_seq': rsnap.get('reset_seq') or 0,
-                    'paused': (not bool(rsnap.get('sp_running'))) or (is_local_gpu and local_op_active),
+                    'paused': (not bool(rsnap.get('sp_running'))) or (self._pause_local_sp_during_op and is_local_gpu and local_op_active),
                 }
         return {'ok': True, 'shutdown': shutdown, 'assignments': assignments}
 
@@ -827,7 +829,7 @@ class ClusterHub:
             'local_gpu': _sample_local_gpu(),
             'local_cpu': _sample_local_cpu(),
             'local_cpu_pool': self.local_cpu_pool_snapshot(),
-            'op_arbiter': self.op_arbiter.snapshot(),
+            'op_arbiter': {**self.op_arbiter.snapshot(), 'pause_local_sp_during_op': self._pause_local_sp_during_op},
             'op_throttle': _read_op_throttle(),
             'fleet': self.fleet.snapshot(),
             'workers': workers_list,
@@ -974,7 +976,7 @@ def create_app(hub: ClusterHub) -> Flask:
         exp = hub.store.get_experiment(exp_id)
         priority = float(exp['priority']) if exp else 1.0
         token = hub.op_arbiter.acquire(exp_id, priority=priority, timeout_s=timeout_s)
-        if token is not None:
+        if token is not None and hub._pause_local_sp_during_op:
             hub.wait_for_local_gpu_sp_paused(timeout_s=3.0)
         return jsonify({'ok': token is not None, 'token': token})
 
@@ -993,7 +995,13 @@ def create_app(hub: ClusterHub) -> Flask:
         if 'max_concurrent' in data:
             val = hub.op_arbiter.set_max_concurrent(int(data['max_concurrent']))
             hub.store.set_setting('max_concurrent_ops', val)
-        return jsonify({'ok': True, 'op_arbiter': hub.op_arbiter.snapshot()})
+        if 'pause_local_sp_during_op' in data:
+            hub._pause_local_sp_during_op = bool(data['pause_local_sp_during_op'])
+            hub.store.set_setting('pause_local_sp_during_op', hub._pause_local_sp_during_op)
+        return jsonify({
+            'ok': True,
+            'op_arbiter': {**hub.op_arbiter.snapshot(), 'pause_local_sp_during_op': hub._pause_local_sp_during_op},
+        })
 
     @app.route('/api/op_throttle', methods=['GET', 'POST'])
     def api_op_throttle():
