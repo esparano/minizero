@@ -127,6 +127,7 @@ public:
         is_multiselect_ = false;
         ms_d_model_ = 0;
         ms_hidden_dim_ = 0;
+        ms_sel_fleet_bias_ = 0.0f;
         has_forward_with_counts_ = false;
         entity_max_planets_ = 0;
         entity_max_fleets_per_side_ = 0;
@@ -164,6 +165,7 @@ public:
         ms_sel_extra_w_.clear();
         ms_sel_out_w_.clear();
         ms_sel_out_b_.clear();
+        ms_sel_fleet_bias_ = 0.0f;
         ms_pct_glob_w_.clear();
         ms_pct_tgt_w_.clear();
         ms_pct_tgt_b_.clear();
@@ -215,6 +217,11 @@ public:
                 copy_vec(wdict.at("sel_extra_w").toTensor(), ms_sel_extra_w_);
                 copy_vec(wdict.at("sel_out_w").toTensor(), ms_sel_out_w_);
                 copy_vec(wdict.at("sel_out_b").toTensor(), ms_sel_out_b_);
+                ms_sel_fleet_bias_ = 0.0f;
+                if (wdict.contains("sel_fleet_bias")) {
+                    torch::Tensor fb = wdict.at("sel_fleet_bias").toTensor().to(at::kCPU).to(torch::kFloat32).contiguous();
+                    if (fb.numel() > 0) { ms_sel_fleet_bias_ = fb.data_ptr<float>()[0]; }
+                }
                 copy_vec(wdict.at("pct_glob_w").toTensor(), ms_pct_glob_w_);
                 copy_vec(wdict.at("pct_tgt_w").toTensor(), ms_pct_tgt_w_);
                 copy_vec(wdict.at("pct_tgt_b").toTensor(), ms_pct_tgt_b_);
@@ -262,7 +269,7 @@ public:
         const float* __restrict__ tgt_w, const float* __restrict__ tgt_b,
         const float* __restrict__ own_w, const float* __restrict__ prod_w,
         const float* __restrict__ extra_w,
-        const float* __restrict__ out_w, float out_b,
+        const float* __restrict__ out_w, float out_b, float fleet_bias,
         float* __restrict__ out_p, float* __restrict__ out_f)
     {
         const float* __restrict__ t_row = base + static_cast<size_t>(1 + target_idx) * static_cast<size_t>(stride);
@@ -311,7 +318,7 @@ public:
                     acc[h] += col[h] * ec;
                 }
             }
-            float out_val = out_b;
+            float out_val = out_b + is_fleet * fleet_bias;
             for (int h = 0; h < h_dim; ++h) {
                 if (acc[h] > 0.0f) { out_val += out_w[h] * acc[h]; }
             }
@@ -358,7 +365,7 @@ public:
                 ms_sel_tgt_w_.data(), ms_sel_tgt_b_.data(),
                 ms_sel_own_w_.data(), ms_sel_prod_w_.data(),
                 ms_sel_extra_w_.data(),
-                ms_sel_out_w_.data(), ms_sel_out_b_[0],
+                ms_sel_out_w_.data(), ms_sel_out_b_[0], ms_sel_fleet_bias_,
                 out_p_logits.data(), out_f_logits.data());
             return;
         }
@@ -410,7 +417,7 @@ public:
                     acc[h] += col[h] * ec;
                 }
             }
-            float out_val = ms_sel_out_b_[0];
+            float out_val = ms_sel_out_b_[0] + is_fleet * ms_sel_fleet_bias_;
             for (int h = 0; h < h_dim; ++h) {
                 if (acc[h] > 0.0f) { out_val += ms_sel_out_w_[static_cast<size_t>(h)] * acc[h]; }
             }
@@ -825,6 +832,7 @@ protected:
     std::vector<float> ms_sel_extra_w_;
     std::vector<float> ms_sel_out_w_;
     std::vector<float> ms_sel_out_b_;
+    float ms_sel_fleet_bias_;
     std::vector<float> ms_pct_glob_w_;
     std::vector<float> ms_pct_tgt_w_;
     std::vector<float> ms_pct_tgt_b_;

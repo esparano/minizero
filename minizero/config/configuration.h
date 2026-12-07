@@ -35,6 +35,7 @@ extern float actor_gumbel_sigma_visit_c;
 extern float actor_gumbel_sigma_scale_c;
 extern bool actor_use_sampled_actions;
 extern int actor_sampled_action_size;
+extern int actor_sampled_root_action_size;
 extern bool actor_sampled_with_replacement;
 extern float actor_sampled_root_temperature;
 extern float actor_multiselect_mask_temp;

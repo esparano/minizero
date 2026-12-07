@@ -297,8 +297,9 @@ std::vector<MCTS::ActionCandidate> ZeroActor::sampleActionCandidates(network::Fl
     };
 
     // Apply root proposal temperature only when exploration noise is enabled (eval stays at tau=1.0)
-    const bool use_root_temp = is_root && (config::actor_use_gumbel_noise || config::actor_use_dirichlet_noise) && config::actor_sampled_root_temperature > 0.0f && std::abs(config::actor_sampled_root_temperature - 1.0f) > 1e-6f;
-    const int num_samples = std::max(1, config::actor_sampled_action_size);
+    const bool explore_root = is_root && (config::actor_use_gumbel_noise || config::actor_use_dirichlet_noise);
+    const bool use_root_temp = explore_root && config::actor_sampled_root_temperature > 0.0f && std::abs(config::actor_sampled_root_temperature - 1.0f) > 1e-6f;
+    const int num_samples = std::max(1, (explore_root && config::actor_sampled_root_action_size > 0) ? config::actor_sampled_root_action_size : config::actor_sampled_action_size);
     std::vector<MCTS::ActionCandidate> action_candidates;
 
     // Fast path for unmasked interior MuZero nodes with replacement: reuse precomputed softmax pi directly
@@ -711,8 +712,8 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
             return out;
         }
 
-        const int num_samples = std::max(1, config::actor_sampled_action_size);
         const bool explore_root = is_root && (config::actor_use_gumbel_noise || config::actor_use_dirichlet_noise);
+        const int num_samples = std::max(1, (explore_root && config::actor_sampled_root_action_size > 0) ? config::actor_sampled_root_action_size : config::actor_sampled_action_size);
         const double inv_mask_temp = explore_root ? inv_mask_temp_cfg : 1.0;
         const bool greedy_first = config::actor_multiselect_greedy_first_draw || !explore_root;
         const bool flip_on_collision = explore_root && config::actor_multiselect_flip_on_collision;
@@ -1026,7 +1027,8 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
 
         // Fast two-stage i.i.d. sampling with replacement + exact chain-rule IS correction.
         if (config::actor_use_sampled_actions && config::actor_sampled_with_replacement) {
-            const int num_samples = std::max(1, config::actor_sampled_action_size);
+            const bool explore_root = is_root && (config::actor_use_gumbel_noise || config::actor_use_dirichlet_noise);
+            const int num_samples = std::max(1, (explore_root && config::actor_sampled_root_action_size > 0) ? config::actor_sampled_root_action_size : config::actor_sampled_action_size);
             std::discrete_distribution<size_t> pair_dist(beta_pair.begin(), beta_pair.end());
 
             struct DrawnAction {

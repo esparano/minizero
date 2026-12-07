@@ -162,7 +162,7 @@ def test_ms_network_torchscript_and_console_smoke(tmp_path: Path):
     assert reloaded.is_multiselect()
     wdict = reloaded.get_multiselect_head_weights()
     for k in (
-        "sel_own_w", "sel_tgt_w", "sel_tgt_b", "sel_prod_w", "sel_extra_w", "sel_out_w", "sel_out_b",
+        "sel_own_w", "sel_tgt_w", "sel_tgt_b", "sel_prod_w", "sel_extra_w", "sel_out_w", "sel_out_b", "sel_fleet_bias",
         "pct_glob_w", "pct_tgt_w", "pct_tgt_b", "pct_sel_w", "pct_out_w", "pct_out_b",
     ):
         assert k in wdict, f"Missing weight key {k}"
@@ -344,3 +344,114 @@ def test_ms_e2e_cpu_training_and_bot_eval(tmp_path: Path):
     assert res0["waffleopt"]["games"] == 2
     res8 = evaluate(model_pt, run_dir / f"{run_name}.cfg", ["waffleopt"], num_seeds=1, simulations=8, gpu_id=-1, base_seed=50000)
     assert res8["waffleopt"]["games"] == 2
+
+
+def test_ms_sparse_init_root_k_and_lean_sgf(tmp_path: Path):
+    """Verify sparse negative mask init (planets -1.2, fleets -2.7), decoupled K_root=16/K=8, and <=8 SGF P[] entries."""
+    import re
+    from build.galcon import minizero_py as mz_py
+    from minizero.network.py.create_network import create_network
+
+    assert mz_py.load_config_string(_load_ms_cfg_str(num_planets=8, max_steps=60))
+    env = mz_py.Environment()
+    env.reset_seed(77)
+    planets = env.get_planets()
+    p_id = [int(p["id"]) for p in planets]
+    p_owner = [1, 1, 1, 2, 2, 0, 0, 0]
+    p_ships = [50.0, 40.0, 30.0, 50.0, 40.0, 10.0, 10.0, 10.0]
+    p_x = [float(p["x"]) for p in planets]
+    p_y = [float(p["y"]) for p in planets]
+    p_prod = [float(p["production"]) for p in planets]
+    p_radius = [float(p["radius"]) for p in planets]
+    env.reset_with_planets(p_id, p_owner, p_ships, p_x, p_y, p_prod, p_radius, 77)
+    assert env.step_simultaneous(["MS5_50_4_0"], ["PASS"])
+    env.set_turn(1)
+
+    net = create_network(
+        game_name=env.name(),
+        num_input_channels=mz_py.get_nn_num_input_channels(),
+        input_channel_height=mz_py.get_nn_input_channel_height(),
+        input_channel_width=mz_py.get_nn_input_channel_width(),
+        num_hidden_channels=32,
+        hidden_channel_height=mz_py.get_nn_hidden_channel_height(),
+        hidden_channel_width=mz_py.get_nn_hidden_channel_width(),
+        num_action_feature_channels=mz_py.get_nn_num_action_feature_channels(),
+        num_blocks=2,
+        action_size=mz_py.get_nn_action_size(),
+        num_value_hidden_channels=32,
+        discrete_value_size=mz_py.get_nn_discrete_value_size(),
+        network_type_name="alphazero",
+        norm_type="LN",
+        policy_head_type="factored_spatial",
+        policy_head_embed_dim=32,
+        block_type="entity_transformer_fast",
+        num_send_pcts=20,
+        pair_action_size=mz_py.get_nn_pair_action_size(),
+        pct_head_hidden_dim=32,
+        max_planets=64,
+        max_fleets_per_side=50,
+        use_aux_heads=True,
+        enable_multiselect=True,
+        multiselect_hidden_dim=32,
+    )
+    net.eval()
+    feat = torch.from_numpy(np.array(env.features(0), dtype=np.float32)).unsqueeze(0)
+    with torch.no_grad():
+        out = net.forward_with_counts(feat, 8, 1, 0)
+        sel_l = net.score_multiselect_sel(out["ms_feat"], torch.tensor([[6]], dtype=torch.long), 8, 1)
+    assert sel_l.shape == (1, 1, 9)
+    assert torch.allclose(sel_l[0, 0, :8], torch.full((8,), -1.2), atol=1e-5)
+    assert math.isclose(float(sel_l[0, 0, 8].item()), -2.7, abs_tol=1e-5)
+
+    # 1-iter CPU smoke with K_root=16 / K=8 / m=8 / greedy_first=true / flip_on_collision=true
+    cfg_path = tmp_path / "ms_explore_smoke.cfg"
+    cfg_path.write_text(
+        (ROOT / "cfg" / "galcon_20p_etf_4l80_sim025_vs010_aux_ms_explore.cfg").read_text()
+        + "\n"
+        + "\n".join([
+            "nn_num_blocks=2",
+            "nn_num_hidden_channels=32",
+            "nn_num_value_hidden_channels=32",
+            "nn_policy_head_embed_dim=32",
+            "nn_pct_head_hidden_dim=32",
+            "nn_multiselect_hidden_dim=32",
+            "nn_use_bf16=false",
+            "learner_torch_compile=",
+            "actor_num_simulation=8",
+            "actor_gumbel_sample_size=8",
+            "actor_sampled_action_size=8",
+            "actor_sampled_root_action_size=16",
+            "zero_num_games_per_iteration=4",
+            "zero_replay_buffer=4",
+            "zero_server_overlap_sp_op=false",
+            "learner_training_step=6",
+            "learner_training_display_step=3",
+            "learner_batch_size=16",
+            "learner_num_thread=2",
+            "env_galcon_num_planets=6",
+            "env_galcon_grid_max_x=100.0",
+            "env_galcon_grid_max_y=100.0",
+            "env_galcon_max_episode_steps=40",
+            "env_galcon_neutral_max_cost=15.0",
+        ])
+        + "\n"
+    )
+    run_dir = tmp_path / f"pytest_ms_exp_v2_{os.getpid()}"
+    env_vars = os.environ.copy()
+    env_vars["SP_BATCH"] = "8"
+    env_vars["SP_THREADS"] = "2"
+    env_vars["ENABLE_ELO"] = "0"
+    res = subprocess.run(
+        ["bash", str(ROOT / "scripts" / "train-galcon.sh"), str(run_dir), "1", str(cfg_path), "cpu", "19874"],
+        cwd=str(ROOT),
+        env=env_vars,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert res.returncode == 0, f"train-galcon.sh failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    sgf_txt = (run_dir / "sgf" / "1.sgf").read_text()
+    p_blocks = re.findall(r"P\[([^\]]+)\]", sgf_txt)
+    assert len(p_blocks) > 0
+    max_p_entries = max(pb.count(",") + 1 for pb in p_blocks)
+    assert max_p_entries <= 8, f"Expected lean SGF P[] <= 8 entries, got {max_p_entries}"

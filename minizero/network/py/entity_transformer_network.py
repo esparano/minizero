@@ -594,9 +594,12 @@ class MultiselectMaskHead(nn.Module):
         self.prod_fc = nn.Linear(self.d_model, self.hidden_dim, bias=False)
         self.extra_fc = nn.Linear(4, self.hidden_dim, bias=False)
         self.out_fc = nn.Linear(self.hidden_dim, 1, bias=True)
+        # Sparse negative init: planets start at -1.2 (p~0.23, ~0.31 at temp=1.5),
+        # fleets start at -2.7 (p~0.06, ~0.14 at temp=1.5) to prevent early 50%-fleet redirect storms.
+        self.fleet_bias = nn.Parameter(torch.full((1,), -1.5))
 
         nn.init.zeros_(self.out_fc.weight)
-        nn.init.zeros_(self.out_fc.bias)
+        nn.init.constant_(self.out_fc.bias, -1.2)
 
     def forward(
         self,
@@ -650,7 +653,7 @@ class MultiselectMaskHead(nn.Module):
             + self.prod_fc(h_ent.unsqueeze(1) * h_tgt.unsqueeze(2))
             + self.extra_fc(extra)
         )
-        return self.out_fc(h).squeeze(-1).float()
+        return self.out_fc(h).squeeze(-1).float() + is_fleet.float() * self.fleet_bias.float()
 
     @torch.jit.export
     def get_weights(self) -> Dict[str, torch.Tensor]:
@@ -662,6 +665,7 @@ class MultiselectMaskHead(nn.Module):
             "sel_extra_w": self.extra_fc.weight.detach(),
             "sel_out_w": self.out_fc.weight.detach(),
             "sel_out_b": self.out_fc.bias.detach(),
+            "sel_fleet_bias": self.fleet_bias.detach(),
         }
 
 

@@ -54,13 +54,20 @@ std::string GumbelZero::getMCTSPolicy(const std::shared_ptr<MCTS>& mcts) const
             max_logit = fmax(max_logit, score);
         }
 
+        std::sort(new_logits.begin(), new_logits.end(), [](const auto& a, const auto& b) {
+            return a.second > b.second;
+        });
+        const size_t max_entries = static_cast<size_t>(std::max(8, config::actor_gumbel_sample_size));
+        if (new_logits.size() > max_entries) { new_logits.resize(max_entries); }
+
         std::ostringstream oss;
+        bool first = true;
         for (auto& logit : new_logits) {
             logit.second = logit.second - max_logit;
-            if (logit.second < -38)
-                continue;
-            oss << (oss.str().empty() ? "" : ",")
-                << logit.first << ":" << exp(logit.second);
+            if (logit.second < -7.0f) { continue; }
+            if (!first) { oss << ","; }
+            first = false;
+            oss << logit.first << ":" << exp(logit.second);
         }
         return oss.str();
     }
