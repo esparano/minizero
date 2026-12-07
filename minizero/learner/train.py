@@ -1,9 +1,11 @@
 #!/usr/bin/env python
 
+import contextlib
 import json
 import os
 import platform
 import sys
+import threading
 import time
 import torch
 import torch.nn as nn
@@ -13,6 +15,82 @@ from pathlib import Path
 from minizero.network.py.create_network import create_network
 from tools.galcon_behavior_metrics import compute_sgf_action0_rate
 from tools.tensorboard_logger import TensorBoardLogger
+
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None
+
+
+class _GpuProcessLock:
+    """Cross-process flock matching C++ minizero/network/gpu_lock.h (/dev/shm/minizero_gpu<id>.lock)."""
+
+    _reg_lock = threading.Lock()
+    _registry = {}
+
+    @staticmethod
+    def is_enabled():
+        if _fcntl is None:
+            return False
+        v = os.environ.get("MINIZERO_GPU_LOCK")
+        if v is not None:
+            s = v.strip().lower()
+            if s in ("0", "false", "off", "no"):
+                return False
+            if s in ("1", "true", "on", "yes"):
+                return True
+        return ("microsoft" in platform.release().lower()) or os.path.exists("/mnt/c/Windows/System32/nvidia-smi.exe")
+
+    @staticmethod
+    def resolve_path(device):
+        custom = os.environ.get("MINIZERO_GPU_LOCK_PATH", "").strip()
+        if custom:
+            return custom
+        idx = int(device.index) if (device is not None and device.index is not None) else 0
+        idx = max(0, idx)
+        gpu_tag = str(idx)
+        cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+        if cvd:
+            toks = [t.strip() for t in cvd.split(",")]
+            if idx < len(toks) and toks[idx]:
+                safe = "".join(c for c in toks[idx] if c.isalnum() or c in ("-", "_"))
+                if safe:
+                    gpu_tag = safe
+        if os.access("/dev/shm", os.W_OK):
+            return f"/dev/shm/minizero_gpu{gpu_tag}.lock"
+        return f"/tmp/minizero_gpu{gpu_tag}.lock"
+
+    @classmethod
+    def _get_entry(cls, path):
+        with cls._reg_lock:
+            entry = cls._registry.get(path)
+            if entry is None:
+                flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+                entry = {"mtx": threading.RLock(), "fd": os.open(path, flags, 0o666), "depth": 0}
+                cls._registry[path] = entry
+            return entry
+
+    @classmethod
+    @contextlib.contextmanager
+    def hold(cls, device, sync_cuda=True):
+        if device is None or device.type != "cuda" or not cls.is_enabled():
+            yield False
+            return
+        entry = cls._get_entry(cls.resolve_path(device))
+        entry["mtx"].acquire()
+        if entry["depth"] == 0:
+            _fcntl.flock(entry["fd"], _fcntl.LOCK_EX)
+        entry["depth"] += 1
+        try:
+            yield True
+        finally:
+            is_outermost = (entry["depth"] == 1)
+            if is_outermost and sync_cuda:
+                torch.cuda.synchronize(device)
+            entry["depth"] -= 1
+            if is_outermost:
+                _fcntl.flock(entry["fd"], _fcntl.LOCK_UN)
+            entry["mtx"].release()
 
 
 class _OpGpuPacer:
@@ -63,18 +141,21 @@ class _OpGpuPacer:
         except Exception:
             pass
 
-    def after_step(self, device, step_dt):
+    def after_step(self, device, step_dt, already_synced=False):
         self._refresh()
         while self.pause_op:
-            if device.type == "cuda":
-                torch.cuda.synchronize()
+            if device.type == "cuda" and not already_synced:
+                with _GpuProcessLock.hold(device, sync_cuda=True):
+                    pass
+                already_synced = True
             time.sleep(0.25)
             self._refresh(force=True)
         if device.type != "cuda":
             return
         if self.step_sleep_ms <= 0.0 and self.max_gpu_duty >= 0.999:
             return
-        torch.cuda.synchronize()
+        if not already_synced:
+            torch.cuda.synchronize()
         sleep_s = self.step_sleep_ms / 1000.0
         if self.max_gpu_duty < 0.999:
             duty_sleep = max(0.0, float(step_dt) * (1.0 - self.max_gpu_duty) / self.max_gpu_duty)
@@ -318,34 +399,35 @@ class MinizeroDadaLoader:
                 f_own_act = _bucket_entity_f(f_own_act, f_side)
                 f_ene_act = _bucket_entity_f(f_ene_act, f_side)
             entity_counts = (p_act, f_own_act, f_ene_act)
-        features = self._to_device(
-            buf["features"],
-            (bs, in_c, in_h, in_w),
-            device,
-        )
-        action_features = None if buf["action_features"] is None else self._to_device(
-            buf["action_features"],
-            (bs, -1, py.get_nn_num_action_feature_channels(), py.get_nn_hidden_channel_height(), py.get_nn_hidden_channel_width()),
-            device,
-        )
-        pol_dim = self.pair_action_size if self.use_pct_head else py.get_nn_action_size()
-        policy = self._to_device(buf["policy"], (bs, -1, pol_dim), device)
-        value = self._to_device(buf["value"], (bs, -1, py.get_nn_discrete_value_size()), device)
-        reward = None if buf["reward"] is None else self._to_device(buf["reward"], (bs, -1, py.get_nn_discrete_value_size()), device)
-        scaled_loss = (buf["loss_scale"] / np.amax(buf["loss_scale"])).astype(np.float32, copy=False)
-        loss_scale = self._to_device(scaled_loss, (bs,), device)
-        sampled_index = buf["sampled_index"].copy()
-        pct_batch = None
-        if self.use_pct_head:
-            pct_pair_idx = self._to_device(buf["pct_pair_idx"], (bs, self.pct_max_pairs), device)
-            pct_pair_weight = self._to_device(buf["pct_pair_weight"], (bs, self.pct_max_pairs), device)
-            pct_target = self._to_device(buf["pct_target"], (bs, self.pct_max_pairs, self.num_send_pcts), device)
-            pct_batch = (pct_pair_idx, pct_pair_weight, pct_target)
-        aux_batch = None
-        if self.use_aux_heads:
-            aux_own = self._to_device(buf["aux_own"], (bs, self.entity_max_planets, self.aux_num_horizons), device)
-            aux_prod_share = self._to_device(buf["aux_prod_share"], (bs, self.aux_num_horizons), device)
-            aux_batch = (aux_own, aux_prod_share)
+        with _GpuProcessLock.hold(device if isinstance(device, torch.device) else torch.device(device)):
+            features = self._to_device(
+                buf["features"],
+                (bs, in_c, in_h, in_w),
+                device,
+            )
+            action_features = None if buf["action_features"] is None else self._to_device(
+                buf["action_features"],
+                (bs, -1, py.get_nn_num_action_feature_channels(), py.get_nn_hidden_channel_height(), py.get_nn_hidden_channel_width()),
+                device,
+            )
+            pol_dim = self.pair_action_size if self.use_pct_head else py.get_nn_action_size()
+            policy = self._to_device(buf["policy"], (bs, -1, pol_dim), device)
+            value = self._to_device(buf["value"], (bs, -1, py.get_nn_discrete_value_size()), device)
+            reward = None if buf["reward"] is None else self._to_device(buf["reward"], (bs, -1, py.get_nn_discrete_value_size()), device)
+            scaled_loss = (buf["loss_scale"] / np.amax(buf["loss_scale"])).astype(np.float32, copy=False)
+            loss_scale = self._to_device(scaled_loss, (bs,), device)
+            sampled_index = buf["sampled_index"].copy()
+            pct_batch = None
+            if self.use_pct_head:
+                pct_pair_idx = self._to_device(buf["pct_pair_idx"], (bs, self.pct_max_pairs), device)
+                pct_pair_weight = self._to_device(buf["pct_pair_weight"], (bs, self.pct_max_pairs), device)
+                pct_target = self._to_device(buf["pct_target"], (bs, self.pct_max_pairs, self.num_send_pcts), device)
+                pct_batch = (pct_pair_idx, pct_pair_weight, pct_target)
+            aux_batch = None
+            if self.use_aux_heads:
+                aux_own = self._to_device(buf["aux_own"], (bs, self.entity_max_planets, self.aux_num_horizons), device)
+                aux_prod_share = self._to_device(buf["aux_prod_share"], (bs, self.aux_num_horizons), device)
+                aux_batch = (aux_own, aux_prod_share)
         return features, action_features, policy, value, reward, loss_scale, sampled_index, pct_batch, entity_counts, aux_batch
 
     def sample_data(self, device='cpu'):
@@ -436,36 +518,37 @@ class Model:
                                           (float(py.get_aux_ownership_loss_scale()) if hasattr(py, "get_aux_ownership_loss_scale") else 0.0) > 0.0
                                           or (float(py.get_aux_prod_share_loss_scale()) if hasattr(py, "get_aux_prod_share_loss_scale") else 0.0) > 0.0
                                       ))
-        self.network.to(self.device)
-        use_fused = (self.device.type == "cuda")
-        if py.get_optimizer().lower() == "adam":
-            self.optimizer = optim.Adam(self.network.parameters(),
-                                        lr=py.get_learning_rate(),
-                                        weight_decay=py.get_weight_decay(),
-                                        fused=use_fused)
-        elif py.get_optimizer().lower() == "adamw":
-            self.optimizer = optim.AdamW(self.network.parameters(),
-                                         lr=py.get_learning_rate(),
-                                         weight_decay=py.get_weight_decay(),
-                                         fused=use_fused)
-        else:
-            self.optimizer = optim.SGD(self.network.parameters(),
-                                       lr=py.get_learning_rate(),
-                                       momentum=py.get_momentum(),
-                                       weight_decay=py.get_weight_decay())
-        self.scheduler = optim.lr_scheduler.StepLR(self.optimizer, step_size=1000000, gamma=0.1)
+        with _GpuProcessLock.hold(self.device):
+            self.network.to(self.device)
+            use_fused = (self.device.type == "cuda")
+            if py.get_optimizer().lower() == "adam":
+                self.optimizer = optim.Adam(self.network.parameters(),
+                                            lr=py.get_learning_rate(),
+                                            weight_decay=py.get_weight_decay(),
+                                            fused=use_fused)
+            elif py.get_optimizer().lower() == "adamw":
+                self.optimizer = optim.AdamW(self.network.parameters(),
+                                             lr=py.get_learning_rate(),
+                                             weight_decay=py.get_weight_decay(),
+                                             fused=use_fused)
+            else:
+                self.optimizer = optim.SGD(self.network.parameters(),
+                                           lr=py.get_learning_rate(),
+                                           momentum=py.get_momentum(),
+                                           weight_decay=py.get_weight_decay())
+            self.scheduler = optim.lr_scheduler.StepLR(self.optimizer, step_size=1000000, gamma=0.1)
 
-        if model_file:
-            snapshot = torch.load(f"{training_dir}/model/{model_file}", map_location=torch.device('cpu'))
-            self.training_step = snapshot['training_step']
-            self.network.load_state_dict(snapshot['network'])
-            self.optimizer.load_state_dict(snapshot['optimizer'])
-            self.optimizer.param_groups[0]["lr"] = py.get_learning_rate()
-            self.scheduler.load_state_dict(snapshot['scheduler'])
+            if model_file:
+                snapshot = torch.load(f"{training_dir}/model/{model_file}", map_location=torch.device('cpu'))
+                self.training_step = snapshot['training_step']
+                self.network.load_state_dict(snapshot['network'])
+                self.optimizer.load_state_dict(snapshot['optimizer'])
+                self.optimizer.param_groups[0]["lr"] = py.get_learning_rate()
+                self.scheduler.load_state_dict(snapshot['scheduler'])
 
-        # for multi-gpu
-        if self.device.type == "cuda" and torch.cuda.device_count() > 1:
-            self.network = nn.DataParallel(self.network)
+            # for multi-gpu
+            if self.device.type == "cuda" and torch.cuda.device_count() > 1:
+                self.network = nn.DataParallel(self.network)
 
         # Optional torch.compile for CUDA OP training (keeps self.network unwrapped for torch.jit.script export)
         self.compile_mode = (py.get_learner_torch_compile() if hasattr(py, "get_learner_torch_compile") else "").strip()
@@ -482,20 +565,21 @@ class Model:
 
     def save_model(self, training_dir):
         base_net = self.network.module if isinstance(self.network, nn.DataParallel) else self.network
-        snapshot = {'training_step': self.training_step,
-                    'network': base_net.state_dict(),
-                    'optimizer': self.optimizer.state_dict(),
-                    'scheduler': self.scheduler.state_dict()}
-        pid = os.getpid()
-        pkl_path = f"{training_dir}/model/weight_iter_{self.training_step}.pkl"
-        pkl_tmp = f"{pkl_path}.tmp.{pid}"
-        torch.save(snapshot, pkl_tmp)
-        os.replace(pkl_tmp, pkl_path)
+        with _GpuProcessLock.hold(self.device):
+            snapshot = {'training_step': self.training_step,
+                        'network': base_net.state_dict(),
+                        'optimizer': self.optimizer.state_dict(),
+                        'scheduler': self.scheduler.state_dict()}
+            pid = os.getpid()
+            pkl_path = f"{training_dir}/model/weight_iter_{self.training_step}.pkl"
+            pkl_tmp = f"{pkl_path}.tmp.{pid}"
+            torch.save(snapshot, pkl_tmp)
+            os.replace(pkl_tmp, pkl_path)
 
-        pt_path = f"{training_dir}/model/weight_iter_{self.training_step}.pt"
-        pt_tmp = f"{pt_path}.tmp.{pid}"
-        torch.jit.script(base_net).save(pt_tmp)
-        os.replace(pt_tmp, pt_path)
+            pt_path = f"{training_dir}/model/weight_iter_{self.training_step}.pt"
+            pt_tmp = f"{pt_path}.tmp.{pid}"
+            torch.jit.script(base_net).save(pt_tmp)
+            os.replace(pt_tmp, pt_path)
 
 
 def calculate_loss(network_output, label_policy, label_value, label_reward, loss_scale):
@@ -537,7 +621,9 @@ def materialize_training_info(training_info):
     tensor_keys = [k for k, v in training_info.items() if isinstance(v, torch.Tensor)]
     if not tensor_keys:
         return dict(training_info)
-    values = torch.stack([training_info[k] for k in tensor_keys]).cpu().tolist()
+    first_dev = training_info[tensor_keys[0]].device
+    with _GpuProcessLock.hold(first_dev):
+        values = torch.stack([training_info[k] for k in tensor_keys]).cpu().tolist()
     result = dict(training_info)
     for k, v in zip(tensor_keys, values):
         result[k] = v
@@ -655,7 +741,6 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
         elif warmup_steps > 0 and model.training_step == warmup_steps:
             for pg in model.optimizer.param_groups:
                 pg["lr"] = base_lr
-        model.optimizer.zero_grad(set_to_none=True)
         features, action_features, label_policy, label_value, label_reward, loss_scale, sampled_index, pct_batch, entity_counts, aux_batch = batch
 
         if entity_counts is not None and entity_counts not in model.seen_entity_shapes:
@@ -671,253 +756,255 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
                 )
             )
 
-        if is_entity_net:
-            # Continuous random 0..2pi rotation on GPU (composes with C++ D4 reflections for full O(2))
-            theta = torch.rand((features.shape[0], 1, 1), device=features.device, dtype=features.dtype) * (2.0 * np.pi)
-            cos_t = torch.cos(theta)
-            sin_t = torch.sin(theta)
-            x = features[:, 1, :, :]
-            y = features[:, 2, :, :]
-            features = features.clone()
-            features[:, 1, :, :] = x * cos_t - y * sin_t
-            features[:, 2, :, :] = x * sin_t + y * cos_t
-            vx = features[:, 10, entity_p_max:, :]
-            vy = features[:, 11, entity_p_max:, :]
-            features[:, 10, entity_p_max:, :] = vx * cos_t - vy * sin_t
-            features[:, 11, entity_p_max:, :] = vx * sin_t + vy * cos_t
-
-        step_t0 = time.monotonic()
-        step_metrics = {}
-        if py.get_nn_type_name() == "alphazero":
-            if use_cg_mark:
-                torch.compiler.cudagraph_mark_step_begin()
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                if entity_counts is not None and model.train_forward_with_counts is not None:
-                    fn_fwd = base_net.forward_with_counts if model.nan_guard_disable_compile else model.train_forward_with_counts
-                    network_output = fn_fwd(features, entity_counts[0], entity_counts[1], entity_counts[2])
-                else:
-                    fn_fwd = model.network if model.nan_guard_disable_compile else model.train_forward
-                    network_output = fn_fwd(features)
-            loss_policy_pair, loss_value, _ = calculate_loss(network_output, label_policy[:, 0], label_value[:, 0], None, loss_scale)
-            if pct_batch is not None and "pct_feat" in network_output:
-                loss_policy_pct, pct_diag = calculate_pct_loss_and_diagnostics(
-                    base_net, network_output["pct_feat"], pct_batch, loss_scale, num_cells
-                )
-                loss_policy = loss_policy_pair + loss_policy_pct
-                step_metrics['loss_policy_pair'] = loss_policy_pair
-                for pk, pv in pct_diag.items():
-                    step_metrics[pk] = pv
-            else:
-                loss_policy = loss_policy_pair
-            loss = loss_policy + py.get_value_loss_scale() * loss_value
-            aux_own_scale = float(py.get_aux_ownership_loss_scale()) if hasattr(py, "get_aux_ownership_loss_scale") else 0.0
-            aux_prod_scale = float(py.get_aux_prod_share_loss_scale()) if hasattr(py, "get_aux_prod_share_loss_scale") else 0.0
-            if aux_batch is not None and "aux_own_logit" in network_output and "aux_prod_logit" in network_output:
-                aux_own_t, aux_prod_t = aux_batch
-                aux_own_logit = network_output["aux_own_logit"]  # (B, p_act, 3, 3)
-                p_act = aux_own_logit.shape[1]
-                own_target = aux_own_t[:, :p_act, :].to(torch.long)
-                ce_own = nn.functional.cross_entropy(
-                    aux_own_logit.reshape(-1, 3),
-                    own_target.reshape(-1),
-                    ignore_index=-1,
-                    reduction="none",
-                ).view(aux_own_logit.shape[0], p_act, 3)
-                own_valid = own_target >= 0
-                own_valid_f = own_valid.to(ce_own.dtype)
-                per_sample_own = (ce_own * own_valid_f).sum(dim=(1, 2)) / own_valid_f.sum(dim=(1, 2)).clamp_min(1.0)
-                loss_aux_own = (per_sample_own * loss_scale).mean()
-
-                bce_prod = nn.functional.binary_cross_entropy_with_logits(
-                    network_output["aux_prod_logit"],
-                    aux_prod_t,
-                    reduction="none",
-                ).mean(dim=1)
-                loss_aux_prod = (bce_prod * loss_scale).mean()
-
-                if aux_own_scale > 0.0:
-                    loss = loss + aux_own_scale * loss_aux_own
-                if aux_prod_scale > 0.0:
-                    loss = loss + aux_prod_scale * loss_aux_prod
-                with torch.no_grad():
-                    pred_own = aux_own_logit.detach().argmax(dim=-1)
-                    acc_aux_own = ((pred_own == own_target) & own_valid).float().sum() / own_valid.float().sum().clamp_min(1.0)
-                step_metrics['loss_aux_own'] = loss_aux_own
-                step_metrics['loss_aux_prod'] = loss_aux_prod
-                step_metrics['accuracy_aux_own'] = acc_aux_own
-
-            step_metrics['loss_total'] = loss
-            step_metrics['loss_policy'] = loss_policy
-            step_metrics['accuracy_policy'] = calculate_accuracy(network_output["policy_logit"], label_policy[:, 0], py.get_batch_size())
-            step_metrics['loss_value'] = loss_value
-            diag = calculate_policy_and_value_diagnostics(
-                network_output,
-                label_policy[:, 0],
-                label_value[:, 0],
-                py.get_nn_discrete_value_size() == 1,
-            )
-            for dk, dv in diag.items():
-                step_metrics[dk] = dv
-        elif py.get_nn_type_name() == "muzero":
-            network_output = model.network(features)
-            use_per = py.use_per()
-            batch_values = network_output['value'].to('cpu').detach().numpy() if use_per else None
-            loss_step_policy, loss_step_value, loss_step_reward = calculate_loss(network_output, label_policy[:, 0], label_value[:, 0], None, loss_scale)
-            step_metrics['loss_policy_0'] = loss_step_policy
-            acc_policy_0 = calculate_accuracy(network_output["policy_logit"], label_policy[:, 0], py.get_batch_size())
-            step_metrics['accuracy_policy_0'] = acc_policy_0
-            step_metrics['accuracy_policy'] = acc_policy_0
-            step_metrics['loss_value_0'] = loss_step_value
-            diag = calculate_policy_and_value_diagnostics(
-                network_output,
-                label_policy[:, 0],
-                label_value[:, 0],
-                py.get_nn_discrete_value_size() == 1,
-            )
-            for dk, dv in diag.items():
-                step_metrics[dk] = dv
-            loss_policy = loss_step_policy
-            loss_value = loss_step_value
-            loss_reward = loss_step_reward
-            unroll_steps = py.get_muzero_unrolling_step()
-            for u in range(unroll_steps):
-                network_output = model.network(network_output["hidden_state"], action_features[:, u])
-                if use_per:
-                    batch_values = np.concatenate((batch_values, network_output['value'].to('cpu').detach().numpy()), axis=0)
-                loss_step_policy, loss_step_value, loss_step_reward = calculate_loss(network_output, label_policy[:, u + 1], label_value[:, u + 1], label_reward[:, u], loss_scale)
-                step_metrics[f'loss_policy_{u + 1}'] = loss_step_policy / unroll_steps
-                step_metrics[f'accuracy_policy_{u + 1}'] = calculate_accuracy(network_output["policy_logit"], label_policy[:, u + 1], py.get_batch_size())
-                step_metrics[f'loss_value_{u + 1}'] = loss_step_value / unroll_steps
-                if "reward_logit" in network_output:
-                    step_metrics[f'loss_reward_{u + 1}'] = loss_step_reward / unroll_steps
-                loss_policy += loss_step_policy / unroll_steps
-                loss_value += loss_step_value / unroll_steps
-                loss_reward += loss_step_reward / unroll_steps
-                network_output["hidden_state"].register_hook(lambda grad: grad / 2)
-            if use_per:
-                data_loader.update_priority(sampled_index, batch_values)
-            loss = loss_policy + py.get_value_loss_scale() * loss_value + loss_reward
-
-            step_metrics['loss_total'] = loss
-            step_metrics['loss_policy'] = loss_policy
-            step_metrics['loss_value'] = loss_value
-            if "reward_logit" in network_output:
-                step_metrics['loss_reward'] = loss_reward
-
-        loss_finite = bool(torch.isfinite(loss.detach()).item())
-        grad_finite = False
-        total_grad_norm = torch.tensor(float("nan"), device=model.device)
-        if loss_finite:
-            loss.backward()
-            grad_clip = py.get_grad_clip_value()
-            if grad_clip > 0.0:
-                total_grad_norm = torch.nn.utils.clip_grad_norm_(model.network.parameters(), grad_clip)
-            else:
-                grads = [p.grad.detach() for p in model.network.parameters() if p.grad is not None]
-                total_grad_norm = torch.linalg.vector_norm(torch.stack([torch.linalg.vector_norm(g) for g in grads])) if grads else torch.tensor(0.0, device=model.device)
-            grad_finite = bool(torch.isfinite(total_grad_norm.detach()).item()) if isinstance(total_grad_norm, torch.Tensor) else bool(np.isfinite(total_grad_norm))
-
-        step_dt = time.monotonic() - step_t0
-        if step_dt > 10.0:
-            eprint(
-                "[{}] [StepSlow] step={} dt={:.1f}s counts={} compile={!r} bf16={}".format(
-                    time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
-                    model.training_step,
-                    step_dt,
-                    entity_counts,
-                    active_compile,
-                    use_bf16,
-                )
-            )
-
-        if not (loss_finite and grad_finite):
+        with _GpuProcessLock.hold(model.device) as locked_gpu:
             model.optimizer.zero_grad(set_to_none=True)
-            model.nan_guard_skips += 1
-            model.nan_guard_consec += 1
-            # 1-shot diagnostic probe in eager FP32 and eager BF16 to isolate compile vs BF16 vs FP32 cause
-            eager_fp32_ok = None
-            eager_bf16_ok = None
+            if is_entity_net:
+                # Continuous random 0..2pi rotation on GPU (composes with C++ D4 reflections for full O(2))
+                theta = torch.rand((features.shape[0], 1, 1), device=features.device, dtype=features.dtype) * (2.0 * np.pi)
+                cos_t = torch.cos(theta)
+                sin_t = torch.sin(theta)
+                x = features[:, 1, :, :]
+                y = features[:, 2, :, :]
+                features = features.clone()
+                features[:, 1, :, :] = x * cos_t - y * sin_t
+                features[:, 2, :, :] = x * sin_t + y * cos_t
+                vx = features[:, 10, entity_p_max:, :]
+                vy = features[:, 11, entity_p_max:, :]
+                features[:, 10, entity_p_max:, :] = vx * cos_t - vy * sin_t
+                features[:, 11, entity_p_max:, :] = vx * sin_t + vy * cos_t
+
+            step_t0 = time.monotonic()
+            step_metrics = {}
             if py.get_nn_type_name() == "alphazero":
-                with torch.no_grad():
-                    try:
-                        out_f32 = (
-                            base_net.forward_with_counts(features, entity_counts[0], entity_counts[1], entity_counts[2])
-                            if (entity_counts is not None and hasattr(base_net, "forward_with_counts"))
-                            else base_net(features)
-                        )
-                        eager_fp32_ok = bool(torch.isfinite(out_f32["policy_logit"]).all().item() and torch.isfinite(out_f32["value"]).all().item())
-                    except Exception:
-                        eager_fp32_ok = False
-                    if model.device.type == "cuda":
-                        try:
-                            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=True):
-                                out_b16 = (
-                                    base_net.forward_with_counts(features, entity_counts[0], entity_counts[1], entity_counts[2])
-                                    if (entity_counts is not None and hasattr(base_net, "forward_with_counts"))
-                                    else base_net(features)
-                                )
-                            eager_bf16_ok = bool(torch.isfinite(out_b16["policy_logit"]).all().item() and torch.isfinite(out_b16["value"]).all().item())
-                        except Exception:
-                            eager_bf16_ok = False
-
-            loss_val = float(loss.detach().item()) if isinstance(loss, torch.Tensor) else float(loss)
-            gn_val = float(total_grad_norm.detach().item()) if isinstance(total_grad_norm, torch.Tensor) else float(total_grad_norm)
-            eprint(
-                "[{}] [NaN-Guard] SKIP step={} counts={} compile={!r} bf16={} | loss_finite={} grad_finite={} loss={} gnorm={} | probe: eager_fp32_ok={} eager_bf16_ok={} | skips={} consec={}/3".format(
-                    time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
-                    model.training_step,
-                    entity_counts,
-                    active_compile,
-                    use_bf16,
-                    loss_finite,
-                    grad_finite,
-                    loss_val,
-                    gn_val,
-                    eager_fp32_ok,
-                    eager_bf16_ok,
-                    model.nan_guard_skips,
-                    model.nan_guard_consec,
-                )
-            )
-            tb_writer.writer.add_scalar("train/nan_guard_skips", float(model.nan_guard_skips), model.training_step)
-
-            if (model.nan_guard_consec >= 3 or model.nan_guard_skips >= 10) and (use_bf16 or bool(active_compile)):
-                if use_bf16 and eager_fp32_ok and (eager_bf16_ok is False):
-                    # BF16 overflowed even in eager: drop BF16 only, keep compiled FP32
-                    model.nan_guard_disable_bf16 = True
-                    cause = "bf16_overflow -> disabling BF16 (keeping compiled FP32)"
-                    fb_code = 1.0
-                elif bool(active_compile):
-                    # Compiled kernel/CUDAGraph diverged (or both failed): disable compile AND BF16 (eager BF16 is slower than eager FP32)
-                    model.nan_guard_disable_compile = True
-                    model.nan_guard_disable_bf16 = True
-                    cause = "compile_or_mixed_failure -> falling back to eager FP32"
-                    fb_code = 2.0
+                if use_cg_mark:
+                    torch.compiler.cudagraph_mark_step_begin()
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                    if entity_counts is not None and model.train_forward_with_counts is not None:
+                        fn_fwd = base_net.forward_with_counts if model.nan_guard_disable_compile else model.train_forward_with_counts
+                        network_output = fn_fwd(features, entity_counts[0], entity_counts[1], entity_counts[2])
+                    else:
+                        fn_fwd = model.network if model.nan_guard_disable_compile else model.train_forward
+                        network_output = fn_fwd(features)
+                loss_policy_pair, loss_value, _ = calculate_loss(network_output, label_policy[:, 0], label_value[:, 0], None, loss_scale)
+                if pct_batch is not None and "pct_feat" in network_output:
+                    loss_policy_pct, pct_diag = calculate_pct_loss_and_diagnostics(
+                        base_net, network_output["pct_feat"], pct_batch, loss_scale, num_cells
+                    )
+                    loss_policy = loss_policy_pair + loss_policy_pct
+                    step_metrics['loss_policy_pair'] = loss_policy_pair
+                    for pk, pv in pct_diag.items():
+                        step_metrics[pk] = pv
                 else:
-                    model.nan_guard_disable_bf16 = True
-                    cause = "bf16_failure -> falling back to eager FP32"
-                    fb_code = 2.0
-                model.nan_guard_consec = 0
+                    loss_policy = loss_policy_pair
+                loss = loss_policy + py.get_value_loss_scale() * loss_value
+                aux_own_scale = float(py.get_aux_ownership_loss_scale()) if hasattr(py, "get_aux_ownership_loss_scale") else 0.0
+                aux_prod_scale = float(py.get_aux_prod_share_loss_scale()) if hasattr(py, "get_aux_prod_share_loss_scale") else 0.0
+                if aux_batch is not None and "aux_own_logit" in network_output and "aux_prod_logit" in network_output:
+                    aux_own_t, aux_prod_t = aux_batch
+                    aux_own_logit = network_output["aux_own_logit"]  # (B, p_act, 3, 3)
+                    p_act = aux_own_logit.shape[1]
+                    own_target = aux_own_t[:, :p_act, :].to(torch.long)
+                    ce_own = nn.functional.cross_entropy(
+                        aux_own_logit.reshape(-1, 3),
+                        own_target.reshape(-1),
+                        ignore_index=-1,
+                        reduction="none",
+                    ).view(aux_own_logit.shape[0], p_act, 3)
+                    own_valid = own_target >= 0
+                    own_valid_f = own_valid.to(ce_own.dtype)
+                    per_sample_own = (ce_own * own_valid_f).sum(dim=(1, 2)) / own_valid_f.sum(dim=(1, 2)).clamp_min(1.0)
+                    loss_aux_own = (per_sample_own * loss_scale).mean()
+
+                    bce_prod = nn.functional.binary_cross_entropy_with_logits(
+                        network_output["aux_prod_logit"],
+                        aux_prod_t,
+                        reduction="none",
+                    ).mean(dim=1)
+                    loss_aux_prod = (bce_prod * loss_scale).mean()
+
+                    if aux_own_scale > 0.0:
+                        loss = loss + aux_own_scale * loss_aux_own
+                    if aux_prod_scale > 0.0:
+                        loss = loss + aux_prod_scale * loss_aux_prod
+                    with torch.no_grad():
+                        pred_own = aux_own_logit.detach().argmax(dim=-1)
+                        acc_aux_own = ((pred_own == own_target) & own_valid).float().sum() / own_valid.float().sum().clamp_min(1.0)
+                    step_metrics['loss_aux_own'] = loss_aux_own
+                    step_metrics['loss_aux_prod'] = loss_aux_prod
+                    step_metrics['accuracy_aux_own'] = acc_aux_own
+
+                step_metrics['loss_total'] = loss
+                step_metrics['loss_policy'] = loss_policy
+                step_metrics['accuracy_policy'] = calculate_accuracy(network_output["policy_logit"], label_policy[:, 0], py.get_batch_size())
+                step_metrics['loss_value'] = loss_value
+                diag = calculate_policy_and_value_diagnostics(
+                    network_output,
+                    label_policy[:, 0],
+                    label_value[:, 0],
+                    py.get_nn_discrete_value_size() == 1,
+                )
+                for dk, dv in diag.items():
+                    step_metrics[dk] = dv
+            elif py.get_nn_type_name() == "muzero":
+                network_output = model.network(features)
+                use_per = py.use_per()
+                batch_values = network_output['value'].to('cpu').detach().numpy() if use_per else None
+                loss_step_policy, loss_step_value, loss_step_reward = calculate_loss(network_output, label_policy[:, 0], label_value[:, 0], None, loss_scale)
+                step_metrics['loss_policy_0'] = loss_step_policy
+                acc_policy_0 = calculate_accuracy(network_output["policy_logit"], label_policy[:, 0], py.get_batch_size())
+                step_metrics['accuracy_policy_0'] = acc_policy_0
+                step_metrics['accuracy_policy'] = acc_policy_0
+                step_metrics['loss_value_0'] = loss_step_value
+                diag = calculate_policy_and_value_diagnostics(
+                    network_output,
+                    label_policy[:, 0],
+                    label_value[:, 0],
+                    py.get_nn_discrete_value_size() == 1,
+                )
+                for dk, dv in diag.items():
+                    step_metrics[dk] = dv
+                loss_policy = loss_step_policy
+                loss_value = loss_step_value
+                loss_reward = loss_step_reward
+                unroll_steps = py.get_muzero_unrolling_step()
+                for u in range(unroll_steps):
+                    network_output = model.network(network_output["hidden_state"], action_features[:, u])
+                    if use_per:
+                        batch_values = np.concatenate((batch_values, network_output['value'].to('cpu').detach().numpy()), axis=0)
+                    loss_step_policy, loss_step_value, loss_step_reward = calculate_loss(network_output, label_policy[:, u + 1], label_value[:, u + 1], label_reward[:, u], loss_scale)
+                    step_metrics[f'loss_policy_{u + 1}'] = loss_step_policy / unroll_steps
+                    step_metrics[f'accuracy_policy_{u + 1}'] = calculate_accuracy(network_output["policy_logit"], label_policy[:, u + 1], py.get_batch_size())
+                    step_metrics[f'loss_value_{u + 1}'] = loss_step_value / unroll_steps
+                    if "reward_logit" in network_output:
+                        step_metrics[f'loss_reward_{u + 1}'] = loss_step_reward / unroll_steps
+                    loss_policy += loss_step_policy / unroll_steps
+                    loss_value += loss_step_value / unroll_steps
+                    loss_reward += loss_step_reward / unroll_steps
+                    network_output["hidden_state"].register_hook(lambda grad: grad / 2)
+                if use_per:
+                    data_loader.update_priority(sampled_index, batch_values)
+                loss = loss_policy + py.get_value_loss_scale() * loss_value + loss_reward
+
+                step_metrics['loss_total'] = loss
+                step_metrics['loss_policy'] = loss_policy
+                step_metrics['loss_value'] = loss_value
+                if "reward_logit" in network_output:
+                    step_metrics['loss_reward'] = loss_reward
+
+            loss_finite = bool(torch.isfinite(loss.detach()).item())
+            grad_finite = False
+            total_grad_norm = torch.tensor(float("nan"), device=model.device)
+            if loss_finite:
+                loss.backward()
+                grad_clip = py.get_grad_clip_value()
+                if grad_clip > 0.0:
+                    total_grad_norm = torch.nn.utils.clip_grad_norm_(model.network.parameters(), grad_clip)
+                else:
+                    grads = [p.grad.detach() for p in model.network.parameters() if p.grad is not None]
+                    total_grad_norm = torch.linalg.vector_norm(torch.stack([torch.linalg.vector_norm(g) for g in grads])) if grads else torch.tensor(0.0, device=model.device)
+                grad_finite = bool(torch.isfinite(total_grad_norm.detach()).item()) if isinstance(total_grad_norm, torch.Tensor) else bool(np.isfinite(total_grad_norm))
+
+            step_dt = time.monotonic() - step_t0
+            if step_dt > 10.0:
                 eprint(
-                    "[{}] [NaN-Guard] FALLBACK TRIGGERED at step={} counts={}: {}".format(
+                    "[{}] [StepSlow] step={} dt={:.1f}s counts={} compile={!r} bf16={}".format(
+                        time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+                        model.training_step,
+                        step_dt,
+                        entity_counts,
+                        active_compile,
+                        use_bf16,
+                    )
+                )
+
+            if not (loss_finite and grad_finite):
+                model.optimizer.zero_grad(set_to_none=True)
+                model.nan_guard_skips += 1
+                model.nan_guard_consec += 1
+                # 1-shot diagnostic probe in eager FP32 and eager BF16 to isolate compile vs BF16 vs FP32 cause
+                eager_fp32_ok = None
+                eager_bf16_ok = None
+                if py.get_nn_type_name() == "alphazero":
+                    with torch.no_grad():
+                        try:
+                            out_f32 = (
+                                base_net.forward_with_counts(features, entity_counts[0], entity_counts[1], entity_counts[2])
+                                if (entity_counts is not None and hasattr(base_net, "forward_with_counts"))
+                                else base_net(features)
+                            )
+                            eager_fp32_ok = bool(torch.isfinite(out_f32["policy_logit"]).all().item() and torch.isfinite(out_f32["value"]).all().item())
+                        except Exception:
+                            eager_fp32_ok = False
+                        if model.device.type == "cuda":
+                            try:
+                                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=True):
+                                    out_b16 = (
+                                        base_net.forward_with_counts(features, entity_counts[0], entity_counts[1], entity_counts[2])
+                                        if (entity_counts is not None and hasattr(base_net, "forward_with_counts"))
+                                        else base_net(features)
+                                    )
+                                eager_bf16_ok = bool(torch.isfinite(out_b16["policy_logit"]).all().item() and torch.isfinite(out_b16["value"]).all().item())
+                            except Exception:
+                                eager_bf16_ok = False
+
+                loss_val = float(loss.detach().item()) if isinstance(loss, torch.Tensor) else float(loss)
+                gn_val = float(total_grad_norm.detach().item()) if isinstance(total_grad_norm, torch.Tensor) else float(total_grad_norm)
+                eprint(
+                    "[{}] [NaN-Guard] SKIP step={} counts={} compile={!r} bf16={} | loss_finite={} grad_finite={} loss={} gnorm={} | probe: eager_fp32_ok={} eager_bf16_ok={} | skips={} consec={}/3".format(
                         time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
                         model.training_step,
                         entity_counts,
-                        cause,
+                        active_compile,
+                        use_bf16,
+                        loss_finite,
+                        grad_finite,
+                        loss_val,
+                        gn_val,
+                        eager_fp32_ok,
+                        eager_bf16_ok,
+                        model.nan_guard_skips,
+                        model.nan_guard_consec,
                     )
                 )
-                tb_writer.writer.add_scalar("train/nan_guard_fallback", fb_code, model.training_step)
-                tb_writer.flush()
-        else:
-            model.nan_guard_consec = 0
-            window_finite_steps += 1
-            for mk, mv in step_metrics.items():
-                add_training_info(training_info, mk, mv)
-            add_training_info(training_info, 'total_grad_norm_before_clip', total_grad_norm)
-            model.optimizer.step()
-            model.scheduler.step()
+                tb_writer.writer.add_scalar("train/nan_guard_skips", float(model.nan_guard_skips), model.training_step)
 
-        _OP_GPU_PACER.after_step(model.device, step_dt)
+                if (model.nan_guard_consec >= 3 or model.nan_guard_skips >= 10) and (use_bf16 or bool(active_compile)):
+                    if use_bf16 and eager_fp32_ok and (eager_bf16_ok is False):
+                        # BF16 overflowed even in eager: drop BF16 only, keep compiled FP32
+                        model.nan_guard_disable_bf16 = True
+                        cause = "bf16_overflow -> disabling BF16 (keeping compiled FP32)"
+                        fb_code = 1.0
+                    elif bool(active_compile):
+                        # Compiled kernel/CUDAGraph diverged (or both failed): disable compile AND BF16 (eager BF16 is slower than eager FP32)
+                        model.nan_guard_disable_compile = True
+                        model.nan_guard_disable_bf16 = True
+                        cause = "compile_or_mixed_failure -> falling back to eager FP32"
+                        fb_code = 2.0
+                    else:
+                        model.nan_guard_disable_bf16 = True
+                        cause = "bf16_failure -> falling back to eager FP32"
+                        fb_code = 2.0
+                    model.nan_guard_consec = 0
+                    eprint(
+                        "[{}] [NaN-Guard] FALLBACK TRIGGERED at step={} counts={}: {}".format(
+                            time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+                            model.training_step,
+                            entity_counts,
+                            cause,
+                        )
+                    )
+                    tb_writer.writer.add_scalar("train/nan_guard_fallback", fb_code, model.training_step)
+                    tb_writer.flush()
+            else:
+                model.nan_guard_consec = 0
+                window_finite_steps += 1
+                for mk, mv in step_metrics.items():
+                    add_training_info(training_info, mk, mv)
+                add_training_info(training_info, 'total_grad_norm_before_clip', total_grad_norm)
+                model.optimizer.step()
+                model.scheduler.step()
+
+        _OP_GPU_PACER.after_step(model.device, step_dt, already_synced=locked_gpu)
         model.training_step += 1
         if model.training_step != 0 and model.training_step % py.get_training_display_step() == 0:
             if training_info and window_finite_steps > 0:
