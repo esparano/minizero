@@ -702,6 +702,13 @@ function render(s) {
         </div>`).join('')
       : `<div class="muted mono">Waiting for worker agent registration (${esc(vm.bootstrap_mode || 'bootstrapping')})...</div>`;
     const sys = w ? (w.sys || {}) : {};
+    const vmCores = w ? Number(w.cpu_count || 0) : 0;
+    const vmCpuPct = sys.cpu_pct != null
+      ? Math.round(Number(sys.cpu_pct))
+      : (sys.cpu_load_1m != null && vmCores > 0 ? Math.min(100, Math.round(100 * Number(sys.cpu_load_1m) / vmCores)) : null);
+    const vmCpuTxt = vmCpuPct != null
+      ? ` · CPU ${vmCpuPct}%${sys.cpu_load_1m != null ? ` (${Number(sys.cpu_load_1m).toFixed(1)}/${vmCores || '?'}T)` : ''}`
+      : (sys.cpu_load_1m != null ? ` · Load ${Number(sys.cpu_load_1m).toFixed(1)}` : '');
     const tierCuHr = vm.tier_gpu === 'L4' ? 2.73 : (vm.tier_gpu === 'T4' ? (vm.high_mem ? 2.17 : 1.32) : null);
     const vmGpm = w ? w.slots.reduce((a, sl) => a + Number(sl.games_per_min || 0), 0) : 0;
     const vmCu1k = (tierCuHr != null && vmGpm > 0) ? ((tierCuHr / (vmGpm * 60)) * 1000).toFixed(2) : null;
@@ -713,6 +720,7 @@ function render(s) {
       <div class="mono muted">
         Uptime ${fmtDur(vm.uptime_s)} / ${s.fleet.max_vm_hours}h
         <span class="bar" style="width:70px; margin-left:6px;"><span style="width:${pctAge}%"></span></span>
+        ${vmCpuTxt}
         ${sys.gpu_util != null ? ` · GPU ${sys.gpu_util}%` : ''}
         ${sys.vram_used_mb != null ? ` · VRAM ${(sys.vram_used_mb/1024).toFixed(1)}/${(sys.vram_total_mb/1024).toFixed(1)} GB` : ''}
       </div>

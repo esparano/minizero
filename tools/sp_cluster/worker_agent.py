@@ -117,12 +117,36 @@ def _read_proc_rss_mb(pid: int) -> float:
     return 0.0
 
 
+def _sample_proc_cpu_pct() -> Optional[float]:
+    """Non-blocking delta CPU% from /proc/stat (zero external dependencies)."""
+    try:
+        with open('/proc/stat', 'r', encoding='utf-8') as f:
+            parts = f.readline().split()
+        if len(parts) < 5 or parts[0] != 'cpu':
+            return None
+        vals = [int(x) for x in parts[1:]]
+        idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+        total = sum(vals)
+        prev = getattr(_sample_proc_cpu_pct, '_prev', None)
+        _sample_proc_cpu_pct._prev = (total, idle)
+        if prev is None:
+            return None
+        dt = total - prev[0]
+        di = idle - prev[1]
+        if dt <= 0:
+            return None
+        return round(max(0.0, min(100.0, 100.0 * (dt - di) / dt)), 1)
+    except OSError:
+        return None
+
+
 def _sample_system_stats(gpu_arg: str, pids: Optional[List[int]] = None) -> Dict[str, Any]:
-    stats: Dict[str, Any] = {'gpu_util': None, 'vram_used_mb': None, 'vram_total_mb': None, 'cpu_load_1m': None, 'rss_mb': None}
+    stats: Dict[str, Any] = {'gpu_util': None, 'vram_used_mb': None, 'vram_total_mb': None, 'cpu_pct': None, 'cpu_load_1m': None, 'rss_mb': None}
     if pids:
         total_rss = sum(_read_proc_rss_mb(p) for p in pids)
         if total_rss > 0:
             stats['rss_mb'] = round(total_rss, 1)
+    stats['cpu_pct'] = _sample_proc_cpu_pct()
     try:
         stats['cpu_load_1m'] = round(os.getloadavg()[0], 2)
     except OSError:
