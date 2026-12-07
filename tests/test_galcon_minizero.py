@@ -3238,16 +3238,26 @@ def test_katago_aux_heads_jit_and_dataloader():
         torch.testing.assert_close(o_ts_op["aux_own_logit"], o_op["aux_own_logit"], atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(o_ts_op["aux_prod_logit"], o_op["aux_prod_logit"], atol=1e-5, rtol=1e-5)
 
-    # 2. C++ DataLoader sample_data_pct_aux on a 20p simultaneous SGF
+    # 2. C++ DataLoader sample_data_pct_aux on a 20p simultaneous SGF (enabled by default!)
     cfg_src = MINIZERO_ROOT / "cfg" / "galcon_20p_etf_4l80_sim025.cfg"
     with tempfile.TemporaryDirectory(prefix="mz_galcon_aux_") as td:
         td_p = Path(td)
+        # First confirm omitting learner_aux_* lines still inherits C++ defaults (0.20 / 0.05)
+        cfg_default_only = td_p / "aux_default_only.cfg"
+        stripped = "\n".join(
+            ln for ln in cfg_src.read_text(encoding="utf-8").splitlines()
+            if not ln.startswith("learner_aux_")
+        )
+        cfg_default_only.write_text(stripped + "\n", encoding="utf-8")
+        assert mz_py.load_config_file(str(cfg_default_only))
+        assert abs(mz_py.get_aux_ownership_loss_scale() - 0.20) < 1e-6
+        assert abs(mz_py.get_aux_prod_share_loss_scale() - 0.05) < 1e-6
+
         cfg_aux = td_p / "aux_20p.cfg"
         cfg_txt = (
             cfg_src.read_text(encoding="utf-8")
             .replace("learner_batch_size=256", "learner_batch_size=4")
             .replace("learner_num_thread=8", "learner_num_thread=2")
-            + "\nlearner_aux_ownership_loss_scale=0.20\nlearner_aux_prod_share_loss_scale=0.05\n"
         )
         cfg_aux.write_text(cfg_txt, encoding="utf-8")
         assert mz_py.load_config_file(str(cfg_aux))
