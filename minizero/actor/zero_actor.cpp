@@ -504,11 +504,30 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
         };
         std::vector<CachedSel> sel_cache(num_targets);
 
+        // Compute base legal planet/fleet masks and sorted fleet targets once per leaf node
+        // instead of re-sorting all fleets on every distinct sampled target.
+        bool base_legal_ready = false;
+        uint64_t base_pmask = 0ULL;
+        uint64_t base_fmask = 0ULL;
+        int32_t base_fleet_tgts[64];
+
         auto ensure_sel = [&](size_t tgt_pos) -> CachedSel& {
             CachedSel& entry = sel_cache[tgt_pos];
             if (entry.ready) { return entry; }
             const int tgt_idx = legal_targets[tgt_pos] - 1;
-            env_transition.getLegalMultiselectMasks(tgt_idx, entry.legal_pmask, entry.legal_fmask);
+            if (!base_legal_ready) {
+                env_transition.getBaseLegalMultiselectState(base_pmask, base_fmask, base_fleet_tgts);
+                base_legal_ready = true;
+            }
+            entry.legal_pmask = (tgt_idx >= 0 && tgt_idx < 64) ? (base_pmask & ~(1ULL << static_cast<unsigned>(tgt_idx))) : base_pmask;
+            uint64_t fmask = base_fmask;
+            uint64_t rem_f = fmask;
+            while (rem_f) {
+                const unsigned s = static_cast<unsigned>(__builtin_ctzll(rem_f));
+                rem_f &= (rem_f - 1ULL);
+                if (base_fleet_tgts[s] == tgt_idx) { fmask &= ~(1ULL << s); }
+            }
+            entry.legal_fmask = fmask;
             alphazero_network_->evalMultiselectSelLogits(
                 alphazero_output->ms_feat_, tgt_idx, entry.legal_pmask, entry.legal_fmask,
                 entry.p_logits, entry.f_logits);

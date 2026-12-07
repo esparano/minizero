@@ -1784,6 +1784,41 @@ bool GalconEnv::act(const GalconAction& action)
     return true;
 }
 
+bool GalconEnv::actFastReplay(const GalconAction& action)
+{
+    // Replay-only fast path for GalconEnvLoader (skips redundant per-ply isLegalAction + updateLegalMask).
+    if (done_ || action.getPlayer() != turn_) { return false; }
+    actions_.push_back(action);
+
+    if (simultaneous_moves_) {
+        if (!has_pending_action_) {
+            has_pending_action_ = true;
+            pending_player_ = action.getPlayer();
+            pending_action_id_ = action.getActionID();
+            pending_action_ = action;
+            pending_has_exact_ratio_ = false;
+            pending_src_cell_ = -1;
+            pending_dst_cell_ = -1;
+            pending_exact_ratio_ = 0.0;
+            turn_ = action.nextPlayer();
+            return true;
+        }
+        commitPendingPair(action.getPlayer(), action, false, -1, -1, 0.0);
+        turn_ = action.nextPlayer();
+        return true;
+    }
+
+    const int32_t cur_player = (action.getPlayer() == Player::kPlayer1 ? 1 : 2);
+    applyGalconAction(action, cur_player);
+
+    sim_step_ticks(sim_state_, 1);
+    ++step_count_;
+    updateTerminalState();
+
+    turn_ = action.nextPlayer();
+    return true;
+}
+
 bool GalconEnv::actWithExactSendRatio(Player player, int32_t src_cell, int32_t dst_cell, double ratio)
 {
     if (done_ || player != turn_) { return false; }
@@ -2095,6 +2130,37 @@ void GalconEnv::getLegalMultiselectMasks(int32_t target_idx, uint64_t& out_plane
 {
     const int32_t cur_player = (turn_ == Player::kPlayer1 ? 1 : 2);
     getLegalMultiselectMasksForPlayer(cur_player, target_idx, out_planet_mask, out_fleet_mask);
+}
+
+void GalconEnv::getBaseLegalMultiselectState(uint64_t& out_base_planet_mask, uint64_t& out_base_fleet_mask, int32_t out_fleet_targets[64]) const
+{
+    out_base_planet_mask = 0ULL;
+    out_base_fleet_mask = 0ULL;
+    for (int i = 0; i < 64; ++i) { out_fleet_targets[i] = -1; }
+    if (done_ || !sim_state_) { return; }
+    const int32_t cur_player = (turn_ == Player::kPlayer1 ? 1 : 2);
+    SimStateView view;
+    sim_get_state_view(sim_state_, &view);
+    const int32_t np = std::min(view.n_planets, std::min(static_cast<int32_t>(max_planets_), 64));
+    const double max_ratio = (num_send_pcts_ > 1) ? 1.0 : send_ratio_;
+    for (int32_t i = 0; i < np; ++i) {
+        if (view.p_owner[i] != cur_player) { continue; }
+        const double ships = view.p_ships[i];
+        if (ships <= 0.0) { continue; }
+        const double to_send = std::floor(std::min(ships, ships * max_ratio));
+        if (to_send >= min_send_ships_ && to_send > 0.0) {
+            out_base_planet_mask |= (1ULL << static_cast<unsigned>(i));
+        }
+    }
+    if (enable_fleet_redirection_ && view.n_fleets > 0) {
+        std::vector<FleetSnapshot> fr, en;
+        collectSortedFleets(cur_player, fr, en);
+        const int32_t n_slots = std::min(static_cast<int32_t>(fr.size()), std::min(static_cast<int32_t>(max_fleets_per_side_), 64));
+        for (int32_t s = 0; s < n_slots; ++s) {
+            out_base_fleet_mask |= (1ULL << static_cast<unsigned>(s));
+            out_fleet_targets[s] = fr[static_cast<size_t>(s)].tgt_idx;
+        }
+    }
 }
 
 int GalconEnv::getMinLegalPctIdxForPlanetMask(uint64_t planet_mask) const
@@ -2868,7 +2934,7 @@ std::vector<float> GalconEnvLoader::getFeatures(const int pos, utils::Rotation r
     env.reset(getMapSeed());
     const int limit = std::min(pos, static_cast<int>(action_pairs_.size()));
     for (int i = 0; i < limit; ++i) {
-        const bool ok = env.act(action_pairs_[i].first);
+        const bool ok = env.actFastReplay(action_pairs_[i].first);
         assert(ok);
         (void)ok;
     }
@@ -2893,7 +2959,7 @@ void GalconEnvLoader::getFeaturesAndAuxTargets(
     const int limit = std::min(pos, total_actions);
     int idx = 0;
     for (; idx < limit; ++idx) {
-        const bool ok = env.act(action_pairs_[idx].first);
+        const bool ok = env.actFastReplay(action_pairs_[idx].first);
         assert(ok);
         (void)ok;
     }
@@ -2912,7 +2978,7 @@ void GalconEnvLoader::getFeaturesAndAuxTargets(
     for (int h = 0; h < kAuxHorizons; ++h) {
         const int target_step = start_step + horizon_ticks[h];
         while (idx < total_actions && !env.isTerminal() && env.getStepCount() < target_step) {
-            const bool ok = env.act(action_pairs_[idx].first);
+            const bool ok = env.actFastReplay(action_pairs_[idx].first);
             assert(ok);
             (void)ok;
             ++idx;
@@ -2996,7 +3062,7 @@ void GalconEnvLoader::getFeaturesAndMultiselectLegalMasks(
     const int limit = std::min(pos, total_actions);
     int idx = 0;
     for (; idx < limit; ++idx) {
-        const bool ok = env.act(action_pairs_[idx].first);
+        const bool ok = env.actFastReplay(action_pairs_[idx].first);
         assert(ok);
         (void)ok;
     }
@@ -3054,7 +3120,7 @@ void GalconEnvLoader::getFeaturesAndMultiselectLegalMasks(
     for (int h = 0; h < kAuxHorizons; ++h) {
         const int target_step = start_step + horizon_ticks[h];
         while (idx < total_actions && !env.isTerminal() && env.getStepCount() < target_step) {
-            const bool ok = env.act(action_pairs_[idx].first);
+            const bool ok = env.actFastReplay(action_pairs_[idx].first);
             assert(ok);
             (void)ok;
             ++idx;

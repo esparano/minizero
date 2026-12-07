@@ -1,6 +1,8 @@
 #!/usr/bin/env python
 
+import json
 import os
+import platform
 import sys
 import time
 import torch
@@ -11,6 +13,80 @@ from pathlib import Path
 from minizero.network.py.create_network import create_network
 from tools.galcon_behavior_metrics import compute_sgf_action0_rate
 from tools.tensorboard_logger import TensorBoardLogger
+
+
+class _OpGpuPacer:
+    """Rate-limits local WSL2 CUDA OP steps so Windows DWM/dxgkrnl never freezes.
+
+    On WSL2 CUDA, back-to-back un-synced PyTorch training steps can saturate the
+    WDDM GPU queue and freeze the Windows desktop for 10-30s. Draining the CUDA
+    stream and sleeping briefly between steps guarantees regular idle GPU windows
+    for Windows display/apps. Controlled live via ~/.local/share/minizero_cluster/op_throttle.json
+    or env vars MINIZERO_OP_STEP_SLEEP_MS / MINIZERO_OP_MAX_GPU_DUTY.
+    No-op by default on native Linux / Colab.
+    """
+
+    def __init__(self):
+        self._is_wsl2 = ("microsoft" in platform.release().lower()) or os.path.exists("/mnt/c/Windows/System32/nvidia-smi.exe")
+        env_sleep = os.environ.get("MINIZERO_OP_STEP_SLEEP_MS")
+        env_duty = os.environ.get("MINIZERO_OP_MAX_GPU_DUTY")
+        self._default_sleep_ms = float(env_sleep) if env_sleep is not None else (15.0 if self._is_wsl2 else 0.0)
+        self._default_duty = float(env_duty) if env_duty is not None else (0.85 if self._is_wsl2 else 1.0)
+        self._throttle_path = Path.home() / ".local" / "share" / "minizero_cluster" / "op_throttle.json"
+        self._last_check = 0.0
+        self._last_mtime = -1.0
+        self.step_sleep_ms = self._default_sleep_ms
+        self.max_gpu_duty = self._default_duty
+        self.pause_op = False
+        self._refresh(force=True)
+
+    def _refresh(self, force=False):
+        now = time.monotonic()
+        if not force and (now - self._last_check) < 1.0:
+            return
+        self._last_check = now
+        try:
+            st = self._throttle_path.stat()
+            if st.st_mtime != self._last_mtime:
+                self._last_mtime = st.st_mtime
+                data = json.loads(self._throttle_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    self.step_sleep_ms = max(0.0, min(500.0, float(data.get("step_sleep_ms", self._default_sleep_ms))))
+                    self.max_gpu_duty = max(0.1, min(1.0, float(data.get("max_gpu_duty", self._default_duty))))
+                    self.pause_op = bool(data.get("pause_op", False))
+        except OSError:
+            if self._last_mtime != -1.0:
+                self._last_mtime = -1.0
+                self.step_sleep_ms = self._default_sleep_ms
+                self.max_gpu_duty = self._default_duty
+                self.pause_op = False
+        except Exception:
+            pass
+
+    def after_step(self, device, step_dt):
+        self._refresh()
+        while self.pause_op:
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            time.sleep(0.25)
+            self._refresh(force=True)
+        if device.type != "cuda":
+            return
+        if self.step_sleep_ms <= 0.0 and self.max_gpu_duty >= 0.999:
+            return
+        torch.cuda.synchronize()
+        sleep_s = self.step_sleep_ms / 1000.0
+        if self.max_gpu_duty < 0.999:
+            duty_sleep = max(0.0, float(step_dt) * (1.0 - self.max_gpu_duty) / self.max_gpu_duty)
+            if duty_sleep > sleep_s:
+                sleep_s = duty_sleep
+        if sleep_s > 0.25:
+            sleep_s = 0.25
+        if sleep_s > 0.0:
+            time.sleep(sleep_s)
+
+
+_OP_GPU_PACER = _OpGpuPacer()
 
 
 def eprint(*args, **kwargs):
@@ -52,6 +128,7 @@ class MinizeroDadaLoader:
         self.data_loader = py.DataLoader(conf_file_name)
         self.data_loader.initialize()
         self.data_list = []
+        self._ms_device_consts = {}
         self.value_accumulator = np.ones(1) if py.get_nn_discrete_value_size() == 1 else np.arange(-int(py.get_nn_discrete_value_size() / 2), int(py.get_nn_discrete_value_size() / 2) + 1)
         self.num_send_pcts = py.get_nn_num_send_pcts() if hasattr(py, "get_nn_num_send_pcts") else 1
         self.pair_action_size = py.get_nn_pair_action_size() if hasattr(py, "get_nn_pair_action_size") else py.get_nn_action_size()
@@ -354,44 +431,58 @@ class MinizeroDadaLoader:
             k_c = self.ms_max_cands
             p_act_u = entity_counts[0] if entity_counts is not None else self.entity_max_planets
             f_own_u = entity_counts[1] if entity_counts is not None else self.entity_max_fleets_per_side
-            cand_tgt_np = buf["ms_cand_tgt"].reshape(bs, k_c)
-            cand_pm_np = buf["ms_cand_pmask"].reshape(bs, k_c)
-            cand_fm_np = buf["ms_cand_fmask"].reshape(bs, k_c)
-            legal_pm_np = buf["ms_legal_pmask"].reshape(bs)
-            legal_fm_np = buf["ms_legal_fmask"].reshape(bs)
-            fleet_tgt_np = buf["ms_fleet_tgt"].reshape(bs, self.entity_max_fleets_per_side)
+            dev_key = str(device)
+            consts = self._ms_device_consts.get(dev_key)
+            if consts is None:
+                bit_masks_np = np.left_shift(np.uint64(1), np.arange(64, dtype=np.uint64)).view(np.int64)
+                bit_masks_t = torch.from_numpy(bit_masks_np.copy()).to(device)
+                p_ids_t = torch.arange(64, dtype=torch.int32, device=device)
+                consts = (bit_masks_t, p_ids_t)
+                self._ms_device_consts[dev_key] = consts
+            bit_masks_t, p_ids_t = consts
 
-            p_shifts = np.uint64(1) << np.arange(p_act_u, dtype=np.uint64)
-            pmask_bits_np = ((cand_pm_np[:, :, None] & p_shifts[None, None, :]) != 0).astype(np.float32)
-            legal_p_base = (legal_pm_np[:, None] & p_shifts[None, :]) != 0
-            p_ids = np.arange(p_act_u, dtype=np.int32)[None, None, :]
-            cand_legal_p = legal_p_base[:, None, :] & (p_ids != cand_tgt_np[:, :, None])
-            sel_n_planets_np = pmask_bits_np.sum(axis=-1).astype(np.float32)
+            cand_tgt = self._to_device(buf["ms_cand_tgt"], (bs, k_c), device)
+            cand_pct = self._to_device(buf["ms_cand_pct"], (bs, k_c), device)
+            cand_weight = self._to_device(buf["ms_cand_weight"], (bs, k_c), device)
+            cand_pm = self._to_device(buf["ms_cand_pmask"].view(np.int64), (bs, k_c), device)
+            legal_pm = self._to_device(buf["ms_legal_pmask"].view(np.int64), (bs,), device)
+
+            p_masks = bit_masks_t[:p_act_u]
+            pmask_bits = ((cand_pm.unsqueeze(-1) & p_masks) != 0).to(torch.float32)
+            legal_p_base = (legal_pm.unsqueeze(-1) & p_masks) != 0
+            cand_legal_p = legal_p_base.unsqueeze(1) & (p_ids_t[:p_act_u].view(1, 1, p_act_u) != cand_tgt.unsqueeze(-1))
+            sel_n_planets = pmask_bits.sum(dim=-1)
 
             if f_own_u > 0:
-                f_shifts = np.uint64(1) << np.arange(f_own_u, dtype=np.uint64)
-                fmask_bits_np = ((cand_fm_np[:, :, None] & f_shifts[None, None, :]) != 0).astype(np.float32)
-                legal_f_base = (legal_fm_np[:, None] & f_shifts[None, :]) != 0
-                cand_legal_f = legal_f_base[:, None, :] & (fleet_tgt_np[:, None, :f_own_u] != cand_tgt_np[:, :, None])
-                sel_target_np = np.concatenate([pmask_bits_np, fmask_bits_np], axis=-1)
-                sel_legal_np = np.concatenate([cand_legal_p, cand_legal_f], axis=-1).astype(np.float32)
-                sel_n_fleets_np = fmask_bits_np.sum(axis=-1).astype(np.float32)
-            else:
-                sel_target_np = pmask_bits_np
-                sel_legal_np = cand_legal_p.astype(np.float32)
-                sel_n_fleets_np = np.zeros((bs, k_c), dtype=np.float32)
+                cand_fm = self._to_device(buf["ms_cand_fmask"].view(np.int64), (bs, k_c), device)
+                legal_fm = self._to_device(buf["ms_legal_fmask"].view(np.int64), (bs,), device)
+                fleet_tgt_full = buf["ms_fleet_tgt"].reshape(bs, self.entity_max_fleets_per_side)
+                fleet_tgt_slice = np.ascontiguousarray(fleet_tgt_full[:, :f_own_u])
+                fleet_tgt = self._to_device(fleet_tgt_slice, (bs, f_own_u), device)
 
-            has_planet_send_np = (cand_pm_np != 0).astype(np.float32)
+                f_masks = bit_masks_t[:f_own_u]
+                fmask_bits = ((cand_fm.unsqueeze(-1) & f_masks) != 0).to(torch.float32)
+                legal_f_base = (legal_fm.unsqueeze(-1) & f_masks) != 0
+                cand_legal_f = legal_f_base.unsqueeze(1) & (fleet_tgt.unsqueeze(1) != cand_tgt.unsqueeze(-1))
+                sel_target = torch.cat([pmask_bits, fmask_bits], dim=-1)
+                sel_legal = torch.cat([cand_legal_p, cand_legal_f], dim=-1).to(torch.float32)
+                sel_n_fleets = fmask_bits.sum(dim=-1)
+            else:
+                sel_target = pmask_bits
+                sel_legal = cand_legal_p.to(torch.float32)
+                sel_n_fleets = torch.zeros((bs, k_c), dtype=torch.float32, device=device)
+
+            has_planet_send = (cand_pm != 0).to(torch.float32)
             ms_batch = (
-                self._to_device(buf["ms_cand_tgt"], (bs, k_c), device),
-                self._to_device(buf["ms_cand_pct"], (bs, k_c), device),
-                self._to_device(buf["ms_cand_weight"], (bs, k_c), device),
-                self._to_device(pmask_bits_np, (bs, k_c, p_act_u), device),
-                self._to_device(sel_target_np, (bs, k_c, p_act_u + f_own_u), device),
-                self._to_device(sel_legal_np, (bs, k_c, p_act_u + f_own_u), device),
-                self._to_device(has_planet_send_np, (bs, k_c), device),
-                self._to_device(sel_n_planets_np, (bs, k_c), device),
-                self._to_device(sel_n_fleets_np, (bs, k_c), device),
+                cand_tgt,
+                cand_pct,
+                cand_weight,
+                pmask_bits,
+                sel_target,
+                sel_legal,
+                has_planet_send,
+                sel_n_planets,
+                sel_n_fleets,
                 p_act_u,
                 f_own_u,
             )
@@ -1043,6 +1134,7 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
             model.optimizer.step()
             model.scheduler.step()
 
+        _OP_GPU_PACER.after_step(model.device, step_dt)
         model.training_step += 1
         if model.training_step != 0 and model.training_step % py.get_training_display_step() == 0:
             if training_info and window_finite_steps > 0:

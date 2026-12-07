@@ -71,6 +71,7 @@ public:
     void resetWithPlanets(const std::vector<GalconPlanetInit>& planets, uint32_t map_seed = 0, double half_x = 0.0, double half_y = 0.0);
 
     bool act(const GalconAction& action) override;
+    bool actFastReplay(const GalconAction& action);
     bool act(const std::vector<std::string>& action_string_args) override;
     bool actWithExactSendRatio(Player player, int32_t src_cell, int32_t dst_cell, double ratio);
     bool actEntitySendWithExactRatio(Player player, int32_t src_idx, int32_t dst_idx, double ratio);
@@ -145,6 +146,7 @@ public:
     int getNumActivePlanets() const;
     void getLegalMultiselectMasks(int32_t target_idx, uint64_t& out_planet_mask, uint64_t& out_fleet_mask) const;
     void getLegalMultiselectMasksForPlayer(int32_t player, int32_t target_idx, uint64_t& out_planet_mask, uint64_t& out_fleet_mask) const;
+    void getBaseLegalMultiselectState(uint64_t& out_base_planet_mask, uint64_t& out_base_fleet_mask, int32_t out_fleet_targets[64]) const;
     int getMinLegalPctIdxForPlanetMask(uint64_t planet_mask) const;
     void getMultiselectGeometry(int32_t target_idx, std::vector<float>& out_dist, std::vector<float>& out_already_tgt) const;
 
