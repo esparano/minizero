@@ -1,4 +1,5 @@
 #include "network.h"
+#include "gpu_lock.h"
 
 namespace minizero::network {
 
@@ -18,6 +19,7 @@ void Network::loadModel(const std::string& nn_file_name, const int gpu_id)
 
     // load model weights
     try {
+        ScopedGpuProcessLock gpu_lock(getDevice());
         network_ = torch::jit::load(network_file_name_, getDevice());
         network_.eval();
     } catch (const c10::Error& e) {

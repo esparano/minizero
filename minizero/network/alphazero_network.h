@@ -1,6 +1,7 @@
 #pragma once
 
 #include "configuration.h"
+#include "gpu_lock.h"
 #include "network.h"
 #include "utils.h"
 #include <ATen/autocast_mode.h>
@@ -646,24 +647,6 @@ public:
     {
         assert(batch_size_ > 0);
         c10::InferenceMode guard;
-        torch::Tensor batch_input;
-        if (overflow_inputs_.empty()) {
-            batch_input = torch::from_blob(
-                              input_buffer_.data(),
-                              {batch_size_, getNumInputChannels(), getInputChannelHeight(), getInputChannelWidth()},
-                              torch::kFloat32)
-                              .to(getDevice());
-        } else {
-            torch::Tensor base = torch::from_blob(
-                input_buffer_.data(),
-                {input_capacity_, getNumInputChannels(), getInputChannelHeight(), getInputChannelWidth()},
-                torch::kFloat32);
-            std::vector<torch::Tensor> parts;
-            parts.reserve(1 + overflow_inputs_.size());
-            parts.push_back(base);
-            parts.insert(parts.end(), overflow_inputs_.begin(), overflow_inputs_.end());
-            batch_input = torch::cat(parts).to(getDevice());
-        }
         const bool use_zero_sync = has_forward_with_counts_ &&
                                    (config::nn_entity_slice_mode == "exact" || config::nn_entity_slice_mode == "bucket");
         int p_act = 1;
@@ -702,6 +685,27 @@ public:
             }
         }
 
+        // Acquire cross-process GPU execution lock strictly around H2D + forward + D2H + sync
+        ScopedGpuProcessLock gpu_lock(getDevice());
+        torch::Tensor batch_input;
+        if (overflow_inputs_.empty()) {
+            batch_input = torch::from_blob(
+                              input_buffer_.data(),
+                              {batch_size_, getNumInputChannels(), getInputChannelHeight(), getInputChannelWidth()},
+                              torch::kFloat32)
+                              .to(getDevice());
+        } else {
+            torch::Tensor base = torch::from_blob(
+                input_buffer_.data(),
+                {input_capacity_, getNumInputChannels(), getInputChannelHeight(), getInputChannelWidth()},
+                torch::kFloat32);
+            std::vector<torch::Tensor> parts;
+            parts.reserve(1 + overflow_inputs_.size());
+            parts.push_back(base);
+            parts.insert(parts.end(), overflow_inputs_.begin(), overflow_inputs_.end());
+            batch_input = torch::cat(parts).to(getDevice());
+        }
+
         static const bool sp_bf16_env = []() {
             const char* v = std::getenv("MINIZERO_SP_BF16");
             return v && (std::string(v) == "1" || std::string(v) == "true");
@@ -736,6 +740,7 @@ public:
             assert(buffers->pct_feat.numel() == static_cast<int64_t>(batch_size_) * static_cast<int64_t>(pct_feat_stride));
             pct_feat_ptr = buffers->pct_feat.data_ptr<float>();
         }
+        gpu_lock.release();
 
         const float* ms_feat_ptr = nullptr;
         size_t ms_feat_stride = 0;

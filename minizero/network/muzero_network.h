@@ -1,6 +1,7 @@
 #pragma once
 
 #include "configuration.h"
+#include "gpu_lock.h"
 #include "network.h"
 #include "utils.h"
 #include <algorithm>
@@ -158,6 +159,7 @@ public:
     {
         assert(initial_input_batch_size_ > 0);
         c10::InferenceMode guard;
+        ScopedGpuProcessLock gpu_lock(getDevice());
         torch::Tensor batch_input;
         if (initial_overflow_inputs_.empty()) {
             batch_input = torch::from_blob(
@@ -186,6 +188,7 @@ public:
     {
         assert(recurrent_input_batch_size_ > 0);
         c10::InferenceMode guard;
+        ScopedGpuProcessLock gpu_lock(getDevice());
         torch::Tensor feat_input, act_input;
         if (recurrent_overflow_features_.empty()) {
             feat_input = torch::from_blob(
@@ -239,6 +242,7 @@ protected:
     {
         assert(network_.find_method(method));
         c10::InferenceMode guard;
+        ScopedGpuProcessLock gpu_lock(getDevice());
 
         auto forward_result = network_.get_method(method)(inputs).toGenericDict();
         auto buffers = std::make_shared<MuZeroBatchBuffers>();
