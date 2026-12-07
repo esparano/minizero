@@ -1,6 +1,8 @@
 #!/usr/bin/env python
 
+import json
 import os
+import platform
 import sys
 import time
 import torch
@@ -11,6 +13,80 @@ from pathlib import Path
 from minizero.network.py.create_network import create_network
 from tools.galcon_behavior_metrics import compute_sgf_action0_rate
 from tools.tensorboard_logger import TensorBoardLogger
+
+
+class _OpGpuPacer:
+    """Rate-limits local WSL2 CUDA OP steps so Windows DWM/dxgkrnl never freezes.
+
+    On WSL2 CUDA, back-to-back un-synced PyTorch training steps can saturate the
+    WDDM GPU queue and freeze the Windows desktop for 10-30s. Draining the CUDA
+    stream and sleeping briefly between steps guarantees regular idle GPU windows
+    for Windows display/apps. Controlled live via ~/.local/share/minizero_cluster/op_throttle.json
+    or env vars MINIZERO_OP_STEP_SLEEP_MS / MINIZERO_OP_MAX_GPU_DUTY.
+    No-op by default on native Linux / Colab.
+    """
+
+    def __init__(self):
+        self._is_wsl2 = ("microsoft" in platform.release().lower()) or os.path.exists("/mnt/c/Windows/System32/nvidia-smi.exe")
+        env_sleep = os.environ.get("MINIZERO_OP_STEP_SLEEP_MS")
+        env_duty = os.environ.get("MINIZERO_OP_MAX_GPU_DUTY")
+        self._default_sleep_ms = float(env_sleep) if env_sleep is not None else (15.0 if self._is_wsl2 else 0.0)
+        self._default_duty = float(env_duty) if env_duty is not None else (0.85 if self._is_wsl2 else 1.0)
+        self._throttle_path = Path.home() / ".local" / "share" / "minizero_cluster" / "op_throttle.json"
+        self._last_check = 0.0
+        self._last_mtime = -1.0
+        self.step_sleep_ms = self._default_sleep_ms
+        self.max_gpu_duty = self._default_duty
+        self.pause_op = False
+        self._refresh(force=True)
+
+    def _refresh(self, force=False):
+        now = time.monotonic()
+        if not force and (now - self._last_check) < 1.0:
+            return
+        self._last_check = now
+        try:
+            st = self._throttle_path.stat()
+            if st.st_mtime != self._last_mtime:
+                self._last_mtime = st.st_mtime
+                data = json.loads(self._throttle_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    self.step_sleep_ms = max(0.0, min(500.0, float(data.get("step_sleep_ms", self._default_sleep_ms))))
+                    self.max_gpu_duty = max(0.1, min(1.0, float(data.get("max_gpu_duty", self._default_duty))))
+                    self.pause_op = bool(data.get("pause_op", False))
+        except OSError:
+            if self._last_mtime != -1.0:
+                self._last_mtime = -1.0
+                self.step_sleep_ms = self._default_sleep_ms
+                self.max_gpu_duty = self._default_duty
+                self.pause_op = False
+        except Exception:
+            pass
+
+    def after_step(self, device, step_dt):
+        self._refresh()
+        while self.pause_op:
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            time.sleep(0.25)
+            self._refresh(force=True)
+        if device.type != "cuda":
+            return
+        if self.step_sleep_ms <= 0.0 and self.max_gpu_duty >= 0.999:
+            return
+        torch.cuda.synchronize()
+        sleep_s = self.step_sleep_ms / 1000.0
+        if self.max_gpu_duty < 0.999:
+            duty_sleep = max(0.0, float(step_dt) * (1.0 - self.max_gpu_duty) / self.max_gpu_duty)
+            if duty_sleep > sleep_s:
+                sleep_s = duty_sleep
+        if sleep_s > 0.25:
+            sleep_s = 0.25
+        if sleep_s > 0.0:
+            time.sleep(sleep_s)
+
+
+_OP_GPU_PACER = _OpGpuPacer()
 
 
 def eprint(*args, **kwargs):
@@ -841,6 +917,7 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
             model.optimizer.step()
             model.scheduler.step()
 
+        _OP_GPU_PACER.after_step(model.device, step_dt)
         model.training_step += 1
         if model.training_step != 0 and model.training_step % py.get_training_display_step() == 0:
             if training_info and window_finite_steps > 0:

@@ -17,9 +17,12 @@ import pytest
 from werkzeug.serving import make_server
 
 from tools.sp_cluster.colab_fleet import (
+    BRIDGE_MAX_CONSECUTIVE_ERRORS,
+    BRIDGE_MAX_SILENT_SECONDS,
     ColabCLIClient,
     ColabFleetManager,
     ManagedColabVM,
+    _should_reap_bridge_vm,
     parse_colab_usage,
 )
 from tools.sp_cluster.hub import ClusterHub, create_app
@@ -633,3 +636,20 @@ def test_local_cpu_worker_autoscale_up_and_smart_down(tmp_path: Path):
         assert snap3['active_workers'] == 0
     finally:
         hub.stop()
+
+
+def test_colab_bridge_reap_requires_100_errors_and_30m_silence():
+    assert BRIDGE_MAX_CONSECUTIVE_ERRORS == 100
+    assert BRIDGE_MAX_SILENT_SECONDS == 1800.0
+
+    # 100+ errors within < 30 minutes must NOT reap
+    assert _should_reap_bridge_vm(100, 1799.0) is False
+    assert _should_reap_bridge_vm(250, 600.0) is False
+
+    # >= 30 minutes silent but < 100 consecutive errors must NOT reap
+    assert _should_reap_bridge_vm(99, 1800.0) is False
+    assert _should_reap_bridge_vm(10, 3600.0) is False
+
+    # Both >= 100 consecutive errors AND >= 30 minutes silent triggers reap
+    assert _should_reap_bridge_vm(100, 1800.0) is True
+    assert _should_reap_bridge_vm(150, 2400.0) is True

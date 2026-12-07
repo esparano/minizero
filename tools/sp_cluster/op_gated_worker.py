@@ -159,6 +159,7 @@ def run_gated_op_worker(
                             stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE,
                             stderr=op_log_fh,
+                            preexec_fn=lambda: os.nice(10),
                         )
                         t = threading.Thread(target=pump_proc_stdout, args=(proc,), daemon=True)
                         t.start()

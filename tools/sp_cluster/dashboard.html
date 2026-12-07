@@ -209,6 +209,15 @@
           <option value="4">4</option>
         </select>
         <span id="op-gate-status" class="mono muted"></span>
+        <span class="muted">|</span>
+        <label class="muted">OP GPU Pacing:</label>
+        <select id="op-throttle-select" onchange="updateOpThrottle(this.value)" title="Per-step CUDA sync + sleep breather so Windows desktop/games never freeze during local OP">
+          <option value="fast_safe">Fast-Safe (15ms / 85%)</option>
+          <option value="smooth">Smooth (25ms / 65%)</option>
+          <option value="gentle">Gentle (50ms / 45%)</option>
+          <option value="ultra_gentle">Gaming (100ms / 25%)</option>
+          <option value="full">Full Speed (0ms)</option>
+        </select>
       </div>
     </div>
     <div class="panel-body" style="padding:0; overflow-x:auto;">
@@ -244,10 +253,12 @@
           <option value="384">Batch 384</option>
         </select>
         <select id="gpu-sp-threads-select" title="CPU threads per local GPU SP worker">
-          <option value="3" selected>3 threads</option>
-          <option value="4">4 threads</option>
+          <option value="3">3 threads</option>
+          <option value="4" selected>4 threads</option>
           <option value="5">5 threads</option>
           <option value="6">6 threads</option>
+          <option value="8">8 threads</option>
+          <option value="10">10 threads</option>
         </select>
         <button type="button" class="primary sm" onclick="spawnLocalGpuWorker()">+ Add GPU Worker</button>
         <button type="button" class="danger sm" onclick="stopAllLocalGpuWorkers()" title="Stop all Hub-managed local GPU SP workers">Stop GPU</button>
@@ -432,6 +443,11 @@ async function updateMaxOps(val) {
   refresh();
 }
 
+async function updateOpThrottle(preset) {
+  await api('/api/op_throttle', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ preset }) });
+  refresh();
+}
+
 async function updateFleetConfig() {
   const body = {
     auto_scale: document.getElementById('auto-scale-cb').checked,
@@ -531,6 +547,10 @@ function render(s) {
   // Sync fleet & OP controls without fighting user focus
   const maxOpsEl = document.getElementById('max-ops-select');
   if (document.activeElement !== maxOpsEl) maxOpsEl.value = String(s.op_arbiter.max_concurrent);
+  const thrEl = document.getElementById('op-throttle-select');
+  if (thrEl && s.op_throttle && document.activeElement !== thrEl) {
+    thrEl.value = String(s.op_throttle.preset || 'fast_safe');
+  }
   document.getElementById('op-gate-status').textContent =
     `Active OPs: ${s.op_arbiter.active_count}/${s.op_arbiter.max_concurrent}` +
     (s.op_arbiter.waiting_count ? ` (${s.op_arbiter.waiting_count} queued)` : '');
@@ -644,9 +664,9 @@ function render(s) {
         <td><b>${e.assigned_slots || 0}</b> slots</td>
         <td>${eloHtml}</td>
         <td>
-          <button class="sm" onclick="expAction('${esc(e.exp_id)}','priority',{priority:Math.max(0.5,+(${e.priority}-0.5).toFixed(1))})">-</button>
+          <button class="sm" onclick="expAction('${esc(e.exp_id)}','priority',{priority:Math.max(0.1,+(${e.priority}-0.1).toFixed(1))})">-</button>
           <span class="mono" style="margin:0 6px;">${e.priority.toFixed(1)}x</span>
-          <button class="sm" onclick="expAction('${esc(e.exp_id)}','priority',{priority:Math.min(10,+(${e.priority}+0.5).toFixed(1))})">+</button>
+          <button class="sm" onclick="expAction('${esc(e.exp_id)}','priority',{priority:Math.min(10,+(${e.priority}+0.1).toFixed(1))})">+</button>
         </td>
         <td style="white-space:nowrap;">
           ${nextAction}

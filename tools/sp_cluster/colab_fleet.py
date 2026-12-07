@@ -46,6 +46,21 @@ TIER_SLOT_DEFAULTS: Dict[str, Tuple[int, int, int]] = {
     'T4': (2, 128, 3),
 }
 
+# Reap a Colab VM from SpoolBridge only after BOTH thresholds are exceeded:
+# at least 100 consecutive bridge errors AND at least 30 minutes without hearing from the VM.
+BRIDGE_MAX_CONSECUTIVE_ERRORS = 100
+BRIDGE_MAX_SILENT_SECONDS = 30.0 * 60.0
+
+
+def _should_reap_bridge_vm(
+    consecutive_errors: int,
+    silent_s: float,
+    *,
+    max_consecutive_errors: int = BRIDGE_MAX_CONSECUTIVE_ERRORS,
+    max_silent_seconds: float = BRIDGE_MAX_SILENT_SECONDS,
+) -> bool:
+    return consecutive_errors >= max_consecutive_errors and silent_s >= max_silent_seconds
+
 _SOURCE_EXCLUDE_DIRS = frozenset({
     '.git', '__pycache__', 'build', 'dist', '.pytest_cache', 'video', 'replays',
 })
@@ -836,6 +851,7 @@ class ColabFleetManager:
             ack_files: List[str] = []
             pending_asgn: Optional[Dict[str, Any]] = None
             consecutive_errors = 0
+            last_heard_at = time.monotonic()
 
             while not vm._tunnel_stop.is_set() and not self._stop.is_set():
                 try:
@@ -849,6 +865,7 @@ class ColabFleetManager:
                     vm.tunnel_connected = True
                     vm.last_error = None
                     consecutive_errors = 0
+                    last_heard_at = time.monotonic()
                     ack_files = []
 
                     reg = res.get('register')
@@ -935,10 +952,15 @@ class ColabFleetManager:
                     vm.tunnel_connected = False
                     vm.tunnel_restarts += 1
                     consecutive_errors += 1
-                    vm.last_error = f'bridge sync error: {str(exc)[:180]}'
+                    silent_s = time.monotonic() - last_heard_at
+                    vm.last_error = f'bridge sync error ({consecutive_errors}, silent {silent_s:.0f}s): {str(exc)[:160]}'
                     print(f'[colab_fleet:{vm.session_name}] {vm.last_error}', flush=True)
-                    if consecutive_errors >= 10:
-                        print(f'[colab_fleet:{vm.session_name}] {consecutive_errors} consecutive bridge errors -> reaping dead VM', flush=True)
+                    if _should_reap_bridge_vm(consecutive_errors, silent_s):
+                        print(
+                            f'[colab_fleet:{vm.session_name}] {consecutive_errors} consecutive bridge errors '
+                            f'and {silent_s / 60.0:.1f}m without contact -> reaping dead VM',
+                            flush=True,
+                        )
                         threading.Thread(target=self.stop_vm, args=(vm.session_name,), daemon=True).start()
                         return
                     vm._tunnel_stop.wait(5.0)

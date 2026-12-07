@@ -383,6 +383,7 @@ class ExperimentManager:
                         stdout=elo_log,
                         stderr=subprocess.STDOUT,
                         start_new_session=True,
+                        preexec_fn=lambda: os.nice(12),
                     )
 
             self._procs[exp_id] = procs

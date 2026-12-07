@@ -47,37 +47,130 @@ PINNED_TENSORBOARD_URL = (
 _LOCAL_GPU_CACHE_LOCK = threading.Lock()
 _LOCAL_GPU_CACHE_TS: float = 0.0
 _LOCAL_GPU_CACHE_VAL: Dict[str, Any] = {'name': None, 'util': None, 'vram_used_mb': None, 'vram_total_mb': None}
-_LOCAL_GPU_CACHE_TTL_S: float = 10.0
+_LOCAL_GPU_CACHE_TTL_S: float = 15.0
+_LOCAL_GPU_SAMPLER_STARTED: bool = False
+
+_OP_THROTTLE_PATH = Path.home() / '.local' / 'share' / 'minizero_cluster' / 'op_throttle.json'
+_OP_THROTTLE_PRESETS: Dict[str, Dict[str, Any]] = {
+    'fast_safe': {'preset': 'fast_safe', 'step_sleep_ms': 15, 'max_gpu_duty': 0.85, 'pause_op': False},
+    'smooth': {'preset': 'smooth', 'step_sleep_ms': 25, 'max_gpu_duty': 0.65, 'pause_op': False},
+    'gentle': {'preset': 'gentle', 'step_sleep_ms': 50, 'max_gpu_duty': 0.45, 'pause_op': False},
+    'ultra_gentle': {'preset': 'ultra_gentle', 'step_sleep_ms': 100, 'max_gpu_duty': 0.25, 'pause_op': False},
+    'full': {'preset': 'full', 'step_sleep_ms': 0, 'max_gpu_duty': 1.0, 'pause_op': False},
+}
+
+
+def _resolve_nvidia_smi_cmd() -> Optional[str]:
+    """On WSL2, ALWAYS prefer Windows host nvidia-smi.exe to avoid WSL2 dxgkrnl VMBus hangs."""
+    win_nv = '/mnt/c/Windows/System32/nvidia-smi.exe'
+    if os.path.exists(win_nv):
+        return win_nv
+    win_nvsmi = '/mnt/c/Program Files/NVIDIA Corporation/NVSMI/nvidia-smi.exe'
+    if os.path.exists(win_nvsmi):
+        return win_nvsmi
+    nv = shutil.which('nvidia-smi')
+    if nv:
+        return nv
+    if os.path.exists('/usr/lib/wsl/lib/nvidia-smi'):
+        return '/usr/lib/wsl/lib/nvidia-smi'
+    return None
+
+
+def _wsl_interop_env(nv_cmd: str) -> Optional[Dict[str, str]]:
+    """Ensure Windows .exe calls from detached WSL2 daemons use a live WSL_INTEROP socket."""
+    if not nv_cmd.lower().endswith('.exe'):
+        return None
+    env = os.environ.copy()
+    if os.path.exists('/run/WSL/1_interop'):
+        env['WSL_INTEROP'] = '/run/WSL/1_interop'
+        return env
+    # Fallback: find any interop socket whose owning PID is still alive
+    try:
+        for name in sorted(os.listdir('/run/WSL')):
+            if name.endswith('_interop'):
+                pid_str = name[:-len('_interop')]
+                if pid_str.isdigit() and os.path.isdir(f'/proc/{pid_str}'):
+                    env['WSL_INTEROP'] = f'/run/WSL/{name}'
+                    return env
+    except OSError:
+        pass
+    return env
+
+
+def _poll_local_gpu_once() -> Dict[str, Any]:
+    out: Dict[str, Any] = {'name': None, 'util': None, 'vram_used_mb': None, 'vram_total_mb': None}
+    nv = _resolve_nvidia_smi_cmd()
+    if not nv:
+        return out
+    try:
+        raw = subprocess.check_output(
+            [nv, '--query-gpu=name,utilization.gpu,memory.used,memory.total', '--format=csv,noheader,nounits'],
+            text=True,
+            timeout=10.0,
+            stderr=subprocess.DEVNULL,
+            env=_wsl_interop_env(nv),
+        ).strip()
+        if raw:
+            parts = [p.strip() for p in raw.splitlines()[0].split(',')]
+            if len(parts) >= 4:
+                out['name'] = parts[0]
+                out['util'] = int(float(parts[1]))
+                out['vram_used_mb'] = int(float(parts[2]))
+                out['vram_total_mb'] = int(float(parts[3]))
+    except Exception:
+        return {}
+    return out
+
+
+def _gpu_sampler_bg_loop() -> None:
+    global _LOCAL_GPU_CACHE_TS, _LOCAL_GPU_CACHE_VAL
+    while True:
+        sample = _poll_local_gpu_once()
+        if sample:
+            with _LOCAL_GPU_CACHE_LOCK:
+                _LOCAL_GPU_CACHE_VAL = sample
+                _LOCAL_GPU_CACHE_TS = time.monotonic()
+        time.sleep(_LOCAL_GPU_CACHE_TTL_S)
 
 
 def _sample_local_gpu() -> Dict[str, Any]:
-    global _LOCAL_GPU_CACHE_TS, _LOCAL_GPU_CACHE_VAL
-    now = time.monotonic()
+    """Non-blocking cached GPU stats read (background thread runs nvidia-smi.exe on WSL2)."""
+    global _LOCAL_GPU_SAMPLER_STARTED
     with _LOCAL_GPU_CACHE_LOCK:
-        if _LOCAL_GPU_CACHE_TS > 0.0 and (now - _LOCAL_GPU_CACHE_TS) < _LOCAL_GPU_CACHE_TTL_S:
-            return dict(_LOCAL_GPU_CACHE_VAL)
-        out: Dict[str, Any] = {'name': None, 'util': None, 'vram_used_mb': None, 'vram_total_mb': None}
-        try:
-            nv = shutil.which('nvidia-smi') or ('/usr/lib/wsl/lib/nvidia-smi' if os.path.exists('/usr/lib/wsl/lib/nvidia-smi') else 'nvidia-smi')
-            raw = subprocess.check_output(
-                [nv, '--query-gpu=name,utilization.gpu,memory.used,memory.total', '--format=csv,noheader,nounits'],
-                text=True,
-                timeout=2.5,
-                stderr=subprocess.DEVNULL,
-            ).strip()
-            if raw:
-                parts = [p.strip() for p in raw.splitlines()[0].split(',')]
-                if len(parts) >= 4:
-                    out['name'] = parts[0]
-                    out['util'] = int(float(parts[1]))
-                    out['vram_used_mb'] = int(float(parts[2]))
-                    out['vram_total_mb'] = int(float(parts[3]))
-        except Exception:
-            if _LOCAL_GPU_CACHE_TS > 0.0:
-                out = dict(_LOCAL_GPU_CACHE_VAL)
-        _LOCAL_GPU_CACHE_TS = time.monotonic()
-        _LOCAL_GPU_CACHE_VAL = out
-        return dict(out)
+        if not _LOCAL_GPU_SAMPLER_STARTED:
+            _LOCAL_GPU_SAMPLER_STARTED = True
+            threading.Thread(target=_gpu_sampler_bg_loop, name='LocalGpuSampler', daemon=True).start()
+        return dict(_LOCAL_GPU_CACHE_VAL)
+
+
+def _read_op_throttle() -> Dict[str, Any]:
+    default = dict(_OP_THROTTLE_PRESETS['fast_safe'])
+    try:
+        if _OP_THROTTLE_PATH.is_file():
+            data = json.loads(_OP_THROTTLE_PATH.read_text(encoding='utf-8'))
+            if isinstance(data, dict):
+                default.update(data)
+    except Exception:
+        pass
+    return default
+
+
+def _write_op_throttle(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    cur = _read_op_throttle()
+    preset = cfg.get('preset')
+    if isinstance(preset, str) and preset in _OP_THROTTLE_PRESETS:
+        cur.update(_OP_THROTTLE_PRESETS[preset])
+    if 'step_sleep_ms' in cfg and cfg['step_sleep_ms'] is not None:
+        cur['step_sleep_ms'] = max(0, min(500, int(cfg['step_sleep_ms'])))
+    if 'max_gpu_duty' in cfg and cfg['max_gpu_duty'] is not None:
+        cur['max_gpu_duty'] = max(0.1, min(1.0, float(cfg['max_gpu_duty'])))
+    if 'pause_op' in cfg and cfg['pause_op'] is not None:
+        cur['pause_op'] = bool(cfg['pause_op'])
+    _OP_THROTTLE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _OP_THROTTLE_PATH.with_suffix('.json.tmp')
+    tmp.write_text(json.dumps(cur, indent=2) + '\n', encoding='utf-8')
+    os.replace(tmp, _OP_THROTTLE_PATH)
+    return cur
 
 
 def _sample_local_cpu() -> Dict[str, Any]:
@@ -384,10 +477,12 @@ class ClusterHub:
         self.reconcile_schedule()
 
         assignments: Dict[str, Optional[Dict[str, Any]]] = {}
+        local_op_active = self.is_local_op_active()
         with self._lock:
             w = self._workers.get(worker_id)
             if w is None:
                 return {'ok': False, 'reregister': True}
+            is_local_gpu = (w.session_name is None and w.accelerator != 'CPU')
             for sidx in range(w.num_slots):
                 exp_id, _ = w.slot_leases.get(sidx, (None, 0.0))
                 if not exp_id:
@@ -404,9 +499,39 @@ class ClusterHub:
                     'model_sha256': rsnap.get('model_sha256'),
                     'updated_conf_str': rsnap.get('updated_conf_str') or '',
                     'reset_seq': rsnap.get('reset_seq') or 0,
-                    'paused': not bool(rsnap.get('sp_running')),
+                    'paused': (not bool(rsnap.get('sp_running'))) or (is_local_gpu and local_op_active),
                 }
         return {'ok': True, 'shutdown': shutdown, 'assignments': assignments}
+
+    def is_local_op_active(self) -> bool:
+        if int(self.op_arbiter.snapshot().get('active_count') or 0) > 0:
+            return True
+        # Brief 0.6s cooldown after OP releases so train.py finishes CUDA flush before local GPU SP resumes
+        last_rel = getattr(self, '_last_op_released_at', 0.0)
+        return (time.monotonic() - last_rel) < 0.6
+
+    def wait_for_local_gpu_sp_paused(self, timeout_s: float = 3.0) -> bool:
+        """Wait briefly for local GPU SP workers to pause before launching local GPU OP.
+
+        On Windows/WSL2 WDDM, running two concurrent CUDA contexts (local GPU SP +
+        train.py OP) on the same GPU can lock the Windows display driver for 20-40s.
+        Because local GPU SP workers heartbeat every 0.5s and support in-place stdin
+        ``stop``/``start``, pausing them during the ~20s OP window keeps the GPU at
+        full speed with zero concurrent-context lockups.
+        """
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while time.monotonic() < deadline:
+            with self._lock:
+                any_running = False
+                for w in self._workers.values():
+                    if w.session_name is None and w.accelerator != 'CPU' and not w.shutdown_requested:
+                        if any(bool(s.get('running')) for s in w.reported_slots):
+                            any_running = True
+                            break
+            if not any_running:
+                return True
+            time.sleep(0.15)
+        return False
 
     def spawn_local_worker(
         self,
@@ -416,7 +541,24 @@ class ClusterHub:
         sp_batch: int = 16,
         sp_threads: int = 4,
     ) -> Dict[str, Any]:
+        is_gpu = str(gpu).lower() not in ('cpu', '-1', 'none', '')
         with self._lock:
+            if is_gpu:
+                # Guardrail: max 1 local GPU SP worker on WSL2 to prevent concurrent CUDA context
+                # Windows 0x117/0x141 GPU TDR crashes (use higher batch/threads on 1 worker instead).
+                dead = [k for k, p in self._local_worker_procs.items() if p.poll() is not None]
+                for k in dead:
+                    self._local_worker_procs.pop(k, None)
+                active_gpu_procs = [k for k in self._local_worker_procs if not k.startswith('local_cpu_')]
+                active_gpu_workers = [
+                    wid for wid, w in self._workers.items()
+                    if w.session_name is None and w.accelerator != 'CPU' and not w.shutdown_requested
+                ]
+                if active_gpu_procs or active_gpu_workers:
+                    raise RuntimeError(
+                        'Max 1 local GPU SP worker allowed to prevent Windows WSL2 0x117/0x141 GPU TDR crashes. '
+                        'Stop the existing local GPU worker first or increase its batch/threads instead.'
+                    )
             self._local_worker_counter += 1
             seq = self._local_worker_counter
         wid = f'local_{gpu}_{seq}_{int(time.time()) % 10000}'
@@ -439,6 +581,9 @@ class ClusterHub:
             '--sp-threads', str(sp_threads),
             '--cache-dir', str(self.state_dir / 'local_worker_cache' / wid),
         ]
+        if str(gpu).lower() not in ('cpu', '-1', 'none', ''):
+            # Fast 0.5s heartbeat so local GPU SP pauses cleanly before local GPU OP starts
+            cmd.extend(['--heartbeat', '0.5'])
         log_dir = self.state_dir / 'logs'
         log_dir.mkdir(parents=True, exist_ok=True)
         lf = open(log_dir / f'{wid}.log', 'ab')
@@ -646,6 +791,7 @@ class ClusterHub:
             'local_cpu': _sample_local_cpu(),
             'local_cpu_pool': self.local_cpu_pool_snapshot(),
             'op_arbiter': self.op_arbiter.snapshot(),
+            'op_throttle': _read_op_throttle(),
             'fleet': self.fleet.snapshot(),
             'workers': workers_list,
             'experiments': exps,
@@ -791,6 +937,8 @@ def create_app(hub: ClusterHub) -> Flask:
         exp = hub.store.get_experiment(exp_id)
         priority = float(exp['priority']) if exp else 1.0
         token = hub.op_arbiter.acquire(exp_id, priority=priority, timeout_s=timeout_s)
+        if token is not None:
+            hub.wait_for_local_gpu_sp_paused(timeout_s=3.0)
         return jsonify({'ok': token is not None, 'token': token})
 
     @app.route('/api/op_gate/release', methods=['POST'])
@@ -798,6 +946,8 @@ def create_app(hub: ClusterHub) -> Flask:
         data = request.get_json(force=True, silent=True) or {}
         tok = str(data.get('token') or '')
         released = hub.op_arbiter.release(tok)
+        if released:
+            hub._last_op_released_at = time.monotonic()
         return jsonify({'ok': released})
 
     @app.route('/api/op_gate/config', methods=['POST'])
@@ -807,6 +957,14 @@ def create_app(hub: ClusterHub) -> Flask:
             val = hub.op_arbiter.set_max_concurrent(int(data['max_concurrent']))
             hub.store.set_setting('max_concurrent_ops', val)
         return jsonify({'ok': True, 'op_arbiter': hub.op_arbiter.snapshot()})
+
+    @app.route('/api/op_throttle', methods=['GET', 'POST'])
+    def api_op_throttle():
+        if request.method == 'POST':
+            data = request.get_json(force=True, silent=True) or {}
+            cfg = _write_op_throttle(data)
+            return jsonify({'ok': True, 'op_throttle': cfg})
+        return jsonify({'ok': True, 'op_throttle': _read_op_throttle()})
 
     # --- Experiment management endpoints ---
 

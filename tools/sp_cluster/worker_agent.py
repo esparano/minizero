@@ -49,18 +49,46 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _resolve_nvidia_smi() -> str:
+    """Prefer Windows host nvidia-smi.exe on WSL2 to avoid WSL2 dxgkrnl VMBus deadlocks."""
+    for win_nv in ('/mnt/c/Windows/System32/nvidia-smi.exe', '/mnt/c/Program Files/NVIDIA Corporation/NVSMI/nvidia-smi.exe'):
+        if os.path.exists(win_nv):
+            return win_nv
+    return shutil.which('nvidia-smi') or ('/usr/lib/wsl/lib/nvidia-smi' if os.path.exists('/usr/lib/wsl/lib/nvidia-smi') else 'nvidia-smi')
+
+
+def _wsl_interop_env(nv_cmd: str) -> Optional[Dict[str, str]]:
+    if not nv_cmd.lower().endswith('.exe'):
+        return None
+    env = os.environ.copy()
+    if os.path.exists('/run/WSL/1_interop'):
+        env['WSL_INTEROP'] = '/run/WSL/1_interop'
+        return env
+    try:
+        for name in sorted(os.listdir('/run/WSL')):
+            if name.endswith('_interop'):
+                pid_str = name[:-len('_interop')]
+                if pid_str.isdigit() and os.path.isdir(f'/proc/{pid_str}'):
+                    env['WSL_INTEROP'] = f'/run/WSL/{name}'
+                    return env
+    except OSError:
+        pass
+    return env
+
+
 def _detect_hardware(gpu_arg: str) -> Tuple[str, str, int]:
     """Return ``(accelerator_tag, gpu_name, cpu_count)``."""
     cpus = os.cpu_count() or 1
     if gpu_arg.lower() in ('cpu', '-1', 'none', ''):
         return 'CPU', 'CPU', cpus
     try:
-        nv = shutil.which('nvidia-smi') or ('/usr/lib/wsl/lib/nvidia-smi' if os.path.exists('/usr/lib/wsl/lib/nvidia-smi') else 'nvidia-smi')
+        nv = _resolve_nvidia_smi()
         out = subprocess.check_output(
             [nv, '--query-gpu=name', '--format=csv,noheader'],
             text=True,
-            timeout=5.0,
+            timeout=10.0,
             stderr=subprocess.DEVNULL,
+            env=_wsl_interop_env(nv),
         ).strip()
         gpu_name = out.splitlines()[0].strip() if out else 'GPU'
         upper = gpu_name.upper()
@@ -107,12 +135,13 @@ def _sample_system_stats(gpu_arg: str, pids: Optional[List[int]] = None) -> Dict
         else:
             gpu_out: Dict[str, Any] = {}
             try:
-                nv = shutil.which('nvidia-smi') or ('/usr/lib/wsl/lib/nvidia-smi' if os.path.exists('/usr/lib/wsl/lib/nvidia-smi') else 'nvidia-smi')
+                nv = _resolve_nvidia_smi()
                 out = subprocess.check_output(
                     [nv, '--query-gpu=utilization.gpu,memory.used,memory.total', '--format=csv,noheader,nounits'],
                     text=True,
-                    timeout=3.0,
+                    timeout=10.0,
                     stderr=subprocess.DEVNULL,
+                    env=_wsl_interop_env(nv),
                 ).strip()
                 if out:
                     parts = [p.strip() for p in out.splitlines()[0].split(',')]
