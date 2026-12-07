@@ -443,7 +443,15 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
         const int p_max = alphazero_network_->getEntityMaxPlanets();
         const int f_side = alphazero_network_->getEntityMaxFleetsPerSide();
         const std::vector<int> legal_targets = env_transition.getLegalPairActions();
-        assert(!legal_targets.empty());
+        if (legal_targets.empty()) {
+            std::cerr << "[WARN] multiselect legal_targets empty! done=" << env_transition.isTerminal()
+                      << " is_root=" << is_root
+                      << " turn=" << static_cast<int>(env_transition.getTurn())
+                      << " hist=" << env_transition.getActionHistory().size() << std::endl;
+            std::vector<MCTS::ActionCandidate> fallback;
+            fallback.emplace_back(Action::makeMultiselect(env_transition.getTurn(), -1, 0, 0ULL, 0ULL), 1.0f, 0.0f);
+            return fallback;
+        }
 
         const size_t num_targets = legal_targets.size();
         std::vector<float> raw_tgt_logits(num_targets);

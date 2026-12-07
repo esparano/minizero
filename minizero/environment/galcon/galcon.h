@@ -210,7 +210,7 @@ private:
     int landing_bucket_mode_;
     bool enable_fleet_redirection_;
     bool enable_multiselect_;
-    bool multiselect_allow_joint_;
+    bool multiselect_allow_joint_ = false;
     bool simultaneous_moves_;
     int num_send_pcts_;
     int grid_width_;

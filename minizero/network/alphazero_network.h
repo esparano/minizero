@@ -252,6 +252,84 @@ public:
     inline int getEntityMaxPlanets() const { return entity_max_planets_; }
     inline int getEntityMaxFleetsPerSide() const { return entity_max_fleets_per_side_; }
 
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+    __attribute__((target("avx2,fma")))
+    static void evalMultiselectSelLogitsCoreAVX2(
+        const float* __restrict__ base,
+        int d, int h_dim, int stride, int p_max, int f_side,
+        int target_idx, uint64_t legal_pmask, uint64_t legal_fmask,
+        const float* __restrict__ tgt_w, const float* __restrict__ tgt_b,
+        const float* __restrict__ own_w, const float* __restrict__ prod_w,
+        const float* __restrict__ extra_w,
+        const float* __restrict__ out_w, float out_b,
+        float* __restrict__ out_p, float* __restrict__ out_f)
+    {
+        const float* __restrict__ t_row = base + static_cast<size_t>(1 + target_idx) * static_cast<size_t>(stride);
+        const float tx = t_row[d + 1];
+        const float ty = t_row[d + 2];
+        const float tr = t_row[d + 3];
+
+        alignas(32) float tgt_proj[256];
+        alignas(32) float exw0[256], exw1[256], exw2[256], exw3[256];
+        alignas(32) float eff_w_T[256 * 256];
+
+        for (int h = 0; h < h_dim; ++h) {
+            const float* __restrict__ tw = tgt_w + static_cast<size_t>(h) * static_cast<size_t>(d);
+            const float* __restrict__ ow = own_w + static_cast<size_t>(h) * static_cast<size_t>(d);
+            const float* __restrict__ pw = prod_w + static_cast<size_t>(h) * static_cast<size_t>(d);
+            const float* __restrict__ exw = extra_w + static_cast<size_t>(h) * 4;
+            exw0[h] = exw[0];
+            exw1[h] = exw[1];
+            exw2[h] = exw[2];
+            exw3[h] = exw[3];
+            float acc = tgt_b[h];
+            for (int c = 0; c < d; ++c) {
+                const float tc = t_row[c];
+                acc += tw[c] * tc;
+                eff_w_T[static_cast<size_t>(c) * static_cast<size_t>(h_dim) + static_cast<size_t>(h)] = ow[c] + pw[c] * tc;
+            }
+            tgt_proj[h] = acc;
+        }
+
+        auto score_entity = [&](const float* __restrict__ e_row, float is_fleet) -> float {
+            const float dx = e_row[d + 1] - tx;
+            const float dy = e_row[d + 2] - ty;
+            const float dist = std::sqrt(dx * dx + dy * dy + 1e-12f);
+            const float flight = std::max(0.0f, 4.0f * dist - e_row[d + 3] - tr);
+            const float log_eta = std::log1p(flight) / 3.0f;
+            const float inv_eta = 1.0f / (1.0f + 0.5f * flight);
+
+            alignas(32) float acc[256];
+            for (int h = 0; h < h_dim; ++h) {
+                acc[h] = tgt_proj[h] + exw0[h] * dist + exw1[h] * log_eta + exw2[h] * inv_eta + exw3[h] * is_fleet;
+            }
+            for (int c = 0; c < d; ++c) {
+                const float ec = e_row[c];
+                const float* __restrict__ col = eff_w_T + static_cast<size_t>(c) * static_cast<size_t>(h_dim);
+                for (int h = 0; h < h_dim; ++h) {
+                    acc[h] += col[h] * ec;
+                }
+            }
+            float out_val = out_b;
+            for (int h = 0; h < h_dim; ++h) {
+                if (acc[h] > 0.0f) { out_val += out_w[h] * acc[h]; }
+            }
+            return out_val;
+        };
+
+        const int p_limit = std::min(p_max, 64);
+        for (int i = 0; i < p_limit; ++i) {
+            if ((legal_pmask & (1ULL << static_cast<unsigned>(i))) == 0ULL) { continue; }
+            out_p[i] = score_entity(base + static_cast<size_t>(1 + i) * static_cast<size_t>(stride), 0.0f);
+        }
+        const int f_limit = std::min(f_side, 64);
+        for (int s = 0; s < f_limit; ++s) {
+            if ((legal_fmask & (1ULL << static_cast<unsigned>(s))) == 0ULL) { continue; }
+            out_f[s] = score_entity(base + static_cast<size_t>(1 + p_max + s) * static_cast<size_t>(stride), 1.0f);
+        }
+    }
+#endif
+
     void evalMultiselectSelLogits(FloatView ms_feat,
                                   int target_idx,
                                   uint64_t legal_pmask,
@@ -270,6 +348,21 @@ public:
         out_p_logits.assign(static_cast<size_t>(p_max), 0.0f);
         out_f_logits.assign(static_cast<size_t>(f_side), 0.0f);
 
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+        static const bool has_avx2_fma = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"));
+        if (has_avx2_fma) {
+            evalMultiselectSelLogitsCoreAVX2(
+                ms_feat.data(), d, h_dim, stride, p_max, f_side,
+                target_idx, legal_pmask, legal_fmask,
+                ms_sel_tgt_w_.data(), ms_sel_tgt_b_.data(),
+                ms_sel_own_w_.data(), ms_sel_prod_w_.data(),
+                ms_sel_extra_w_.data(),
+                ms_sel_out_w_.data(), ms_sel_out_b_[0],
+                out_p_logits.data(), out_f_logits.data());
+            return;
+        }
+#endif
+
         const float* base = ms_feat.data();
         const float* t_row = base + static_cast<size_t>(1 + target_idx) * static_cast<size_t>(stride);
         const float tx = t_row[d + 1];
@@ -277,10 +370,23 @@ public:
         const float tr = t_row[d + 3];
 
         float tgt_proj[256];
+        float exw0[256], exw1[256], exw2[256], exw3[256];
+        float eff_w_T[256 * 256];
         for (int h = 0; h < h_dim; ++h) {
             const float* tw = ms_sel_tgt_w_.data() + static_cast<size_t>(h) * static_cast<size_t>(d);
+            const float* ow = ms_sel_own_w_.data() + static_cast<size_t>(h) * static_cast<size_t>(d);
+            const float* pw = ms_sel_prod_w_.data() + static_cast<size_t>(h) * static_cast<size_t>(d);
+            const float* exw = ms_sel_extra_w_.data() + static_cast<size_t>(h) * 4;
+            exw0[h] = exw[0];
+            exw1[h] = exw[1];
+            exw2[h] = exw[2];
+            exw3[h] = exw[3];
             float acc = ms_sel_tgt_b_[static_cast<size_t>(h)];
-            for (int c = 0; c < d; ++c) { acc += tw[c] * t_row[c]; }
+            for (int c = 0; c < d; ++c) {
+                const float tc = t_row[c];
+                acc += tw[c] * tc;
+                eff_w_T[static_cast<size_t>(c) * static_cast<size_t>(h_dim) + static_cast<size_t>(h)] = ow[c] + pw[c] * tc;
+            }
             tgt_proj[h] = acc;
         }
 
@@ -292,17 +398,20 @@ public:
             const float log_eta = std::log1p(flight) / 3.0f;
             const float inv_eta = 1.0f / (1.0f + 0.5f * flight);
 
+            float acc[256];
+            for (int h = 0; h < h_dim; ++h) {
+                acc[h] = tgt_proj[h] + exw0[h] * dist + exw1[h] * log_eta + exw2[h] * inv_eta + exw3[h] * is_fleet;
+            }
+            for (int c = 0; c < d; ++c) {
+                const float ec = e_row[c];
+                const float* col = eff_w_T + static_cast<size_t>(c) * static_cast<size_t>(h_dim);
+                for (int h = 0; h < h_dim; ++h) {
+                    acc[h] += col[h] * ec;
+                }
+            }
             float out_val = ms_sel_out_b_[0];
             for (int h = 0; h < h_dim; ++h) {
-                const float* ow = ms_sel_own_w_.data() + static_cast<size_t>(h) * static_cast<size_t>(d);
-                const float* pw = ms_sel_prod_w_.data() + static_cast<size_t>(h) * static_cast<size_t>(d);
-                const float* ew = ms_sel_extra_w_.data() + static_cast<size_t>(h) * 4;
-                float acc = tgt_proj[h] + ew[0] * dist + ew[1] * log_eta + ew[2] * inv_eta + ew[3] * is_fleet;
-                for (int c = 0; c < d; ++c) {
-                    const float he = e_row[c];
-                    acc += ow[c] * he + pw[c] * (he * t_row[c]);
-                }
-                if (acc > 0.0f) { out_val += ms_sel_out_w_[static_cast<size_t>(h)] * acc; }
+                if (acc[h] > 0.0f) { out_val += ms_sel_out_w_[static_cast<size_t>(h)] * acc[h]; }
             }
             return out_val;
         };

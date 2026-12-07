@@ -493,6 +493,7 @@ GalconEnv::GalconEnv(const GalconEnv& other)
       landing_bucket_mode_(other.landing_bucket_mode_),
       enable_fleet_redirection_(other.enable_fleet_redirection_),
       enable_multiselect_(other.enable_multiselect_),
+      multiselect_allow_joint_(other.multiselect_allow_joint_),
       simultaneous_moves_(other.simultaneous_moves_),
       num_send_pcts_(other.num_send_pcts_),
       grid_width_(other.grid_width_),
@@ -567,6 +568,7 @@ GalconEnv& GalconEnv::operator=(const GalconEnv& other)
     landing_bucket_mode_ = other.landing_bucket_mode_;
     enable_fleet_redirection_ = other.enable_fleet_redirection_;
     enable_multiselect_ = other.enable_multiselect_;
+    multiselect_allow_joint_ = other.multiselect_allow_joint_;
     simultaneous_moves_ = other.simultaneous_moves_;
     num_send_pcts_ = other.num_send_pcts_;
     grid_width_ = other.grid_width_;
@@ -648,6 +650,7 @@ GalconEnv::GalconEnv(GalconEnv&& other) noexcept
       landing_bucket_mode_(other.landing_bucket_mode_),
       enable_fleet_redirection_(other.enable_fleet_redirection_),
       enable_multiselect_(other.enable_multiselect_),
+      multiselect_allow_joint_(other.multiselect_allow_joint_),
       simultaneous_moves_(other.simultaneous_moves_),
       num_send_pcts_(other.num_send_pcts_),
       grid_width_(other.grid_width_),
@@ -724,6 +727,7 @@ GalconEnv& GalconEnv::operator=(GalconEnv&& other) noexcept
     landing_bucket_mode_ = other.landing_bucket_mode_;
     enable_fleet_redirection_ = other.enable_fleet_redirection_;
     enable_multiselect_ = other.enable_multiselect_;
+    multiselect_allow_joint_ = other.multiselect_allow_joint_;
     simultaneous_moves_ = other.simultaneous_moves_;
     num_send_pcts_ = other.num_send_pcts_;
     grid_width_ = other.grid_width_;
