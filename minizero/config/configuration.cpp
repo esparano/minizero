@@ -36,6 +36,8 @@ int actor_sampled_action_size = 8;
 bool actor_sampled_with_replacement = true;
 float actor_sampled_root_temperature = 1.0f;
 float actor_multiselect_mask_temp = 1.0f;
+bool actor_multiselect_greedy_first_draw = true;
+bool actor_multiselect_flip_on_collision = false;
 float actor_multiselect_mask_prior_weight = 0.35f;
 float actor_multiselect_pct_prior_weight = 0.35f;
 float actor_resign_threshold = -0.9f;
@@ -180,7 +182,9 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("actor_sampled_action_size", actor_sampled_action_size, "number of action draws K per expanded node when actor_use_sampled_actions is true", "Actor");
     cl.addParameter("actor_sampled_with_replacement", actor_sampled_with_replacement, "true for Hubert et al. i.i.d. draws with replacement and empirical/IS prior; false for without-replacement Gumbel-Top-K", "Actor");
     cl.addParameter("actor_sampled_root_temperature", actor_sampled_root_temperature, "root proposal temperature for sampled actions when exploration noise is enabled (uses exact IS correction)", "Actor");
-    cl.addParameter("actor_multiselect_mask_temp", actor_multiselect_mask_temp, "Bernoulli mask exploration temperature on repeat target samples in multiselect mode", "Actor");
+    cl.addParameter("actor_multiselect_mask_temp", actor_multiselect_mask_temp, "Bernoulli mask exploration temperature on stochastic target samples in multiselect mode", "Actor");
+    cl.addParameter("actor_multiselect_greedy_first_draw", actor_multiselect_greedy_first_draw, "true to use deterministic argmax mask and pct on first draw of each target (legacy); false to sample mask and pct stochastically on all training root draws", "Actor");
+    cl.addParameter("actor_multiselect_flip_on_collision", actor_multiselect_flip_on_collision, "true to toggle one borderline legal entity when a repeat root draw collides with an already-sampled mask for the same target", "Actor");
     cl.addParameter("actor_multiselect_mask_prior_weight", actor_multiselect_mask_prior_weight, "weight on length-normalized Bernoulli mask log-prob in Gumbel multiselect prior", "Actor");
     cl.addParameter("actor_multiselect_pct_prior_weight", actor_multiselect_pct_prior_weight, "weight on send-percentage log-prob in Gumbel multiselect prior", "Actor");
     cl.addParameter("actor_resign_threshold", actor_resign_threshold, "the threshold determining when to resign in the actor", "Actor");                                       // ref: AG, Sec. Methods

@@ -501,6 +501,7 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
             int n_legal = 0;
             std::vector<float> p_logits;
             std::vector<float> f_logits;
+            std::vector<std::pair<uint64_t, uint64_t>> seen_masks;
         };
         std::vector<CachedSel> sel_cache(num_targets);
 
@@ -711,10 +712,67 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
         }
 
         const int num_samples = std::max(1, config::actor_sampled_action_size);
-        const double inv_mask_temp = inv_mask_temp_cfg;
+        const bool explore_root = is_root && (config::actor_use_gumbel_noise || config::actor_use_dirichlet_noise);
+        const double inv_mask_temp = explore_root ? inv_mask_temp_cfg : 1.0;
+        const bool greedy_first = config::actor_multiselect_greedy_first_draw || !explore_root;
+        const bool flip_on_collision = explore_root && config::actor_multiselect_flip_on_collision;
         const double w_mask = static_cast<double>(config::actor_multiselect_mask_prior_weight);
         const double w_pct = static_cast<double>(config::actor_multiselect_pct_prior_weight);
         std::discrete_distribution<size_t> tgt_dist(beta_tgt.begin(), beta_tgt.end());
+
+        auto has_seen_mask = [](const std::vector<std::pair<uint64_t, uint64_t>>& seen, uint64_t pm, uint64_t fm) -> bool {
+            for (const auto& kv : seen) {
+                if (kv.first == pm && kv.second == fm) { return true; }
+            }
+            return false;
+        };
+
+        auto try_flip_borderline_entity = [&](const CachedSel& sel, uint64_t& pmask, uint64_t& fmask) {
+            struct FlipCand {
+                uint64_t pm;
+                uint64_t fm;
+                double lw;
+            };
+            std::vector<FlipCand> cands;
+            const int p_lim = std::min(p_max, 64);
+            const int f_lim = std::min(f_side, 64);
+            cands.reserve(static_cast<size_t>(sel.n_legal));
+            double max_lw = -std::numeric_limits<double>::infinity();
+
+            for (int i = 0; i < p_lim; ++i) {
+                const uint64_t bit = 1ULL << static_cast<unsigned>(i);
+                if ((sel.legal_pmask & bit) == 0ULL) { continue; }
+                const uint64_t new_pm = pmask ^ bit;
+                const uint64_t new_fm = fmask;
+                if (new_pm == 0ULL && new_fm == 0ULL) { continue; }
+                if (!allow_joint && new_pm != 0ULL && new_fm != 0ULL) { continue; }
+                if (has_seen_mask(sel.seen_masks, new_pm, new_fm)) { continue; }
+                const double lw = -std::abs(static_cast<double>(sel.p_logits[static_cast<size_t>(i)])) * inv_mask_temp;
+                cands.push_back({new_pm, new_fm, lw});
+                if (lw > max_lw) { max_lw = lw; }
+            }
+            for (int f = 0; f < f_lim; ++f) {
+                const uint64_t bit = 1ULL << static_cast<unsigned>(f);
+                if ((sel.legal_fmask & bit) == 0ULL) { continue; }
+                const uint64_t new_pm = pmask;
+                const uint64_t new_fm = fmask ^ bit;
+                if (new_pm == 0ULL && new_fm == 0ULL) { continue; }
+                if (!allow_joint && new_pm != 0ULL && new_fm != 0ULL) { continue; }
+                if (has_seen_mask(sel.seen_masks, new_pm, new_fm)) { continue; }
+                const double lw = -std::abs(static_cast<double>(sel.f_logits[static_cast<size_t>(f)])) * inv_mask_temp;
+                cands.push_back({new_pm, new_fm, lw});
+                if (lw > max_lw) { max_lw = lw; }
+            }
+            if (cands.empty()) { return; }
+            std::vector<double> w(cands.size());
+            for (size_t i = 0; i < cands.size(); ++i) {
+                w[i] = std::exp(cands[i].lw - max_lw);
+            }
+            std::discrete_distribution<size_t> flip_dist(w.begin(), w.end());
+            const size_t pick = flip_dist(utils::Random::generator_);
+            pmask = cands[pick].pm;
+            fmask = cands[pick].fm;
+        };
 
         struct DrawnMS {
             size_t tgt_pos;
@@ -738,7 +796,7 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
             CachedSel& sel = ensure_sel(tgt_pos);
             uint64_t pmask = 0ULL;
             uint64_t fmask = 0ULL;
-            const bool greedy_draw = (sel.draw_count == 0);
+            const bool greedy_draw = (sel.draw_count == 0) && greedy_first;
             const int p_lim = std::min(p_max, 64);
             const int f_lim = std::min(f_side, 64);
 
@@ -767,6 +825,12 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
             }
             enforce_joint(sel, pmask, fmask, greedy_draw);
             if (pmask == 0ULL && fmask == 0ULL) { fallback_best_entity(sel, pmask, fmask); }
+            if (flip_on_collision && !sel.seen_masks.empty() && has_seen_mask(sel.seen_masks, pmask, fmask)) {
+                try_flip_borderline_entity(sel, pmask, fmask);
+            }
+            if (flip_on_collision && !has_seen_mask(sel.seen_masks, pmask, fmask)) {
+                sel.seen_masks.emplace_back(pmask, fmask);
+            }
 
             int pct_idx = 0;
             double log_pi_pct = 0.0;
