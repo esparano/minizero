@@ -240,6 +240,7 @@ class ClusterHub:
         python_bin: str = DEFAULT_PYTHON,
         local_gpu: str = '0',
         max_concurrent_ops: int = 2,
+        max_local_gpu_workers: int = 2,
         max_vms: int = 4,
         target_vms: int = 0,
         auto_scale: bool = False,
@@ -289,6 +290,9 @@ class ClusterHub:
         self._target_local_cpu_workers: int = int(self.store.get_setting('target_local_cpu_workers', 0))
         self._local_cpu_threads: int = int(self.store.get_setting('local_cpu_threads', 4))
         self._local_cpu_batch: int = int(self.store.get_setting('local_cpu_batch', 16))
+        self._max_local_gpu_workers: int = max(1, int(self.store.get_setting('max_local_gpu_workers', max_local_gpu_workers)))
+        # Shared measured wave duration cache keyed by (exp_id, accelerator, sp_batch)
+        self._peer_wave_durations: Dict[tuple, float] = {}
         self._cumulative_games: int = self.store.get_last_cumulative_games()
         self._last_history_sample_at: float = 0.0
         self._history_sample_interval_s: float = 10.0
@@ -366,8 +370,26 @@ class ClusterHub:
             slot_states: List[WorkerSlotState] = []
             for wid, w in self._workers.items():
                 draining = w.shutdown_requested or self.fleet.is_worker_draining(wid)
+                rep_by_idx = {int(s.get('slot_idx', -1)): s for s in w.reported_slots}
                 for sidx in range(w.num_slots):
                     cur_exp, since = w.slot_leases.get(sidx, (None, 0.0))
+                    rep = rep_by_idx.get(sidx, {})
+                    same_exp = bool(cur_exp) and (rep.get('exp_id') == cur_exp)
+                    slot_batch = rep.get('sp_batch') if rep.get('sp_batch') is not None else w.sp_batch
+                    wave_elapsed_s = (
+                        float(rep['wave_elapsed_s'])
+                        if (same_exp and rep.get('wave_elapsed_s') is not None)
+                        else None
+                    )
+                    measured_wave_s = (
+                        float(rep['measured_wave_s'])
+                        if (same_exp and rep.get('measured_wave_s') is not None)
+                        else None
+                    )
+                    estimated_wave_s = (
+                        self._peer_wave_durations.get((cur_exp, w.accelerator, slot_batch))
+                        if cur_exp else None
+                    )
                     slot_states.append(
                         WorkerSlotState(
                             slot_id=f'{wid}:{sidx}',
@@ -376,6 +398,10 @@ class ClusterHub:
                             current_exp_id=cur_exp,
                             assigned_since=since,
                             draining=draining,
+                            wave_elapsed_s=wave_elapsed_s,
+                            measured_wave_s=measured_wave_s,
+                            estimated_wave_s=estimated_wave_s,
+                            sp_batch=int(slot_batch) if slot_batch is not None else None,
                         )
                     )
             new_assignments = compute_slot_assignments(demands, slot_states, now=now, config=self.scheduler_cfg)
@@ -471,6 +497,14 @@ class ClusterHub:
             w.upload_errors = int(data.get('upload_errors') or 0)
             w.sys_stats = dict(data.get('sys') or {})
             w.reported_slots = list(data.get('slots') or [])
+            for rep in w.reported_slots:
+                rep_exp = rep.get('exp_id')
+                rep_mw = rep.get('measured_wave_s')
+                if rep_exp and rep_mw is not None and float(rep_mw) > 0.0:
+                    sb = rep.get('sp_batch') if rep.get('sp_batch') is not None else w.sp_batch
+                    key = (str(rep_exp), w.accelerator, int(sb) if sb is not None else None)
+                    prev = self._peer_wave_durations.get(key)
+                    self._peer_wave_durations[key] = float(rep_mw) if prev is None else (0.5 * prev + 0.5 * float(rep_mw))
             shutdown = w.shutdown_requested
 
         # Recompute fresh assignments before replying so newly started/stopped runs react immediately
@@ -544,20 +578,20 @@ class ClusterHub:
         is_gpu = str(gpu).lower() not in ('cpu', '-1', 'none', '')
         with self._lock:
             if is_gpu:
-                # Guardrail: max 1 local GPU SP worker on WSL2 to prevent concurrent CUDA context
-                # Windows 0x117/0x141 GPU TDR crashes (use higher batch/threads on 1 worker instead).
+                # Guardrail: cap local GPU SP workers (default 2, serialized via cross-process
+                # /dev/shm/minizero_gpu<id>.lock in C++ forward() and train.py to prevent WDDM TDR).
                 dead = [k for k, p in self._local_worker_procs.items() if p.poll() is not None]
                 for k in dead:
                     self._local_worker_procs.pop(k, None)
-                active_gpu_procs = [k for k in self._local_worker_procs if not k.startswith('local_cpu_')]
-                active_gpu_workers = [
-                    wid for wid, w in self._workers.items()
-                    if w.session_name is None and w.accelerator != 'CPU' and not w.shutdown_requested
-                ]
-                if active_gpu_procs or active_gpu_workers:
+                active_gpu_ids = {k for k in self._local_worker_procs if not k.startswith('local_cpu_')}
+                for wid, w in self._workers.items():
+                    if w.session_name is None and w.accelerator != 'CPU' and not w.shutdown_requested:
+                        active_gpu_ids.add(wid)
+                if len(active_gpu_ids) >= self._max_local_gpu_workers:
                     raise RuntimeError(
-                        'Max 1 local GPU SP worker allowed to prevent Windows WSL2 0x117/0x141 GPU TDR crashes. '
-                        'Stop the existing local GPU worker first or increase its batch/threads instead.'
+                        f'Max {self._max_local_gpu_workers} local GPU SP worker(s) allowed '
+                        '(active: ' + ', '.join(sorted(active_gpu_ids)) + '). '
+                        'Stop an existing local GPU worker or raise --max-local-gpu-workers.'
                     )
             self._local_worker_counter += 1
             seq = self._local_worker_counter
@@ -755,6 +789,9 @@ class ClusterHub:
                         'running': bool(rep.get('running')),
                         'games_produced': int(rep.get('games_produced') or 0),
                         'games_per_min': round(gpm, 2),
+                        'wave_elapsed_s': rep.get('wave_elapsed_s'),
+                        'wave_games': rep.get('wave_games'),
+                        'measured_wave_s': rep.get('measured_wave_s'),
                         'last_error': rep.get('last_error'),
                     })
                 workers_list.append({

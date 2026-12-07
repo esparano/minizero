@@ -378,6 +378,16 @@ class SlotRunner:
         self.last_error: Optional[str] = None
         self.games_produced: int = 0
         self._game_times: Deque[float] = collections.deque()
+        self.wave_active_s: float = 0.0
+        self._wave_run_since: Optional[float] = None
+        self.wave_games: int = 0
+        self.measured_wave_s: Optional[float] = None
+        self._measured_wave_by_exp: Dict[str, float] = {}
+
+    def _flush_wave_timer_locked(self, mono_now: float) -> None:
+        if self.running and self._wave_run_since is not None:
+            self.wave_active_s += max(0.0, mono_now - self._wave_run_since)
+            self._wave_run_since = mono_now
 
     def _send_stdin_locked(self, cmd: str) -> None:
         if self._proc is None or self._proc.stdin is None or self._proc.poll() is not None:
@@ -396,6 +406,10 @@ class SlotRunner:
             self.exp_id = None
             self.model_iter = None
             self.updated_conf_str = ''
+            self.wave_active_s = 0.0
+            self._wave_run_since = None
+            self.wave_games = 0
+            self.measured_wave_s = None
         if proc is not None and proc.poll() is None:
             try:
                 if proc.stdin:
@@ -456,12 +470,15 @@ class SlotRunner:
                     self.model_iter = target_model_int
                 if target_paused:
                     if self.running:
+                        self._flush_wave_timer_locked(time.monotonic())
+                        self._wave_run_since = None
                         self._send_stdin_locked('stop')
                         self.running = False
                 else:
                     if not self.running:
                         self._send_stdin_locked('start')
                         self.running = True
+                        self._wave_run_since = time.monotonic()
                 self.last_error = None
                 return
 
@@ -516,6 +533,10 @@ class SlotRunner:
             self.updated_conf_str = target_conf
             self.running = not target_paused
             self.last_error = None
+            self.wave_active_s = 0.0
+            self.wave_games = 0
+            self.measured_wave_s = self._measured_wave_by_exp.get(target_exp)
+            self._wave_run_since = time.monotonic() if self.running else None
 
             self._reader_thread = threading.Thread(
                 target=self._read_stdout,
@@ -544,12 +565,26 @@ class SlotRunner:
             line = raw.decode('utf-8', errors='replace').strip()
             if line.startswith('SelfPlay ') and line.endswith('#'):
                 now = time.time()
+                mono = time.monotonic()
                 with self._lock:
                     self.games_produced += 1
                     self._game_times.append(now)
                     cutoff = now - 120.0
                     while self._game_times and self._game_times[0] < cutoff:
                         self._game_times.popleft()
+                    self._flush_wave_timer_locked(mono)
+                    self.wave_games += 1
+                    wave_target = max(1, int(self.sp_batch))
+                    if self.wave_games >= wave_target:
+                        dur = self.wave_active_s
+                        if dur > 1.0:
+                            prev = self._measured_wave_by_exp.get(exp_id)
+                            meas = dur if prev is None else (0.5 * prev + 0.5 * dur)
+                            self._measured_wave_by_exp[exp_id] = meas
+                            self.measured_wave_s = meas
+                        self.wave_active_s = 0.0
+                        self.wave_games = 0
+                        self._wave_run_since = mono if self.running else None
                 self.uploader.enqueue(exp_id, self.slot_idx, line)
 
     def _read_stderr(self, proc: subprocess.Popen) -> None:
@@ -562,12 +597,15 @@ class SlotRunner:
 
     def snapshot(self) -> Dict[str, Any]:
         now = time.time()
+        mono = time.monotonic()
         with self._lock:
             cutoff = now - 120.0
             while self._game_times and self._game_times[0] < cutoff:
                 self._game_times.popleft()
             gpm = len(self._game_times) * 0.5  # 120s window -> per minute
             alive = self._proc is not None and self._proc.poll() is None
+            if alive:
+                self._flush_wave_timer_locked(mono)
             return {
                 'slot_idx': self.slot_idx,
                 'exp_id': self.exp_id,
@@ -576,6 +614,10 @@ class SlotRunner:
                 'running': self.running and alive,
                 'games_produced': self.games_produced,
                 'games_per_min': round(gpm, 2),
+                'wave_elapsed_s': round(self.wave_active_s, 1),
+                'wave_games': self.wave_games,
+                'measured_wave_s': round(self.measured_wave_s, 1) if self.measured_wave_s is not None else None,
+                'sp_batch': self.sp_batch,
                 'last_error': self.last_error,
             }
 

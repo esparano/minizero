@@ -39,11 +39,12 @@ ALLOWED_TIERS = (
     ('T4', True),    # 2.17 CU/hr, 8 vCPUs, 16 GB VRAM (fallback on L4 503)
 )
 
-# Per-tier SP slot tuning (3-4 slots on L4 interleaves ActorGroup CPU MCTS & GPU inference).
+# Per-tier SP slot tuning (3 slots on L4 interleaves ActorGroup CPU MCTS & GPU inference;
+# smaller per-slot batches cut lockstep wave latency in half so early/heavy runs emit games sooner).
 TIER_SLOT_DEFAULTS: Dict[str, Tuple[int, int, int]] = {
     # accelerator: (num_slots, sp_batch_per_slot, sp_threads_per_slot)
-    'L4': (3, 96, 4),
-    'T4': (2, 128, 3),
+    'L4': (3, 48, 4),
+    'T4': (2, 64, 3),
 }
 
 # Reap a Colab VM from SpoolBridge only after BOTH thresholds are exceeded:
@@ -1037,7 +1038,7 @@ class ColabFleetManager:
                 self.cli.upload(session_name, agent_src, '/content/sp_worker/worker_agent.py')
 
                 # Step 4: Launch detached worker_agent.py in spool mode (cleanly stop any stale agent/sp first)
-                num_slots, sp_batch, sp_threads = TIER_SLOT_DEFAULTS.get(gpu, (2, 128, 3))
+                num_slots, sp_batch, sp_threads = TIER_SLOT_DEFAULTS.get(gpu, (2, 64, 3))
                 launch_code = (
                     "import os, signal, subprocess, time\n"
                     "try:\n"

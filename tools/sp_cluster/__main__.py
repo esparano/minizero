@@ -36,6 +36,7 @@ from typing import List, Optional
 
 from .colab_fleet import DEFAULT_GALCON_DIR, DEFAULT_MINIZERO_DIR
 from .hub import ClusterHub, create_app
+from .scheduler import SchedulerConfig
 from .store import DEFAULT_STATE_DIR
 from .worker_agent import WorkerAgent
 
@@ -51,6 +52,10 @@ def _req(url: str, payload: Optional[dict] = None) -> dict:
 
 
 def cmd_hub(args: argparse.Namespace) -> int:
+    sched_cfg = SchedulerConfig(
+        default_wave_duration_s=args.default_wave_s,
+        wave_commit_fraction=args.wave_commit_fraction,
+    )
     hub = ClusterHub(
         host=args.host,
         port=args.port,
@@ -59,9 +64,11 @@ def cmd_hub(args: argparse.Namespace) -> int:
         galcon_dir=args.galcon_dir,
         local_gpu=args.local_gpu,
         max_concurrent_ops=args.max_ops,
+        max_local_gpu_workers=args.max_local_gpu_workers,
         max_vms=args.max_vms,
         target_vms=args.target_vms,
         auto_scale=args.auto_scale,
+        scheduler_cfg=sched_cfg,
     )
     app = create_app(hub)
 
@@ -176,6 +183,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_hub.add_argument('--galcon-dir', default=DEFAULT_GALCON_DIR)
     p_hub.add_argument('--local-gpu', default='0')
     p_hub.add_argument('--max-ops', type=int, default=2, help='Max simultaneous local GPU OP learners')
+    p_hub.add_argument('--max-local-gpu-workers', type=int, default=2, help='Max local GPU SP workers (serialized via GPU flock)')
+    p_hub.add_argument('--default-wave-s', type=float, default=600.0, help='Fallback estimated SP wave duration in seconds before first wave is measured')
+    p_hub.add_argument('--wave-commit-fraction', type=float, default=0.30, help='Never preempt a wave past this fraction of its expected duration (default 0.30)')
     p_hub.add_argument('--max-vms', type=int, default=4, help='Hard cap on concurrent Colab VMs (max 4)')
     p_hub.add_argument('--target-vms', type=int, default=0, help='Initial target Colab VMs')
     p_hub.add_argument('--auto-scale', action='store_true', help='Auto-scale up to max-vms whenever experiments run')

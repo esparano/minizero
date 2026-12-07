@@ -60,12 +60,69 @@ class WorkerSlotState:
     current_exp_id: Optional[str] = None
     assigned_since: float = 0.0      # Unix timestamp when current_exp_id was assigned
     draining: bool = False           # True if parent VM is recycling/shutting down
+    wave_elapsed_s: Optional[float] = None   # Active running seconds elapsed in the current wave
+    measured_wave_s: Optional[float] = None  # Measured wave duration (available after >=1 wave completes)
+    estimated_wave_s: Optional[float] = None # Optional explicit input estimate for expected wave duration
+    sp_batch: Optional[int] = None           # Parallel games per wave on this slot
 
 
 @dataclasses.dataclass(frozen=True)
 class SchedulerConfig:
-    min_lease_s: float = 900.0       # Sticky 15m lease so multi-minute SP waves finish before any preemption
-    switch_hysteresis: float = 1.50  # Challenger score must beat incumbent by >=50% to trigger switch
+    min_lease_s: float = 60.0            # Short anti-thrash debounce for brand-new leases
+    switch_hysteresis: float = 1.50      # Challenger score must beat incumbent by >=50% to trigger switch
+    default_wave_duration_s: float = 600.0  # Fallback expected wave duration when unmeasured
+    wave_commit_fraction: float = 0.30   # Never preempt a wave once >30% of its expected duration has elapsed
+    max_wave_protect_s: float = 5400.0   # Safety ceiling (90m) so a wedged process cannot pin a slot forever
+
+
+def resolve_wave_duration_s(
+    slot: WorkerSlotState,
+    incumbent: Optional[ExperimentDemand],
+    config: SchedulerConfig,
+) -> float:
+    """Return the best expected wave duration (seconds) for ``slot`` on ``incumbent``.
+
+    Priority:
+    1. ``slot.measured_wave_s`` (measured from completed wave(s) past iteration 1).
+    2. ``slot.estimated_wave_s`` (explicit input parameter or peer-slot measurement).
+    3. Estimate derived from ``incumbent.last_sp_time_s`` (scaled by ``sp_batch / sp_target`` when known).
+    4. ``config.default_wave_duration_s``.
+    """
+    if slot.measured_wave_s is not None and slot.measured_wave_s > 0.0:
+        return float(slot.measured_wave_s)
+    if slot.estimated_wave_s is not None and slot.estimated_wave_s > 0.0:
+        return float(slot.estimated_wave_s)
+    if incumbent is not None and incumbent.last_sp_time_s is not None and incumbent.last_sp_time_s > 0.0:
+        est = float(incumbent.last_sp_time_s)
+        if slot.sp_batch and incumbent.sp_target > 0:
+            est = est * (float(slot.sp_batch) / float(incumbent.sp_target))
+        return max(30.0, min(float(config.max_wave_protect_s), est))
+    return float(config.default_wave_duration_s)
+
+
+def is_wave_committed(
+    slot: WorkerSlotState,
+    incumbent: Optional[ExperimentDemand],
+    lease_age: float,
+    config: SchedulerConfig,
+) -> bool:
+    """True when ``slot`` is > ``wave_commit_fraction`` (default 30%) through its current wave.
+
+    Once a wave crosses the 30% commit threshold, it stays protected until the wave
+    completes (which resets ``wave_elapsed_s`` to 0) or hits ``max_wave_protect_s``.
+    """
+    if slot.wave_elapsed_s is not None:
+        elapsed = max(0.0, float(slot.wave_elapsed_s))
+    elif slot.measured_wave_s is not None or slot.estimated_wave_s is not None:
+        elapsed = max(0.0, float(lease_age))
+    else:
+        return False
+
+    wave_dur = resolve_wave_duration_s(slot, incumbent, config)
+    if wave_dur <= 0.0:
+        return False
+    commit_cutoff_s = wave_dur * float(config.wave_commit_fraction)
+    return elapsed > commit_cutoff_s and elapsed < float(config.max_wave_protect_s)
 
 
 def compute_slot_assignments(
@@ -82,11 +139,13 @@ def compute_slot_assignments(
       (paused, completed, disconnected, or OP-backpressured ``stop``) are
       **immediately** freed and reassigned with zero lease wait.
     - Slots whose incumbent experiment is still accepting SP keep their
-      assignment while ``now - assigned_since < min_lease_s`` (preventing
-      subprocess restart thrashing).
-    - Expired leases and free slots are assigned greedily (fastest GPUs first)
-      using weighted fair-share scoring ``priority * urgency / (assigned_weight + 1)``,
-      with a ``switch_hysteresis`` margin favoring incumbents on ties.
+      assignment if ``lease_age < min_lease_s`` OR if their current wave is
+      more than ``wave_commit_fraction`` (default 30%) through its measured or
+      estimated duration (preventing mid-wave game loss).
+    - Cuttable slots (<=30% into wave and past ``min_lease_s``) and free slots
+      are assigned greedily (fastest GPUs first) using weighted fair-share
+      scoring ``priority * urgency / (assigned_weight + 1)``, with a
+      ``switch_hysteresis`` margin favoring incumbents on ties.
     """
     exp_map: Dict[str, ExperimentDemand] = {e.exp_id: e for e in experiments}
     active_exps = [e for e in experiments if e.accepting_sp and e.priority > 0]
@@ -101,7 +160,7 @@ def compute_slot_assignments(
     def _has_capacity(exp: ExperimentDemand) -> bool:
         return exp.max_slots is None or assigned_count[exp.exp_id] < exp.max_slots
 
-    # Pass 1: Lock in draining slots (None) and active sticky leases whose experiment still needs SP.
+    # Pass 1: Lock in draining slots (None), short anti-jitter leases, and committed (>30%) waves.
     mutable_slots: List[WorkerSlotState] = []
     for s in slots:
         if s.draining:
@@ -114,7 +173,7 @@ def compute_slot_assignments(
             and incumbent.accepting_sp
             and incumbent.priority > 0
             and _has_capacity(incumbent)
-            and lease_age < config.min_lease_s
+            and (lease_age < config.min_lease_s or is_wave_committed(s, incumbent, lease_age, config))
         ):
             assignments[s.slot_id] = incumbent.exp_id
             assigned_weight[incumbent.exp_id] += slot_speed_weight(s.accelerator)

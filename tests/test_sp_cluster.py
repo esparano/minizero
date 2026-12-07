@@ -19,12 +19,14 @@ from werkzeug.serving import make_server
 from tools.sp_cluster.colab_fleet import (
     BRIDGE_MAX_CONSECUTIVE_ERRORS,
     BRIDGE_MAX_SILENT_SECONDS,
+    TIER_SLOT_DEFAULTS,
     ColabCLIClient,
     ColabFleetManager,
     ManagedColabVM,
     _should_reap_bridge_vm,
     parse_colab_usage,
 )
+from tools.sp_cluster.gpu_lock import GpuProcessLock
 from tools.sp_cluster.hub import ClusterHub, create_app
 from tools.sp_cluster.op_arbiter import OpArbiter
 from tools.sp_cluster.scheduler import (
@@ -32,6 +34,8 @@ from tools.sp_cluster.scheduler import (
     SchedulerConfig,
     WorkerSlotState,
     compute_slot_assignments,
+    is_wave_committed,
+    resolve_wave_duration_s,
 )
 from tools.sp_cluster.worker_agent import WorkerAgent
 from tools.sp_cluster.zero_relay import ZeroServerRelay, read_run_telemetry
@@ -653,3 +657,131 @@ def test_colab_bridge_reap_requires_100_errors_and_30m_silence():
     # Both >= 100 consecutive errors AND >= 30 minutes silent triggers reap
     assert _should_reap_bridge_vm(100, 1800.0) is True
     assert _should_reap_bridge_vm(150, 2400.0) is True
+
+
+def test_colab_tier_slot_defaults_lowered_batches():
+    assert TIER_SLOT_DEFAULTS['L4'] == (3, 48, 4)
+    assert TIER_SLOT_DEFAULTS['T4'] == (2, 64, 3)
+
+
+def test_scheduler_wave_30pct_commit_protection_estimated_and_measured():
+    cfg = SchedulerConfig(
+        min_lease_s=60.0,
+        switch_hysteresis=1.25,
+        default_wave_duration_s=600.0,
+        wave_commit_fraction=0.30,
+        max_wave_protect_s=5400.0,
+    )
+    exps = [
+        ExperimentDemand('exp_a', priority=1.0, accepting_sp=True, last_sp_time_s=1000.0, sp_target=50),
+        ExperimentDemand('exp_b', priority=4.0, accepting_sp=True, last_sp_time_s=100.0, sp_target=50),
+    ]
+
+    # 1. Explicit estimated_wave_s=1000s: at 25% (250s <= 300s) and past min_lease_s, CAN cut off -> switches to exp_b
+    slot_early = WorkerSlotState(
+        'w1:0', 'w1', 'L4',
+        current_exp_id='exp_a', assigned_since=0.0,
+        wave_elapsed_s=250.0, estimated_wave_s=1000.0,
+    )
+    assert is_wave_committed(slot_early, exps[0], lease_age=250.0, config=cfg) is False
+    assert compute_slot_assignments(exps, [slot_early], now=250.0, config=cfg) == {'w1:0': 'exp_b'}
+
+    # 2. At 35% (350s > 300s): NEVER cut off -> stays locked on exp_a despite 4x higher priority challenge
+    slot_committed = WorkerSlotState(
+        'w1:0', 'w1', 'L4',
+        current_exp_id='exp_a', assigned_since=0.0,
+        wave_elapsed_s=350.0, estimated_wave_s=1000.0,
+    )
+    assert is_wave_committed(slot_committed, exps[0], lease_age=350.0, config=cfg) is True
+    assert compute_slot_assignments(exps, [slot_committed], now=350.0, config=cfg) == {'w1:0': 'exp_a'}
+
+    # 3. Wave running past its initial estimate (1200s > 1000s, < 5400s): STILL protected until wave finishes!
+    slot_overrun = WorkerSlotState(
+        'w1:0', 'w1', 'L4',
+        current_exp_id='exp_a', assigned_since=0.0,
+        wave_elapsed_s=1200.0, estimated_wave_s=1000.0,
+    )
+    assert compute_slot_assignments(exps, [slot_overrun], now=1200.0, config=cfg) == {'w1:0': 'exp_a'}
+
+    # 4. Past wave 1: measured_wave_s overrides estimated_wave_s; right after wave completes (elapsed=10s <= 30%),
+    #    slot is cleanly switchable to exp_b!
+    slot_between_waves = WorkerSlotState(
+        'w1:0', 'w1', 'L4',
+        current_exp_id='exp_a', assigned_since=0.0,
+        wave_elapsed_s=10.0, measured_wave_s=2000.0, estimated_wave_s=1000.0,
+    )
+    assert resolve_wave_duration_s(slot_between_waves, exps[0], cfg) == pytest.approx(2000.0)
+    assert is_wave_committed(slot_between_waves, exps[0], lease_age=2010.0, config=cfg) is False
+    assert compute_slot_assignments(exps, [slot_between_waves], now=2010.0, config=cfg) == {'w1:0': 'exp_b'}
+
+    # 5. Once wave 2 passes 30% of measured_wave_s (650s > 600s), it locks in again!
+    slot_wave2_committed = WorkerSlotState(
+        'w1:0', 'w1', 'L4',
+        current_exp_id='exp_a', assigned_since=0.0,
+        wave_elapsed_s=650.0, measured_wave_s=2000.0, estimated_wave_s=1000.0,
+    )
+    assert compute_slot_assignments(exps, [slot_wave2_committed], now=2650.0, config=cfg) == {'w1:0': 'exp_a'}
+
+    # 6. Fallback estimate from incumbent.last_sp_time_s scaled by sp_batch / sp_target (1000 * 48/50 = 960s)
+    slot_from_sp_time = WorkerSlotState(
+        'w1:0', 'w1', 'L4',
+        current_exp_id='exp_a', assigned_since=0.0,
+        wave_elapsed_s=300.0, sp_batch=48,
+    )
+    assert resolve_wave_duration_s(slot_from_sp_time, exps[0], cfg) == pytest.approx(960.0)
+    assert is_wave_committed(slot_from_sp_time, exps[0], lease_age=300.0, config=cfg) is True
+
+    # 7. If incumbent pauses (accepting_sp=False), even a committed wave is immediately freed
+    exps_paused = [
+        ExperimentDemand('exp_a', priority=1.0, accepting_sp=False),
+        ExperimentDemand('exp_b', priority=1.0, accepting_sp=True),
+    ]
+    assert compute_slot_assignments(exps_paused, [slot_committed], now=350.0, config=cfg) == {'w1:0': 'exp_b'}
+
+
+def test_gpu_process_lock_cross_process_mutual_exclusion(tmp_path: Path, monkeypatch):
+    lock_file = tmp_path / 'gpu0.lock'
+    monkeypatch.setenv('MINIZERO_GPU_LOCK', '1')
+    monkeypatch.setenv('MINIZERO_GPU_LOCK_PATH', str(lock_file))
+    GpuProcessLock._registry.clear()
+
+    # Re-entrant acquisition in the same process must not deadlock
+    with GpuProcessLock.hold(gpu_index=0, sync_cuda=False, force=True) as outer:
+        assert outer is True
+        with GpuProcessLock.hold(gpu_index=0, sync_cuda=False, force=True) as inner:
+            assert inner is True
+
+    # Cross-process exclusion: child holds lock for 0.35s, parent must wait until child releases
+    ready_file = tmp_path / 'child_ready'
+    child_code = (
+        'import os, time\n'
+        'from pathlib import Path\n'
+        'from tools.sp_cluster.gpu_lock import GpuProcessLock\n'
+        'with GpuProcessLock.hold(gpu_index=0, sync_cuda=False, force=True):\n'
+        f'    Path({str(ready_file)!r}).write_text(str(time.monotonic()))\n'
+        '    time.sleep(0.35)\n'
+        '    release_t = time.monotonic()\n'
+        f'    Path({str(tmp_path / "child_release")!r}).write_text(str(release_t))\n'
+    )
+    env = os.environ.copy()
+    env['MINIZERO_GPU_LOCK'] = '1'
+    env['MINIZERO_GPU_LOCK_PATH'] = str(lock_file)
+    env['PYTHONPATH'] = str(Path(__file__).resolve().parents[1])
+    proc = subprocess.Popen([sys.executable, '-c', child_code], env=env)
+    try:
+        deadline = time.monotonic() + 5.0
+        while not ready_file.is_file() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ready_file.is_file(), 'Child failed to acquire lock'
+        t_wait_start = time.monotonic()
+        with GpuProcessLock.hold(gpu_index=0, sync_cuda=False, force=True):
+            t_parent_acquired = time.monotonic()
+        proc.wait(timeout=5.0)
+        assert proc.returncode == 0
+        child_release_t = float((tmp_path / 'child_release').read_text())
+        assert t_parent_acquired - t_wait_start >= 0.25
+        assert t_parent_acquired >= child_release_t - 0.02
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
