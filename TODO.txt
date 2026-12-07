@@ -38,7 +38,14 @@ MiniZero Galcon Experiment & Engineering TODOs
 4. Galcon Game Complexity & Architecture Roadmap
 ------------------------------------------------
 [ ] Variable send percentage actions: extend FactoredSpatialPolicyNetwork to factored P(src, dst) * P(pct | u_src, v_dst, |dy|, |dx|) (discrete buckets e.g. 25%/50%/75%/100% or continuous).
-[ ] Multi-select actions: AlphaStar-style Bernoulli source gating p(select i | dst) or autoregressive (src_subset, dst, pct) sampling paired with Sampled AlphaZero.
+[ ] Multi-select actions [APPROVED PLAN — bring up after current in-progress experiment finishes]:
+    - Architecture: Target-first factorization `P(d) * P(S | d) * P(q | S, d)` with a single config toggle switching the conditional source head between `Cat(s | d)` (`|S| = 1`, single-select) and `Subset(S | d)` (`|S| >= 1`, multi-select) on the exact same trunk/heads.
+    - 3-arm variable-isolated ablation ladder to separate factorization vs. multi-select Elo gains:
+      * Arm 1 (current baseline): Joint-pair single-select `P(s, d) * P(q | s, d)`.
+      * Arm 2 (bridge arm): Target-first single-select `P(d) * Cat(s | d) * P(q | s, d)` -> `Arm 2 - Arm 1` isolates pure target-first factorization effect (apples-to-apples ruleset).
+      * Arm 3 (run first): Target-first multi-select `P(d) * Subset(S | d) * P(q | S, d)` -> `Arm 3 - Arm 2` isolates pure multi-select capability effect.
+      * Zero-cost diagnostics on Arm 3 before Arm 2: log `|S| >= 2` frequency / mean `|S|` telemetry and run eval-time `|S| = 1` clamp as a quick directional sanity check.
+      * Optional Arm 4 (only if factorization ordering proves large): Source-first multi-select (canonical-anchor or canonical-order autoregressive `P(S) * P(d | S)` to avoid `|S|!` permutation ambiguity in Sampled GAZ) -> `Arm 3 - Arm 4` isolates target-first vs. source-first at matched multi-select ruleset.
 [ ] Mid-flight fleet redirection (env_galcon_enable_fleet_redirection=true): add 8,193-action decoding + D4 rotation symmetry support in galcon.{h,cpp} and policy head.
 [ ] Larger maps & richer observations:
     - Scale 6p (8x8) -> 8p -> 12p -> 20p (16x10 or 20x12 grids), ensuring receptive field covers the full board (more ResBlocks, global pooling / SE blocks, or a Planet/Fleet Graph Transformer).
