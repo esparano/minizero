@@ -34,7 +34,6 @@ PINNED_TENSORBOARD_URL = (
     '%7B%22plugin%22%3A%22scalars%22%2C%22tag%22%3A%22elo_iter/rating%22%7D%2C'
     '%7B%22plugin%22%3A%22scalars%22%2C%22tag%22%3A%22elo_iter/self_rating%22%7D%2C'
     '%7B%22plugin%22%3A%22scalars%22%2C%22tag%22%3A%22evaluator_iter/eval/episode_length%22%7D%2C'
-    '%7B%22plugin%22%3A%22scalars%22%2C%22tag%22%3A%22async_learner/behavior_send_fraction_mean%22%7D%2C'
     '%7B%22plugin%22%3A%22scalars%22%2C%22tag%22%3A%22learner_iter/policy_mean_send_pct_avg%22%7D%2C'
     '%7B%22plugin%22%3A%22scalars%22%2C%22tag%22%3A%22learner_iter/value_loss_avg%22%7D%2C'
     '%7B%22plugin%22%3A%22scalars%22%2C%22tag%22%3A%22learner_iter/policy_loss_avg%22%7D%2C'
@@ -223,6 +222,7 @@ class RegisteredWorker:
     reported_slots: List[Dict[str, Any]] = dataclasses.field(default_factory=list)
     # Hub's desired assignment per slot_idx: (exp_id, assigned_since)
     slot_leases: Dict[int, tuple] = dataclasses.field(default_factory=dict)
+    has_received_heartbeat: bool = False
     shutdown_requested: bool = False
 
 
@@ -296,8 +296,11 @@ class ClusterHub:
         # Shared measured wave duration cache keyed by (exp_id, accelerator, sp_batch)
         self._peer_wave_durations: Dict[tuple, float] = {}
         self._cumulative_games: int = self.store.get_last_cumulative_games()
-        self._last_history_sample_at: float = 0.0
+        self._started_mono: float = time.monotonic()
+        self._reattach_grace_s: float = 10.0
+        self._last_history_sample_at: float = time.time()
         self._history_sample_interval_s: float = 10.0
+        self._stopped: bool = False
         self._stop = threading.Event()
         self._sched_thread: Optional[threading.Thread] = None
 
@@ -305,26 +308,40 @@ class ClusterHub:
             self.start()
 
     def start(self) -> None:
+        # Let reattached running experiment relays complete their localhost ZeroServer handshake
+        # before the scheduler loop / HTTP server begins answering surviving worker heartbeats.
+        self.experiments.wait_relays_ready(timeout_s=3.0)
         self.fleet.start()
         if self._sched_thread is None or not self._sched_thread.is_alive():
             self._stop.clear()
             self._sched_thread = threading.Thread(target=self._scheduler_loop, name='HubScheduler', daemon=True)
             self._sched_thread.start()
 
-    def stop(self, *, stop_colab_vms: bool = False) -> None:
+    def stop(self, *, stop_colab_vms: bool = False, stop_workers: bool = False) -> None:
+        with self._lock:
+            if self._stopped:
+                return
+            self._stopped = True
         self._stop.set()
         if self._sched_thread is not None:
             self._sched_thread.join(timeout=3.0)
         self.fleet.stop(stop_vms=stop_colab_vms)
-        with self._lock:
-            for p in self._local_worker_procs.values():
-                if p.poll() is None:
-                    try:
-                        p.terminate()
-                    except OSError:
-                        pass
-            self._local_worker_procs.clear()
-        self.experiments.shutdown_all()
+        if stop_workers:
+            with self._lock:
+                for p in self._local_worker_procs.values():
+                    if p.poll() is None:
+                        try:
+                            p.terminate()
+                        except OSError:
+                            pass
+                self._local_worker_procs.clear()
+            self.experiments.shutdown_all()
+        else:
+            # Zero-downtime detach: leave detached local worker_agents and managed
+            # ZeroServer/OP/Elo processes running so the next Hub instance reattaches cleanly.
+            with self._lock:
+                self._local_worker_procs.clear()
+            self.experiments.detach_all()
         self.store.close()
 
     def _has_any_sp_demand(self) -> bool:
@@ -340,11 +357,28 @@ class ClusterHub:
         for wid in stale:
             del self._workers[wid]
 
+    def _seed_leases_from_reported_slots_locked(self, w: RegisteredWorker, now: float) -> None:
+        """Preserve live in-flight slot assignments reported by a surviving/reattaching worker."""
+        running_exps = {e['exp_id'] for e in self.store.list_experiments() if e['status'] == 'running'}
+        for rep in w.reported_slots:
+            if not (rep.get('alive') or rep.get('running')):
+                continue
+            rep_exp = rep.get('exp_id')
+            if not rep_exp or str(rep_exp) not in running_exps:
+                continue
+            try:
+                sidx = int(rep.get('slot_idx', -1))
+            except (TypeError, ValueError):
+                continue
+            if 0 <= sidx < w.num_slots:
+                w.slot_leases[sidx] = (str(rep_exp), now)
+
     def register_worker(self, data: Dict[str, Any]) -> Dict[str, Any]:
         now = time.time()
         wid = str(data['worker_id'])
         with self._lock:
             existing = self._workers.get(wid)
+            reported_slots = list(data.get('slots') or (existing.reported_slots if existing else []))
             w = RegisteredWorker(
                 worker_id=wid,
                 hostname=str(data.get('hostname') or 'unknown'),
@@ -357,8 +391,12 @@ class ClusterHub:
                 sp_batch=int(data['sp_batch']) if data.get('sp_batch') is not None else None,
                 registered_at=existing.registered_at if existing else now,
                 last_heartbeat_at=now,
+                reported_slots=reported_slots,
                 slot_leases=existing.slot_leases if existing else {},
+                has_received_heartbeat=existing.has_received_heartbeat if existing else False,
             )
+            if reported_slots and not existing:
+                self._seed_leases_from_reported_slots_locked(w, now)
             self._workers[wid] = w
         self.reconcile_schedule()
         return {'ok': True, 'worker_id': wid}
@@ -411,6 +449,7 @@ class ClusterHub:
             # preserve existing warm slot leases on connected, still-running experiments so workers
             # pause in-place instead of killing subprocesses and discarding in-progress games!
             exp_status_map = {e['exp_id']: e['status'] for e in self.store.list_experiments()}
+            in_reattach_grace = (time.monotonic() - self._started_mono) < self._reattach_grace_s
             for wid, w in self._workers.items():
                 draining = w.shutdown_requested or self.fleet.is_worker_draining(wid)
                 for sidx in range(w.num_slots):
@@ -419,7 +458,7 @@ class ClusterHub:
                     if chosen is None and not draining and prev_exp and exp_status_map.get(prev_exp) == 'running':
                         relay = self.experiments.get_relay(prev_exp)
                         rsnap = relay.snapshot() if relay else {}
-                        if rsnap.get('connected') and not rsnap.get('server_finished'):
+                        if not rsnap.get('server_finished') and (rsnap.get('connected') or in_reattach_grace):
                             chosen = prev_exp
                     if chosen != prev_exp:
                         w.slot_leases[sidx] = (chosen, now if chosen is not None else 0.0)
@@ -480,7 +519,8 @@ class ClusterHub:
     def _scheduler_loop(self) -> None:
         while not self._stop.is_set():
             try:
-                self.reconcile_local_cpu_workers()
+                if (time.monotonic() - self._started_mono) >= self._reattach_grace_s:
+                    self.reconcile_local_cpu_workers()
                 self.reconcile_schedule()
                 self.sample_sp_rate_history()
             except Exception:
@@ -499,6 +539,10 @@ class ClusterHub:
             w.upload_errors = int(data.get('upload_errors') or 0)
             w.sys_stats = dict(data.get('sys') or {})
             w.reported_slots = list(data.get('slots') or [])
+            if not w.has_received_heartbeat:
+                w.has_received_heartbeat = True
+                if w.reported_slots:
+                    self._seed_leases_from_reported_slots_locked(w, now)
             for rep in w.reported_slots:
                 rep_exp = rep.get('exp_id')
                 rep_mw = rep.get('measured_wave_s')
@@ -514,11 +558,14 @@ class ClusterHub:
 
         assignments: Dict[str, Optional[Dict[str, Any]]] = {}
         local_op_active = self.is_local_op_active()
+        in_reattach_grace = (time.monotonic() - self._started_mono) < self._reattach_grace_s
+        exp_status_map = {e['exp_id']: e['status'] for e in self.store.list_experiments()}
         with self._lock:
             w = self._workers.get(worker_id)
             if w is None:
                 return {'ok': False, 'reregister': True}
             is_local_gpu = (w.session_name is None and w.accelerator != 'CPU')
+            rep_by_idx = {int(s.get('slot_idx', -1)): s for s in w.reported_slots}
             for sidx in range(w.num_slots):
                 exp_id, _ = w.slot_leases.get(sidx, (None, 0.0))
                 if not exp_id:
@@ -527,7 +574,23 @@ class ClusterHub:
                 relay = self.experiments.get_relay(exp_id)
                 rsnap = relay.snapshot() if relay else {}
                 if not rsnap.get('connected') or rsnap.get('server_finished') or rsnap.get('model_iter') is None:
-                    assignments[str(sidx)] = None
+                    rep = rep_by_idx.get(sidx, {})
+                    if (
+                        in_reattach_grace
+                        and exp_status_map.get(exp_id) == 'running'
+                        and not rsnap.get('server_finished')
+                        and rep.get('exp_id') == exp_id
+                        and (rep.get('alive') or rep.get('running'))
+                    ):
+                        # Hold slot untouched (model_iter=None is a no-op in worker_agent.apply_assignment)
+                        # while the reattached ZeroServerRelay finishes its initial handshake.
+                        assignments[str(sidx)] = {
+                            'exp_id': exp_id,
+                            'model_iter': None,
+                            'paused': False,
+                        }
+                    else:
+                        assignments[str(sidx)] = None
                     continue
                 assignments[str(sidx)] = {
                     'exp_id': exp_id,

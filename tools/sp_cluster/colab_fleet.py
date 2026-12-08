@@ -344,7 +344,7 @@ class ColabCLIClient:
 
 
 _REMOTE_PROBE_CODE = r"""
-import json, os, pathlib, torch
+import hashlib, json, os, pathlib, re, torch
 gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'
 site = str(pathlib.Path(torch.__file__).resolve().parent.parent)
 lib_dirs = [
@@ -364,6 +364,51 @@ if os.path.isfile(fp_path):
         binary_fp = open(fp_path, 'r', encoding='utf-8').read().strip()
     except OSError:
         binary_fp = ''
+agent_alive = False
+agent_pid = None
+try:
+    pid_txt = open('/content/sp_worker/agent.pid', 'r', encoding='utf-8').read().strip()
+    pid = int(pid_txt)
+    os.kill(pid, 0)
+    cmd = open(f'/proc/{pid}/cmdline', 'rb').read().replace(b'\x00', b' ').decode('utf-8', errors='replace')
+    if 'worker_agent.py' in cmd:
+        agent_alive = True
+        agent_pid = pid
+except Exception:
+    pass
+agent_sha256 = ''
+agent_path = '/content/sp_worker/worker_agent.py'
+if os.path.isfile(agent_path):
+    try:
+        agent_sha256 = hashlib.sha256(open(agent_path, 'rb').read()).hexdigest()
+    except OSError:
+        agent_sha256 = ''
+agent_register = None
+reg_path = '/content/sp_spool/register.json'
+if os.path.isfile(reg_path):
+    try:
+        agent_register = json.loads(open(reg_path, 'r', encoding='utf-8').read())
+    except Exception:
+        agent_register = None
+existing_cfgs = []
+existing_models = []
+models_root = '/content/sp_spool/models'
+if os.path.isdir(models_root):
+    try:
+        for eid in sorted(os.listdir(models_root)):
+            edir = os.path.join(models_root, eid)
+            if not os.path.isdir(edir):
+                continue
+            if os.path.isfile(os.path.join(edir, f'{eid}.cfg')):
+                existing_cfgs.append(eid)
+            mdir = os.path.join(edir, 'model')
+            if os.path.isdir(mdir):
+                for fn in sorted(os.listdir(mdir)):
+                    m = re.match(r'^weight_iter_(\d+)\.pt$', fn)
+                    if m and os.path.getsize(os.path.join(mdir, fn)) > 0:
+                        existing_models.append([eid, int(m.group(1))])
+    except OSError:
+        pass
 print('COLAB_JSON_RESULT:' + json.dumps({
     'torch_version': torch.__version__,
     'cuda_version': torch.version.cuda,
@@ -372,8 +417,45 @@ print('COLAB_JSON_RESULT:' + json.dumps({
     'has_binary': os.path.isfile('/content/MiniZero/build/galcon/minizero_galcon'),
     'binary_fp': binary_fp,
     'ld_path': ld_path,
+    'agent_alive': agent_alive,
+    'agent_pid': agent_pid,
+    'agent_sha256': agent_sha256,
+    'agent_register': agent_register,
+    'existing_cfgs': existing_cfgs,
+    'existing_models': existing_models,
 }), flush=True)
 """
+
+
+def _can_hot_reattach_colab_agent(
+    probe: Dict[str, Any],
+    *,
+    expected_worker_id: str,
+    local_agent_sha256: str,
+    num_slots: int,
+    sp_batch: int,
+    sp_threads: int,
+) -> bool:
+    """Return True when a live Colab worker_agent matches current script & tuning and can be reattached in place."""
+    if not probe.get('agent_alive'):
+        return False
+    if not local_agent_sha256 or str(probe.get('agent_sha256') or '') != local_agent_sha256:
+        return False
+    reg = probe.get('agent_register')
+    if not isinstance(reg, dict):
+        return False
+    if str(reg.get('worker_id') or '') != expected_worker_id:
+        return False
+    try:
+        if int(reg.get('num_slots') or 0) != int(num_slots):
+            return False
+        if int(reg.get('sp_batch') or 0) != int(sp_batch):
+            return False
+        if int(reg.get('sp_threads') or 0) != int(sp_threads):
+            return False
+    except (TypeError, ValueError):
+        return False
+    return True
 
 _REMOTE_FAST_INSTALL_CODE = r"""
 import json, os, pathlib, subprocess, time, torch
@@ -795,7 +877,14 @@ class ColabFleetManager:
                 count += 1
         return count
 
-    def _start_spool_bridge(self, vm: ManagedColabVM, *, spool_dir: str = '/content/sp_spool') -> None:
+    def _start_spool_bridge(
+        self,
+        vm: ManagedColabVM,
+        *,
+        spool_dir: str = '/content/sp_spool',
+        preloaded_cfgs: Optional[Sequence[str]] = None,
+        preloaded_models: Optional[Sequence[Tuple[str, int]]] = None,
+    ) -> None:
         """Pure colab-CLI bidirectional bridge (zero SSH needed): syncs heartbeats, games, and weights."""
         if self._custom_tunnel_launcher is not None:
             self._custom_tunnel_launcher(vm)
@@ -803,6 +892,9 @@ class ColabFleetManager:
 
         vm._tunnel_stop.clear()
         hub_base = f'http://127.0.0.1:{self.local_hub_port}'
+        init_cfgs = set(str(c) for c in (preloaded_cfgs or ()))
+        init_models = {(str(eid), int(mi)) for (eid, mi) in (preloaded_models or ())}
+        init_dirs = set(init_cfgs) | {eid for (eid, _mi) in init_models}
 
         def _hub_json(method: str, path: str, payload: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
             data = json.dumps(payload).encode('utf-8') if payload is not None else None
@@ -846,9 +938,9 @@ class ColabFleetManager:
 
         def _bridge_loop() -> None:
             registered = False
-            uploaded_cfgs: set = set()
-            uploaded_models: set = set()
-            ensured_dirs: set = set()
+            uploaded_cfgs: set = set(init_cfgs)
+            uploaded_models: set = set(init_models)
+            ensured_dirs: set = set(init_dirs)
             ack_files: List[str] = []
             pending_asgn: Optional[Dict[str, Any]] = None
             consecutive_errors = 0
@@ -1033,35 +1125,68 @@ class ColabFleetManager:
                         if tmp_dl.exists():
                             tmp_dl.unlink()
 
-                # Step 3: Upload standalone worker_agent.py
+                # Step 3-4: Hot-reattach if the VM already has a matching live worker_agent.py
+                # running with the same slot config (preserves all in-progress SP games across Hub restarts!).
                 agent_src = Path(__file__).resolve().parent / 'worker_agent.py'
-                self.cli.upload(session_name, agent_src, '/content/sp_worker/worker_agent.py')
-
-                # Step 4: Launch detached worker_agent.py in spool mode (cleanly stop any stale agent/sp first)
                 num_slots, sp_batch, sp_threads = TIER_SLOT_DEFAULTS.get(gpu, (2, 64, 3))
-                launch_code = (
-                    "import os, signal, subprocess, time\n"
-                    "try:\n"
-                    "    old_pid = int(open('/content/sp_worker/agent.pid').read().strip())\n"
-                    "    os.kill(old_pid, signal.SIGTERM)\n"
-                    "    time.sleep(1.5)\n"
-                    "except Exception:\n"
-                    "    pass\n"
-                    "subprocess.run(['pkill', '-9', '-f', 'minizero_galcon'], check=False)\n"
-                    "time.sleep(0.3)\n"
-                ) + _build_launch_worker_code(
-                    worker_id=vm.worker_id,
-                    session_name=session_name,
-                    spool_dir=spool_dir,
-                    num_slots=num_slots,
-                    sp_batch=sp_batch,
-                    sp_threads=sp_threads,
-                    ld_path=ld_path,
+                local_agent_sha = ''
+                if agent_src.is_file():
+                    local_agent_sha = hashlib.sha256(agent_src.read_bytes()).hexdigest()
+
+                can_reattach = (
+                    vm.bootstrap_mode == 'existing'
+                    and _can_hot_reattach_colab_agent(
+                        probe,
+                        expected_worker_id=vm.worker_id,
+                        local_agent_sha256=local_agent_sha,
+                        num_slots=num_slots,
+                        sp_batch=sp_batch,
+                        sp_threads=sp_threads,
+                    )
                 )
-                self.cli.exec_python(session_name, launch_code, timeout_s=60.0)
+                if can_reattach:
+                    vm.bootstrap_mode = 'reattached'
+                    print(
+                        f'[colab_fleet:{session_name}] hot-reattaching live worker_agent '
+                        f'(pid={probe.get("agent_pid")}, zero SP restart)',
+                        flush=True,
+                    )
+                else:
+                    self.cli.upload(session_name, agent_src, '/content/sp_worker/worker_agent.py')
+                    launch_code = (
+                        "import os, signal, subprocess, time\n"
+                        "try:\n"
+                        "    old_pid = int(open('/content/sp_worker/agent.pid').read().strip())\n"
+                        "    os.kill(old_pid, signal.SIGTERM)\n"
+                        "    time.sleep(1.5)\n"
+                        "except Exception:\n"
+                        "    pass\n"
+                        "subprocess.run(['pkill', '-9', '-f', 'minizero_galcon'], check=False)\n"
+                        "time.sleep(0.3)\n"
+                    ) + _build_launch_worker_code(
+                        worker_id=vm.worker_id,
+                        session_name=session_name,
+                        spool_dir=spool_dir,
+                        num_slots=num_slots,
+                        sp_batch=sp_batch,
+                        sp_threads=sp_threads,
+                        ld_path=ld_path,
+                    )
+                    self.cli.exec_python(session_name, launch_code, timeout_s=60.0)
 
                 # Step 5: Start pure colab-CLI spool bridge to sync heartbeats, games, and weights
-                self._start_spool_bridge(vm, spool_dir=spool_dir)
+                pre_cfgs = [str(c) for c in (probe.get('existing_cfgs') or [])]
+                pre_models = [
+                    (str(item[0]), int(item[1]))
+                    for item in (probe.get('existing_models') or [])
+                    if isinstance(item, (list, tuple)) and len(item) == 2
+                ]
+                self._start_spool_bridge(
+                    vm,
+                    spool_dir=spool_dir,
+                    preloaded_cfgs=pre_cfgs,
+                    preloaded_models=pre_models,
+                )
 
                 with self._lock:
                     vm.state = 'ready'

@@ -23,7 +23,9 @@ from tools.sp_cluster.colab_fleet import (
     ColabCLIClient,
     ColabFleetManager,
     ManagedColabVM,
+    _can_hot_reattach_colab_agent,
     _should_reap_bridge_vm,
+    compute_source_fingerprint,
     parse_colab_usage,
 )
 from tools.sp_cluster.gpu_lock import GpuProcessLock
@@ -838,3 +840,215 @@ def test_pause_local_sp_during_op_toggle(tmp_path: Path):
     finally:
         hub.stop()
         srv.close()
+
+
+def test_hub_hot_reattach_preserves_workers_experiments_and_slot_leases(tmp_path: Path):
+    srv_a = MockZeroServer(tmp_path / 'exp_a', initial_model_iter=300)
+    srv_b = MockZeroServer(tmp_path / 'exp_b', initial_model_iter=600)
+    state_dir = tmp_path / 'state'
+
+    # Hub 1: register managed experiments backed by srv_a/srv_b, plus a fake surviving local worker
+    hub1 = ClusterHub(
+        host='127.0.0.1',
+        port=18997,
+        state_dir=state_dir,
+        start_background=False,
+    )
+    fake_proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+    try:
+        hub1.store.upsert_experiment({
+            'exp_id': 'exp_a',
+            'run_dir': str(srv_a.run_dir),
+            'cfg_path': str(srv_a.run_dir / 'exp.cfg'),
+            'repo_dir': str(tmp_path),
+            'port': srv_a.port,
+            'end_iter': 1500,
+            'priority': 1.0,
+            'mode': 'managed',
+            'status': 'running',
+            'enable_elo': False,
+            'elo_min_step_gap': 6000,
+            'local_sp_slots': 0,
+            'extra_conf': '',
+        })
+        hub1.store.upsert_experiment({
+            'exp_id': 'exp_b',
+            'run_dir': str(srv_b.run_dir),
+            'cfg_path': str(srv_b.run_dir / 'exp.cfg'),
+            'repo_dir': str(tmp_path),
+            'port': srv_b.port,
+            'end_iter': 1500,
+            'priority': 3.0,
+            'mode': 'managed',
+            'status': 'running',
+            'enable_elo': False,
+            'elo_min_step_gap': 6000,
+            'local_sp_slots': 0,
+            'extra_conf': '',
+        })
+        # Also a managed experiment whose port is NOT listening (cold boot -> should become paused)
+        hub1.store.upsert_experiment({
+            'exp_id': 'exp_dead',
+            'run_dir': str(tmp_path / 'exp_dead'),
+            'cfg_path': '',
+            'repo_dir': str(tmp_path),
+            'port': 59997,
+            'end_iter': 500,
+            'priority': 1.0,
+            'mode': 'managed',
+            'status': 'running',
+            'enable_elo': False,
+            'elo_min_step_gap': 6000,
+            'local_sp_slots': 0,
+            'extra_conf': '',
+        })
+        hub1._local_worker_procs['local_0_1'] = fake_proc
+
+        # Default stop() detaches cleanly: fake local worker process MUST stay alive!
+        hub1.stop(stop_workers=False)
+        assert fake_proc.poll() is None
+
+        # Hub 2 starts up on the same SQLite state_dir:
+        # exp_a and exp_b have live ports -> hot-reattach as running; exp_dead -> paused!
+        hub2 = ClusterHub(
+            host='127.0.0.1',
+            port=18997,
+            state_dir=state_dir,
+            start_background=False,
+        )
+        try:
+            assert hub2.store.get_experiment('exp_a')['status'] == 'running'
+            assert hub2.store.get_experiment('exp_b')['status'] == 'running'
+            assert hub2.store.get_experiment('exp_dead')['status'] == 'paused'
+
+            hub2.experiments.wait_relays_ready(timeout_s=5.0)
+            assert hub2.experiments.get_relay('exp_a').snapshot()['connected'] is True
+            assert hub2.experiments.get_relay('exp_b').snapshot()['connected'] is True
+
+            # Surviving worker re-registers and sends its first heartbeat with live slots:
+            # Slot 0 is mid-wave on lower-priority exp_a; Slot 1 is on exp_b.
+            # Hub MUST preserve slot 0 on exp_a (no reshuffling / killing mid-wave!).
+            hub2.register_worker({
+                'worker_id': 'local_0_1',
+                'hostname': 'local',
+                'accelerator': 'RTX5080',
+                'gpu_name': 'NVIDIA GeForce RTX 5080',
+                'cpu_count': 24,
+                'num_slots': 2,
+                'sp_batch': 192,
+                'sp_threads': 10,
+            })
+            hb = hub2.handle_heartbeat('local_0_1', {
+                'slots': [
+                    {'slot_idx': 0, 'exp_id': 'exp_a', 'model_iter': 300, 'alive': True, 'running': True, 'wave_elapsed_s': 200.0},
+                    {'slot_idx': 1, 'exp_id': 'exp_b', 'model_iter': 600, 'alive': True, 'running': True, 'wave_elapsed_s': 150.0},
+                ],
+            })
+            assert hb['ok'] is True
+            assert hb['assignments']['0']['exp_id'] == 'exp_a'
+            assert hb['assignments']['0']['model_iter'] == 300
+            assert hb['assignments']['1']['exp_id'] == 'exp_b'
+            assert hb['assignments']['1']['model_iter'] == 600
+        finally:
+            hub2.stop(stop_workers=False)
+    finally:
+        if fake_proc.poll() is None:
+            fake_proc.terminate()
+            fake_proc.wait(timeout=5.0)
+        srv_a.close()
+        srv_b.close()
+
+
+def test_colab_hot_reattach_skips_agent_kill_and_pkill(tmp_path: Path):
+    import hashlib
+    from tools.sp_cluster import colab_fleet as cf
+
+    agent_sha = hashlib.sha256((Path(cf.__file__).resolve().parent / 'worker_agent.py').read_bytes()).hexdigest()
+    good_probe = {
+        'torch_version': '2.10.0',
+        'gpu': 'NVIDIA L4',
+        'has_binary': True,
+        'binary_fp': 'deadbeef1234',
+        'ld_path': '/usr/local/cuda/lib64',
+        'agent_alive': True,
+        'agent_pid': 4242,
+        'agent_sha256': agent_sha,
+        'agent_register': {
+            'worker_id': 'colab_mz-sp-1',
+            'num_slots': 5,
+            'sp_batch': 48,
+            'sp_threads': 4,
+        },
+        'existing_cfgs': ['exp_a'],
+        'existing_models': [['exp_a', 300]],
+    }
+    assert _can_hot_reattach_colab_agent(
+        good_probe,
+        expected_worker_id='colab_mz-sp-1',
+        local_agent_sha256=agent_sha,
+        num_slots=5,
+        sp_batch=48,
+        sp_threads=4,
+    ) is True
+    # Any mismatch forces clean relaunch
+    assert _can_hot_reattach_colab_agent(
+        {**good_probe, 'agent_alive': False},
+        expected_worker_id='colab_mz-sp-1',
+        local_agent_sha256=agent_sha,
+        num_slots=5,
+        sp_batch=48,
+        sp_threads=4,
+    ) is False
+    assert _can_hot_reattach_colab_agent(
+        {**good_probe, 'agent_sha256': '0000'},
+        expected_worker_id='colab_mz-sp-1',
+        local_agent_sha256=agent_sha,
+        num_slots=5,
+        sp_batch=48,
+        sp_threads=4,
+    ) is False
+    assert _can_hot_reattach_colab_agent(
+        {**good_probe, 'agent_register': {**good_probe['agent_register'], 'sp_batch': 64}},
+        expected_worker_id='colab_mz-sp-1',
+        local_agent_sha256=agent_sha,
+        num_slots=5,
+        sp_batch=48,
+        sp_threads=4,
+    ) is False
+
+    # End-to-end _bootstrap_vm check with fake ColabCLIClient: zero upload, zero pkill!
+    exec_calls: List[str] = []
+    upload_calls: List[tuple] = []
+    bridge_started: List[str] = []
+
+    class FakeCLI:
+        def exec_python(self, session: str, code: str, *, timeout_s: float = 600.0) -> Dict[str, Any]:
+            exec_calls.append(code)
+            return dict(good_probe, binary_fp=compute_source_fingerprint(Path(tmp_path), Path(tmp_path)))
+
+        def upload(self, session: str, local_path: Path, remote_path: str, retries: int = 3) -> None:
+            upload_calls.append((session, str(local_path), remote_path))
+
+    fleet = ColabFleetManager(
+        local_hub_port=18996,
+        has_sp_demand_fn=lambda: True,
+        minizero_dir=str(tmp_path),
+        galcon_dir=str(tmp_path),
+        cli=FakeCLI(),  # type: ignore
+        tunnel_launcher=lambda vm: bridge_started.append(vm.session_name),
+    )
+    vm = ManagedColabVM(
+        session_name='mz-sp-1',
+        worker_id='colab_mz-sp-1',
+        tier_gpu='L4',
+        high_mem=False,
+        remote_hub_port=18996,
+        created_at=time.time(),
+    )
+    fleet._bootstrap_vm(vm)
+    assert vm.state == 'ready'
+    assert vm.bootstrap_mode == 'reattached'
+    assert upload_calls == []
+    assert len(exec_calls) == 1  # Only the probe! No kill/pkill/launch exec!
+    assert all('pkill' not in c for c in exec_calls)
+    assert bridge_started == ['mz-sp-1']

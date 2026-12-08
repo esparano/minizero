@@ -74,8 +74,9 @@ def cmd_hub(args: argparse.Namespace) -> int:
     app = create_app(hub)
 
     def _shutdown(_signum, _frame):
-        print('\n[sp_cluster] Shutting down hub...', flush=True)
-        hub.stop(stop_colab_vms=args.stop_vms_on_exit)
+        mode = 'stopping workers' if args.stop_workers_on_exit else 'detaching workers for hot-reattach'
+        print(f'\n[sp_cluster] Shutting down hub ({mode})...', flush=True)
+        hub.stop(stop_colab_vms=args.stop_vms_on_exit, stop_workers=args.stop_workers_on_exit)
         raise SystemExit(0)
 
     signal.signal(signal.SIGINT, _shutdown)
@@ -86,7 +87,7 @@ def cmd_hub(args: argparse.Namespace) -> int:
     try:
         app.run(host=args.host, port=args.port, threaded=True, use_reloader=False)
     finally:
-        hub.stop(stop_colab_vms=args.stop_vms_on_exit)
+        hub.stop(stop_colab_vms=args.stop_vms_on_exit, stop_workers=args.stop_workers_on_exit)
     return 0
 
 
@@ -192,6 +193,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_hub.add_argument('--target-vms', type=int, default=0, help='Initial target Colab VMs')
     p_hub.add_argument('--auto-scale', action='store_true', help='Auto-scale up to max-vms whenever experiments run')
     p_hub.add_argument('--stop-vms-on-exit', action='store_true', help='Stop all Colab VMs when Hub exits')
+    p_hub.add_argument('--stop-workers-on-exit', action='store_true', help='Also terminate local SP workers and managed experiments when Hub exits (default: detach for zero-downtime hot-reattach)')
     p_hub.set_defaults(func=cmd_hub)
 
     p_att = sub.add_parser('attach', help='Attach an already-running local ZeroServer experiment')

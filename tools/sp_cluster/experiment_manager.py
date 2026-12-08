@@ -11,6 +11,7 @@ Supports two experiment modes seamlessly:
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import signal
@@ -20,7 +21,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from .scheduler import ExperimentDemand
 from .store import ClusterStore
@@ -55,20 +56,140 @@ def _detect_heavy_model(cfg_path: Path) -> bool:
     return False
 
 
-class ManagedExperimentProcs:
-    """Subprocess handles for a hub-managed local experiment."""
+def _is_pid_alive(pid: Optional[int]) -> bool:
+    if pid is None or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
 
-    def __init__(self) -> None:
+
+def _pid_matches_markers(pid: Optional[int], markers: Sequence[str]) -> bool:
+    """Verify PID is alive and its /proc cmdline matches expected markers (guards against PID reuse)."""
+    if not _is_pid_alive(pid):
+        return False
+    assert pid is not None
+    try:
+        raw = Path(f'/proc/{pid}/cmdline').read_bytes().replace(b'\x00', b' ').decode('utf-8', errors='replace')
+    except OSError:
+        return False
+    if not raw.strip():
+        return False
+    return any(m in raw for m in markers)
+
+
+def _terminate_pid_group(pid: int, timeout_s: float = 10.0) -> None:
+    """Cleanly terminate an adopted process group (or single PID) with SIGTERM -> SIGKILL."""
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return
+    deadline = time.monotonic() + max(0.2, timeout_s)
+    while time.monotonic() < deadline:
+        if not _is_pid_alive(pid):
+            return
+        time.sleep(0.1)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+_MANAGED_PIDS_FILENAME = '.hub_managed_pids.json'
+
+
+class ManagedExperimentProcs:
+    """Subprocess handles (or adopted PIDs from a prior Hub) for a hub-managed local experiment."""
+
+    def __init__(self, pid_file: Optional[Path] = None) -> None:
         self.server_proc: Optional[subprocess.Popen] = None
         self.op_proc: Optional[subprocess.Popen] = None
         self.elo_proc: Optional[subprocess.Popen] = None
+        self.server_pid: Optional[int] = None
+        self.op_pid: Optional[int] = None
+        self.elo_pid: Optional[int] = None
+        self.port: Optional[int] = None
+        self.pid_file: Optional[Path] = pid_file
         self.log_handles: List[Any] = []
 
     def is_server_alive(self) -> bool:
-        return self.server_proc is not None and self.server_proc.poll() is None
+        if self.server_proc is not None and self.server_proc.poll() is None:
+            return True
+        if _pid_matches_markers(self.server_pid, ('minizero_galcon', 'zero-server')):
+            return True
+        if self.port is not None and not _is_port_free(int(self.port)):
+            return True
+        return False
+
+    def save_pids(self, exp_id: str, port: int) -> None:
+        self.port = int(port)
+        if self.server_proc is not None:
+            self.server_pid = int(self.server_proc.pid)
+        if self.op_proc is not None:
+            self.op_pid = int(self.op_proc.pid)
+        if self.elo_proc is not None:
+            self.elo_pid = int(self.elo_proc.pid)
+        if self.pid_file is None:
+            return
+        try:
+            self.pid_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.pid_file.with_suffix('.tmp')
+            payload = {
+                'exp_id': exp_id,
+                'port': self.port,
+                'server_pid': self.server_pid,
+                'op_pid': self.op_pid,
+                'elo_pid': self.elo_pid,
+            }
+            tmp.write_text(json.dumps(payload), encoding='utf-8')
+            os.replace(tmp, self.pid_file)
+        except OSError:
+            pass
+
+    @classmethod
+    def adopt_from_pid_file(cls, pid_file: Path, expected_port: int) -> 'ManagedExperimentProcs':
+        procs = cls(pid_file=pid_file)
+        procs.port = int(expected_port)
+        if pid_file.is_file():
+            try:
+                data = json.loads(pid_file.read_text(encoding='utf-8'))
+                if int(data.get('port') or -1) == int(expected_port):
+                    sp = data.get('server_pid')
+                    op = data.get('op_pid')
+                    ep = data.get('elo_pid')
+                    if sp is not None and _pid_matches_markers(int(sp), ('minizero_galcon', 'zero-server')):
+                        procs.server_pid = int(sp)
+                    if op is not None and _pid_matches_markers(int(op), ('op_gated_worker',)):
+                        procs.op_pid = int(op)
+                    if ep is not None and _pid_matches_markers(int(ep), ('elo_ladder_galcon',)):
+                        procs.elo_pid = int(ep)
+            except Exception:
+                pass
+        return procs
+
+    def detach_all(self) -> None:
+        """Detach Hub handles without terminating running experiment processes."""
+        for fh in self.log_handles:
+            try:
+                fh.close()
+            except OSError:
+                pass
+        self.log_handles.clear()
+        self.server_proc = None
+        self.op_proc = None
+        self.elo_proc = None
 
     def terminate_all(self, timeout_s: float = 10.0) -> None:
         procs = [p for p in (self.elo_proc, self.op_proc, self.server_proc) if p is not None and p.poll() is None]
+        handled_pids = {p.pid for p in procs}
         for p in procs:
             try:
                 os.killpg(p.pid, signal.SIGTERM)
@@ -90,6 +211,17 @@ class ManagedExperimentProcs:
                         p.kill()
                     except OSError:
                         pass
+
+        # Also terminate any adopted PIDs from a prior Hub instance
+        adopted_checks = (
+            (self.elo_pid, ('elo_ladder_galcon',)),
+            (self.op_pid, ('op_gated_worker',)),
+            (self.server_pid, ('minizero_galcon', 'zero-server')),
+        )
+        for pid, markers in adopted_checks:
+            if pid is not None and pid not in handled_pids and _pid_matches_markers(pid, markers):
+                _terminate_pid_group(pid, timeout_s=max(0.5, deadline - time.monotonic()))
+
         for fh in self.log_handles:
             try:
                 fh.close()
@@ -99,6 +231,14 @@ class ManagedExperimentProcs:
         self.server_proc = None
         self.op_proc = None
         self.elo_proc = None
+        self.server_pid = None
+        self.op_pid = None
+        self.elo_pid = None
+        if self.pid_file is not None and self.pid_file.is_file():
+            try:
+                self.pid_file.unlink()
+            except OSError:
+                pass
 
 
 class ExperimentManager:
@@ -126,13 +266,28 @@ class ExperimentManager:
         self._procs: Dict[str, ManagedExperimentProcs] = {}
         self._heavy_cache: Dict[str, bool] = {}
 
-        # Restore previously active/attached experiments on restart
+        # Restore previously active/attached experiments on restart.
+        # For managed experiments, if ZeroServer is still listening on its port (surviving
+        # a zero-downtime Hub restart), hot-reattach the relay and adopt its saved PIDs!
         for exp in self.store.list_experiments():
             if exp['mode'] == 'external' and exp['status'] == 'running':
                 self._ensure_relay_locked(exp)
             elif exp['mode'] == 'managed' and exp['status'] == 'running':
-                # Mark as paused on hub restart unless user explicitly resumes (avoids unexpected relaunches)
-                self.store.update_experiment_fields(exp['exp_id'], status='paused')
+                port = int(exp['port'])
+                pid_file = Path(exp['run_dir']) / _MANAGED_PIDS_FILENAME
+                if not _is_port_free(port):
+                    self._procs[exp['exp_id']] = ManagedExperimentProcs.adopt_from_pid_file(pid_file, port)
+                    if exp.get('cfg_path') and Path(exp['cfg_path']).is_file():
+                        self._heavy_cache[exp['exp_id']] = _detect_heavy_model(Path(exp['cfg_path']))
+                    self._ensure_relay_locked(exp)
+                else:
+                    if pid_file.is_file():
+                        try:
+                            pid_file.unlink()
+                        except OSError:
+                            pass
+                    # Mark as paused on cold boot unless user explicitly resumes (avoids unexpected relaunches)
+                    self.store.update_experiment_fields(exp['exp_id'], status='paused')
 
     def allocate_port(self) -> int:
         with self._lock:
@@ -279,7 +434,7 @@ class ExperimentManager:
             env['PATH'] = f'{py_bin_dir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/wsl/lib'
             env['ZERO_SERVER_CONTINUE'] = '1' if resume else '0'
 
-            procs = ManagedExperimentProcs()
+            procs = ManagedExperimentProcs(pid_file=run_dir / _MANAGED_PIDS_FILENAME)
             if not resume and run_dir.is_dir():
                 # Avoid triggering zero-server.sh's interactive "(R)estart/(C)ontinue" prompt on an empty dir
                 try:
@@ -386,6 +541,7 @@ class ExperimentManager:
                         preexec_fn=lambda: os.nice(12),
                     )
 
+            procs.save_pids(exp_id, port)
             self._procs[exp_id] = procs
             self.store.update_experiment_fields(exp_id, status='running')
             self._ensure_relay_locked(exp)
@@ -532,6 +688,36 @@ class ExperimentManager:
                     },
                 })
         return out
+
+    def wait_relays_ready(self, timeout_s: float = 3.0) -> None:
+        """Wait briefly for reattached running experiment relays to finish initial ZeroServer handshake."""
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while time.monotonic() < deadline:
+            with self._lock:
+                running_relays = [
+                    self._relays.get(exp['exp_id'])
+                    for exp in self.store.list_experiments()
+                    if exp['status'] == 'running'
+                ]
+            active = [r for r in running_relays if r is not None]
+            if not active:
+                return
+            if all(
+                bool(r.snapshot().get('connected')) and r.snapshot().get('model_iter') is not None
+                for r in active
+            ):
+                return
+            time.sleep(0.05)
+
+    def detach_all(self) -> None:
+        """Stop Hub relays cleanly while leaving managed ZeroServer/OP/Elo processes running."""
+        with self._lock:
+            for relay in self._relays.values():
+                relay.stop()
+            self._relays.clear()
+            for procs in self._procs.values():
+                procs.detach_all()
+            self._procs.clear()
 
     def shutdown_all(self) -> None:
         with self._lock:
