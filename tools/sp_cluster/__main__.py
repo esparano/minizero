@@ -184,7 +184,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_hub.add_argument('--galcon-dir', default=DEFAULT_GALCON_DIR)
     p_hub.add_argument('--local-gpu', default='0')
     p_hub.add_argument('--max-ops', type=int, default=2, help='Max simultaneous local GPU OP learners')
-    p_hub.add_argument('--max-local-gpu-workers', type=int, default=2, help='Max local GPU SP workers (serialized via GPU flock)')
+    p_hub.add_argument('--max-local-gpu-workers', type=int, default=4, help='Max local GPU SP workers (serialized via GPU flock)')
     p_hub.add_argument('--pause-local-sp-during-op', action='store_true', help='Coarsely pause local GPU SP workers during OP (unneeded when GPU flock is active)')
     p_hub.add_argument('--default-wave-s', type=float, default=600.0, help='Fallback estimated SP wave duration in seconds before first wave is measured')
     p_hub.add_argument('--wave-commit-fraction', type=float, default=0.30, help='Never preempt a wave past this fraction of its expected duration (default 0.30)')

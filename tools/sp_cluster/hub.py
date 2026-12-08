@@ -240,7 +240,7 @@ class ClusterHub:
         python_bin: str = DEFAULT_PYTHON,
         local_gpu: str = '0',
         max_concurrent_ops: int = 2,
-        max_local_gpu_workers: int = 2,
+        max_local_gpu_workers: int = 4,
         pause_local_sp_during_op: bool = False,
         max_vms: int = 4,
         target_vms: int = 0,
@@ -829,7 +829,11 @@ class ClusterHub:
             'local_gpu': _sample_local_gpu(),
             'local_cpu': _sample_local_cpu(),
             'local_cpu_pool': self.local_cpu_pool_snapshot(),
-            'op_arbiter': {**self.op_arbiter.snapshot(), 'pause_local_sp_during_op': self._pause_local_sp_during_op},
+            'op_arbiter': {
+                **self.op_arbiter.snapshot(),
+                'pause_local_sp_during_op': self._pause_local_sp_during_op,
+                'max_local_gpu_workers': self._max_local_gpu_workers,
+            },
             'op_throttle': _read_op_throttle(),
             'fleet': self.fleet.snapshot(),
             'workers': workers_list,
@@ -998,9 +1002,16 @@ def create_app(hub: ClusterHub) -> Flask:
         if 'pause_local_sp_during_op' in data:
             hub._pause_local_sp_during_op = bool(data['pause_local_sp_during_op'])
             hub.store.set_setting('pause_local_sp_during_op', hub._pause_local_sp_during_op)
+        if 'max_local_gpu_workers' in data:
+            hub._max_local_gpu_workers = max(1, min(8, int(data['max_local_gpu_workers'])))
+            hub.store.set_setting('max_local_gpu_workers', hub._max_local_gpu_workers)
         return jsonify({
             'ok': True,
-            'op_arbiter': {**hub.op_arbiter.snapshot(), 'pause_local_sp_during_op': hub._pause_local_sp_during_op},
+            'op_arbiter': {
+                **hub.op_arbiter.snapshot(),
+                'pause_local_sp_during_op': hub._pause_local_sp_during_op,
+                'max_local_gpu_workers': hub._max_local_gpu_workers,
+            },
         })
 
     @app.route('/api/op_throttle', methods=['GET', 'POST'])
