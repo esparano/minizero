@@ -455,3 +455,68 @@ def test_ms_sparse_init_root_k_and_lean_sgf(tmp_path: Path):
     assert len(p_blocks) > 0
     max_p_entries = max(pb.count(",") + 1 for pb in p_blocks)
     assert max_p_entries <= 8, f"Expected lean SGF P[] <= 8 entries, got {max_p_entries}"
+
+
+def test_ms_pcr_ps0_masking_and_e2e(tmp_path: Path):
+    """Verify KataGo PCR + Multiselect: PS[0] plies omit P[] and are masked cleanly from tgt/sel/pct losses."""
+    import re
+
+    cfg_path = tmp_path / "ms_pcr_smoke.cfg"
+    cfg_path.write_text(
+        (ROOT / "cfg" / "galcon_20p_etf_4l80_sim025_aux_ms_explore_pcr.cfg").read_text()
+        + "\n"
+        + "\n".join([
+            "nn_num_blocks=2",
+            "nn_num_hidden_channels=32",
+            "nn_num_value_hidden_channels=32",
+            "nn_policy_head_embed_dim=32",
+            "nn_pct_head_hidden_dim=32",
+            "nn_multiselect_hidden_dim=32",
+            "nn_use_bf16=false",
+            "learner_torch_compile=",
+            "actor_pcr_full_search_prob=0.35",
+            "actor_pcr_fast_simulations=4",
+            "actor_pcr_full_simulations=12",
+            "zero_num_games_per_iteration=4",
+            "zero_replay_buffer=4",
+            "zero_server_overlap_sp_op=false",
+            "learner_training_step=6",
+            "learner_training_display_step=3",
+            "learner_batch_size=32",
+            "learner_num_thread=2",
+            "env_galcon_num_planets=6",
+            "env_galcon_grid_max_x=100.0",
+            "env_galcon_grid_max_y=100.0",
+            "env_galcon_max_episode_steps=40",
+            "env_galcon_neutral_max_cost=15.0",
+        ])
+        + "\n"
+    )
+    run_dir = tmp_path / f"pytest_ms_pcr_{os.getpid()}"
+    env_vars = os.environ.copy()
+    env_vars["SP_BATCH"] = "8"
+    env_vars["SP_THREADS"] = "2"
+    env_vars["ENABLE_ELO"] = "0"
+    res = subprocess.run(
+        ["bash", str(ROOT / "scripts" / "train-galcon.sh"), str(run_dir), "1", str(cfg_path), "cpu", "19875"],
+        cwd=str(ROOT),
+        env=env_vars,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert res.returncode == 0, f"train-galcon.sh failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+
+    sgf_txt = (run_dir / "sgf" / "1.sgf").read_text()
+    ps0_cnt = sgf_txt.count("PS[0]")
+    p_blocks = re.findall(r"P\[([^\]]+)\]", sgf_txt)
+    assert ps0_cnt > 0, "Expected PS[0] fast-search plies in PCR multiselect SGF"
+    assert len(p_blocks) > 0, "Expected full-search P[] blocks in PCR multiselect SGF"
+    assert max(pb.count(",") + 1 for pb in p_blocks) <= 8
+
+    op_log = (run_dir / "op.log").read_text()
+    for metric in ("pcr_full_search_rate:", "loss_ms_tgt:", "loss_ms_sel:", "loss_ms_pct:", "ms_sel_accuracy:"):
+        assert metric in op_log, f"Missing {metric} in op.log:\n{op_log[-2000:]}"
+    m_rate = re.findall(r"pcr_full_search_rate:\s*([0-9.]+)", op_log)
+    assert m_rate and 0.05 < float(m_rate[-1]) < 0.85, f"Unexpected pcr_full_search_rate: {m_rate}"
+    assert "NaN-Guard" not in op_log

@@ -64,6 +64,11 @@ protected:
     virtual Environment getEnvironmentTransition(const std::vector<MCTSNode*>& node_path);
 
     bool enable_resign_;
+    bool is_full_search_ = true;
+    int current_num_simulation_ = 0;
+    int current_sampled_action_size_ = 0;
+    int current_gumbel_sample_size_ = 0;
+    bool current_use_root_noise_ = true;
     bool has_staged_sim_action_;
     Action staged_sim_action_;
     std::vector<std::pair<std::string, std::string>> staged_sim_action_info_;

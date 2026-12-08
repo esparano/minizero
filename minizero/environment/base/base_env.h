@@ -486,6 +486,10 @@ public:
     {
         std::vector<float> policy(getPolicySize(), 0.0f);
         if (pos < static_cast<int>(action_pairs_.size())) {
+            const auto ps_it = action_pairs_[pos].second.find("PS");
+            if (ps_it != action_pairs_[pos].second.end() && ps_it->second == "0") {
+                return policy;
+            }
             const std::string policy_distribution = action_pairs_[pos].second["P"];
             if (policy_distribution.empty()) {
                 policy[getRotateAction(action_pairs_[pos].first.getActionID(), rotation)] = 1.0f;

@@ -41,6 +41,13 @@ bool actor_multiselect_greedy_first_draw = true;
 bool actor_multiselect_flip_on_collision = false;
 float actor_multiselect_mask_prior_weight = 0.35f;
 float actor_multiselect_pct_prior_weight = 0.35f;
+bool actor_use_playout_cap_randomization = false;
+float actor_pcr_full_search_prob = 0.25f;
+int actor_pcr_fast_simulations = 24;
+int actor_pcr_full_simulations = 128;
+int actor_pcr_full_sampled_action_size = 0;
+int actor_pcr_full_gumbel_sample_size = 0;
+bool actor_pcr_fast_root_noise = false;
 float actor_resign_threshold = -0.9f;
 
 // zero parameters
@@ -189,6 +196,13 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("actor_multiselect_flip_on_collision", actor_multiselect_flip_on_collision, "true to toggle one borderline legal entity when a repeat root draw collides with an already-sampled mask for the same target", "Actor");
     cl.addParameter("actor_multiselect_mask_prior_weight", actor_multiselect_mask_prior_weight, "weight on length-normalized Bernoulli mask log-prob in Gumbel multiselect prior", "Actor");
     cl.addParameter("actor_multiselect_pct_prior_weight", actor_multiselect_pct_prior_weight, "weight on send-percentage log-prob in Gumbel multiselect prior", "Actor");
+    cl.addParameter("actor_use_playout_cap_randomization", actor_use_playout_cap_randomization, "true for KataGo playout cap randomization (alternates deep full-search plies with fast value-only plies when exploration noise is enabled)", "Actor");
+    cl.addParameter("actor_pcr_full_search_prob", actor_pcr_full_search_prob, "probability of running a full-search ply (which trains policy + pct + value + aux) under playout cap randomization", "Actor");
+    cl.addParameter("actor_pcr_fast_simulations", actor_pcr_fast_simulations, "MCTS simulation count on fast (value/aux-only, policy-masked) plies under playout cap randomization", "Actor");
+    cl.addParameter("actor_pcr_full_simulations", actor_pcr_full_simulations, "MCTS simulation count on full-search plies under playout cap randomization (0 uses actor_num_simulation)", "Actor");
+    cl.addParameter("actor_pcr_full_sampled_action_size", actor_pcr_full_sampled_action_size, "optional override for sampled action count K on full-search plies (0 uses actor_sampled_action_size)", "Actor");
+    cl.addParameter("actor_pcr_full_gumbel_sample_size", actor_pcr_full_gumbel_sample_size, "optional override for Gumbel sample size m on full-search plies (0 uses actor_gumbel_sample_size)", "Actor");
+    cl.addParameter("actor_pcr_fast_root_noise", actor_pcr_fast_root_noise, "true to keep root exploration noise and root proposal temp on fast plies (false = KataGo default, cleaner value rollouts)", "Actor");
     cl.addParameter("actor_resign_threshold", actor_resign_threshold, "the threshold determining when to resign in the actor", "Actor");                                       // ref: AG, Sec. Methods
 
     // zero parameters

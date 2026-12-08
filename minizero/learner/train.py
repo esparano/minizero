@@ -726,13 +726,20 @@ class Model:
 
 
 def calculate_loss(network_output, label_policy, label_value, label_reward, loss_scale):
-    # policy
+    # policy (mask out PCR fast-search plies whose label_policy is all zeros; normalize by valid count)
+    policy_mask = (label_policy.sum(dim=1) > 1e-6).to(dtype=loss_scale.dtype)
+    valid_policy_count = policy_mask.sum().clamp_min(1.0)
     if py.use_gumbel():
-        loss_policy = (nn.functional.kl_div(nn.functional.log_softmax(network_output["policy_logit"], dim=1), label_policy, reduction='none').sum(dim=1) * loss_scale).mean()
+        per_sample_policy = nn.functional.kl_div(
+            nn.functional.log_softmax(network_output["policy_logit"], dim=1),
+            label_policy,
+            reduction='none',
+        ).sum(dim=1)
     else:
-        loss_policy = -((label_policy * nn.functional.log_softmax(network_output["policy_logit"], dim=1)).sum(dim=1) * loss_scale).mean()
+        per_sample_policy = -(label_policy * nn.functional.log_softmax(network_output["policy_logit"], dim=1)).sum(dim=1)
+    loss_policy = (per_sample_policy * loss_scale * policy_mask).sum() / valid_policy_count
 
-    # value
+    # value (trains on 100% of plies, both full-search and fast-search)
     if py.get_nn_discrete_value_size() == 1:
         loss_value = (nn.functional.mse_loss(network_output["value"], label_value, reduction='none').squeeze(1) * loss_scale).mean()
     else:
@@ -775,9 +782,11 @@ def materialize_training_info(training_info):
 
 def calculate_accuracy(output, label, batch_size):
     with torch.no_grad():
+        valid = label.detach().sum(dim=1) > 1e-6
+        denom = valid.to(dtype=torch.float64).sum().clamp_min(1.0)
         max_output = output.detach().argmax(dim=1)
         max_label = label.detach().argmax(dim=1)
-        return (max_output == max_label).to(dtype=torch.float64).sum() / float(batch_size)
+        return ((max_output == max_label) & valid).to(dtype=torch.float64).sum() / denom
 
 
 def calculate_policy_and_value_diagnostics(network_output, label_policy, label_value, is_scalar_value):
@@ -787,14 +796,16 @@ def calculate_policy_and_value_diagnostics(network_output, label_policy, label_v
         policy_entropy = -(probs * log_probs).sum(dim=1).mean()
 
         target_p = label_policy.detach().clamp_min(0.0)
+        valid_f = (target_p.sum(dim=1) > 1e-6).to(dtype=target_p.dtype)
+        valid_denom = valid_f.sum().clamp_min(1.0)
         safe_target_log_p = torch.where(
             target_p > 0,
             torch.log(target_p.clamp_min(1e-12)),
             torch.zeros_like(target_p),
         )
-        target_policy_entropy = -(target_p * safe_target_log_p).sum(dim=1).mean()
+        target_policy_entropy = (-(target_p * safe_target_log_p).sum(dim=1) * valid_f).sum() / valid_denom
         policy_action0_prob = probs[:, 0].mean()
-        target_action0_prob = target_p[:, 0].mean()
+        target_action0_prob = (target_p[:, 0] * valid_f).sum() / valid_denom
 
         result = {
             "policy_entropy": policy_entropy.float(),
@@ -802,13 +813,15 @@ def calculate_policy_and_value_diagnostics(network_output, label_policy, label_v
             "policy_action0_prob": policy_action0_prob.float(),
             "target_action0_prob": target_action0_prob.float(),
         }
+        if hasattr(py, "use_playout_cap_randomization") and py.use_playout_cap_randomization():
+            result["pcr_full_search_rate"] = valid_f.mean().float()
         if is_scalar_value and "value" in network_output:
             result["predicted_values"] = network_output["value"].detach().float().mean()
             result["target_value"] = label_value.detach().float().mean()
     return result
 
 
-def calculate_pct_loss_and_diagnostics(base_net, pct_feat, pct_batch, loss_scale, num_cells):
+def calculate_pct_loss_and_diagnostics(base_net, pct_feat, pct_batch, loss_scale, num_cells, policy_mask=None):
     pct_pair_idx, pct_pair_weight, pct_target = pct_batch
     src_idx = torch.div(pct_pair_idx, num_cells, rounding_mode="floor")
     dst_idx = pct_pair_idx % num_cells
@@ -818,7 +831,11 @@ def calculate_pct_loss_and_diagnostics(base_net, pct_feat, pct_batch, loss_scale
         per_pair = nn.functional.kl_div(pct_log_probs, pct_target, reduction="none").sum(dim=-1)
     else:
         per_pair = -(pct_target * pct_log_probs).sum(dim=-1)
-    loss_pct = ((per_pair * pct_pair_weight).sum(dim=-1) * loss_scale).mean()
+    if policy_mask is None:
+        loss_pct = ((per_pair * pct_pair_weight).sum(dim=-1) * loss_scale).mean()
+    else:
+        pm = policy_mask.to(dtype=loss_scale.dtype)
+        loss_pct = ((per_pair * pct_pair_weight).sum(dim=-1) * loss_scale * pm).sum() / pm.sum().clamp_min(1.0)
 
     with torch.no_grad():
         w = pct_pair_weight.detach()
@@ -848,7 +865,7 @@ def calculate_pct_loss_and_diagnostics(base_net, pct_feat, pct_batch, loss_scale
     }
 
 
-def calculate_ms_loss_and_diagnostics(base_net, ms_feat, ms_batch, loss_scale):
+def calculate_ms_loss_and_diagnostics(base_net, ms_feat, ms_batch, loss_scale, policy_mask=None):
     (
         ms_cand_tgt,
         ms_cand_pct,
@@ -867,7 +884,6 @@ def calculate_ms_loss_and_diagnostics(base_net, ms_feat, ms_batch, loss_scale):
     bce = nn.functional.binary_cross_entropy_with_logits(sel_logits, sel_target, reduction="none")
     legal_cnt = sel_legal.sum(dim=-1).clamp_min(1.0)
     per_cand_sel = (bce * sel_legal).sum(dim=-1) / legal_cnt
-    loss_ms_sel = ((per_cand_sel * ms_cand_weight).sum(dim=-1) * loss_scale).mean()
 
     pct_logits = base_net.score_multiselect_pct(ms_feat, ms_cand_tgt, pmask_bits)  # (B, K, num_pcts)
     num_pcts = pct_logits.shape[-1]
@@ -875,7 +891,15 @@ def calculate_ms_loss_and_diagnostics(base_net, ms_feat, ms_batch, loss_scale):
     tgt_pct_idx = ms_cand_pct.to(torch.long).clamp(0, num_pcts - 1)
     ce_pct = -torch.gather(pct_log_probs, -1, tgt_pct_idx.unsqueeze(-1)).squeeze(-1)
     pct_w = ms_cand_weight * has_planet_send
-    loss_ms_pct = ((ce_pct * pct_w).sum(dim=-1) * loss_scale).mean()
+
+    if policy_mask is None:
+        loss_ms_sel = ((per_cand_sel * ms_cand_weight).sum(dim=-1) * loss_scale).mean()
+        loss_ms_pct = ((ce_pct * pct_w).sum(dim=-1) * loss_scale).mean()
+    else:
+        pm = policy_mask.to(dtype=loss_scale.dtype)
+        pm_denom = pm.sum().clamp_min(1.0)
+        loss_ms_sel = ((per_cand_sel * ms_cand_weight).sum(dim=-1) * loss_scale * pm).sum() / pm_denom
+        loss_ms_pct = ((ce_pct * pct_w).sum(dim=-1) * loss_scale * pm).sum() / pm_denom
 
     with torch.no_grad():
         w = ms_cand_weight.detach()
@@ -992,9 +1016,10 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
                         fn_fwd = model.network if model.nan_guard_disable_compile else model.train_forward
                         network_output = fn_fwd(features)
                 loss_policy_pair, loss_value, _ = calculate_loss(network_output, label_policy[:, 0], label_value[:, 0], None, loss_scale)
+                policy_mask = (label_policy[:, 0].sum(dim=1) > 1e-6).to(dtype=loss_scale.dtype)
                 if ms_batch is not None and "ms_feat" in network_output:
                     loss_ms_sel, loss_ms_pct, ms_diag = calculate_ms_loss_and_diagnostics(
-                        base_net, network_output["ms_feat"], ms_batch, loss_scale
+                        base_net, network_output["ms_feat"], ms_batch, loss_scale, policy_mask=policy_mask
                     )
                     ms_sel_scale = float(py.get_multiselect_sel_loss_scale()) if hasattr(py, "get_multiselect_sel_loss_scale") else 1.0
                     ms_pct_scale = float(py.get_multiselect_pct_loss_scale()) if hasattr(py, "get_multiselect_pct_loss_scale") else 0.5
@@ -1005,7 +1030,7 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
                         step_metrics[mk] = mv
                 elif pct_batch is not None and "pct_feat" in network_output:
                     loss_policy_pct, pct_diag = calculate_pct_loss_and_diagnostics(
-                        base_net, network_output["pct_feat"], pct_batch, loss_scale, num_cells
+                        base_net, network_output["pct_feat"], pct_batch, loss_scale, num_cells, policy_mask=policy_mask
                     )
                     loss_policy = loss_policy_pair + loss_policy_pct
                     step_metrics['loss_policy_pair'] = loss_policy_pair

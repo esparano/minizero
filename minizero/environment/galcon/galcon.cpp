@@ -3176,6 +3176,8 @@ void GalconEnvLoader::getSparseMultiselectPolicy(const int pos, std::vector<Mult
 {
     out_entries.clear();
     if (pos >= static_cast<int>(action_pairs_.size())) { return; }
+    const auto ps_it = action_pairs_[pos].second.find("PS");
+    if (ps_it != action_pairs_[pos].second.end() && ps_it->second == "0") { return; }
     const auto it = action_pairs_[pos].second.find("P");
     const std::string policy_distribution = (it != action_pairs_[pos].second.end()) ? it->second : "";
     if (policy_distribution.empty()) {
@@ -3210,6 +3212,8 @@ void GalconEnvLoader::getSparsePolicy(const int pos, utils::Rotation rotation, s
 {
     out_entries.clear();
     if (pos >= static_cast<int>(action_pairs_.size())) { return; }
+    const auto ps_it = action_pairs_[pos].second.find("PS");
+    if (ps_it != action_pairs_[pos].second.end() && ps_it->second == "0") { return; }
     const auto it = action_pairs_[pos].second.find("P");
     const std::string policy_distribution = (it != action_pairs_[pos].second.end()) ? it->second : "";
     if (policy_distribution.empty()) {

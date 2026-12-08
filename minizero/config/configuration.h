@@ -43,6 +43,13 @@ extern bool actor_multiselect_greedy_first_draw;
 extern bool actor_multiselect_flip_on_collision;
 extern float actor_multiselect_mask_prior_weight;
 extern float actor_multiselect_pct_prior_weight;
+extern bool actor_use_playout_cap_randomization;
+extern float actor_pcr_full_search_prob;
+extern int actor_pcr_fast_simulations;
+extern int actor_pcr_full_simulations;
+extern int actor_pcr_full_sampled_action_size;
+extern int actor_pcr_full_gumbel_sample_size;
+extern bool actor_pcr_fast_root_noise;
 extern float actor_resign_threshold;
 
 // zero parameters

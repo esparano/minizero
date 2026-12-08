@@ -79,6 +79,8 @@ std::string MCTSNode::toString() const
 void MCTS::reset()
 {
     Tree::reset();
+    max_simulation_ = config::actor_num_simulation;
+    gumbel_sample_size_ = config::actor_gumbel_sample_size;
     tree_hidden_state_data_.reset();
     tree_value_bound_.clear();
     tree_opp_candidates_.clear();

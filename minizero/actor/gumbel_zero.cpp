@@ -33,8 +33,9 @@ std::string GumbelZero::getMCTSPolicy(const std::shared_ptr<MCTS>& mcts) const
         }
     }
     value_pi = (mcts->getRootNode()->getChild(0)->getAction().getPlayer() == env::charToPlayer(config::actor_mcts_value_flipping_player) ? -value_pi : value_pi);
+    const int max_sim = std::max(1, mcts->getMaxSimulation());
     float non_visited_node_value = (pi_sum > 0.0f)
-                                       ? 1.0f / (1 + config::actor_num_simulation) * (value_pi + (config::actor_num_simulation / pi_sum) * q_sum)
+                                       ? 1.0f / (1 + max_sim) * (value_pi + (max_sim / pi_sum) * q_sum)
                                        : value_pi;
 
     // calculate completed Q-values
@@ -57,7 +58,7 @@ std::string GumbelZero::getMCTSPolicy(const std::shared_ptr<MCTS>& mcts) const
         std::sort(new_logits.begin(), new_logits.end(), [](const auto& a, const auto& b) {
             return a.second > b.second;
         });
-        const size_t max_entries = static_cast<size_t>(std::max(8, config::actor_gumbel_sample_size));
+        const size_t max_entries = static_cast<size_t>(std::max(8, mcts->getGumbelSampleSize()));
         if (new_logits.size() > max_entries) { new_logits.resize(max_entries); }
 
         std::ostringstream oss;
@@ -130,14 +131,16 @@ std::vector<MCTSNode*> GumbelZero::selection(const std::shared_ptr<MCTS>& mcts)
 
 void GumbelZero::sequentialHalving(const std::shared_ptr<MCTS>& mcts)
 {
+    const int max_sim = std::max(1, mcts->getMaxSimulation());
+    const int gumbel_m = std::max(1, mcts->getGumbelSampleSize());
     if (mcts->getNumSimulation() == 1) {
         // collect candidates
         candidates_.clear();
         for (int i = 0; i < mcts->getRootNode()->getNumChildren(); ++i) { candidates_.push_back(mcts->getRootNode()->getChild(i)); }
         sort(candidates_.begin(), candidates_.end(), [](const MCTSNode* lhs, const MCTSNode* rhs) { return lhs->getPolicyLogit() > rhs->getPolicyLogit(); });
-        if (static_cast<int>(candidates_.size()) > config::actor_gumbel_sample_size) { candidates_.resize(config::actor_gumbel_sample_size); }
-        sample_size_ = std::max(1, config::actor_gumbel_sample_size);
-        simulation_budget_ = std::max(1.0, std::floor(config::actor_num_simulation / (std::log2(std::max(2, config::actor_gumbel_sample_size)) * sample_size_)));
+        if (static_cast<int>(candidates_.size()) > gumbel_m) { candidates_.resize(gumbel_m); }
+        sample_size_ = gumbel_m;
+        simulation_budget_ = std::max(1.0, std::floor(max_sim / (std::log2(std::max(2, gumbel_m)) * sample_size_)));
     } else {
         bool all_candidates_reach_budget = true;
         for (auto node : candidates_) {
@@ -147,7 +150,7 @@ void GumbelZero::sequentialHalving(const std::shared_ptr<MCTS>& mcts)
         }
 
         if (all_candidates_reach_budget) {
-            int next_budget = std::floor(config::actor_num_simulation / (std::log2(std::max(2, config::actor_gumbel_sample_size)) * sample_size_ / 2));
+            int next_budget = std::floor(max_sim / (std::log2(std::max(2, gumbel_m)) * sample_size_ / 2));
             if (next_budget > 0 && sample_size_ > 2) {
                 sample_size_ /= 2;
                 assert(sample_size_ > 0);

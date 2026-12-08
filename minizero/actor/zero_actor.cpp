@@ -78,6 +78,29 @@ void ZeroActor::resetSearch()
 {
     BaseActor::resetSearch();
     mcts_search_data_.clear();
+    const bool pcr_active = config::actor_use_playout_cap_randomization &&
+                            (config::actor_use_gumbel_noise || config::actor_use_dirichlet_noise);
+    if (pcr_active) {
+        is_full_search_ = (utils::Random::randReal() < config::actor_pcr_full_search_prob);
+        const int full_sims = (config::actor_pcr_full_simulations > 0) ? config::actor_pcr_full_simulations : config::actor_num_simulation;
+        const int fast_sims = std::max(1, config::actor_pcr_fast_simulations);
+        current_num_simulation_ = is_full_search_ ? full_sims : fast_sims;
+        current_sampled_action_size_ = (is_full_search_ && config::actor_pcr_full_sampled_action_size > 0)
+                                           ? config::actor_pcr_full_sampled_action_size
+                                           : config::actor_sampled_action_size;
+        current_gumbel_sample_size_ = (is_full_search_ && config::actor_pcr_full_gumbel_sample_size > 0)
+                                          ? config::actor_pcr_full_gumbel_sample_size
+                                          : config::actor_gumbel_sample_size;
+        current_use_root_noise_ = is_full_search_ || config::actor_pcr_fast_root_noise;
+    } else {
+        is_full_search_ = true;
+        current_num_simulation_ = config::actor_num_simulation;
+        current_sampled_action_size_ = config::actor_sampled_action_size;
+        current_gumbel_sample_size_ = config::actor_gumbel_sample_size;
+        current_use_root_noise_ = true;
+    }
+    getMCTS()->setMaxSimulation(current_num_simulation_);
+    getMCTS()->setGumbelSampleSize(current_gumbel_sample_size_);
     getMCTS()->setRewardDiscount(env_.getRewardDiscount());
     getMCTS()->getRootNode()->setAction(Action(-1, env::getPreviousPlayer(env_.getTurn(), env_.getNumPlayer())));
 }
@@ -177,7 +200,16 @@ void ZeroActor::setNetwork(const std::shared_ptr<network::Network>& network)
 std::vector<std::pair<std::string, std::string>> ZeroActor::getActionInfo() const
 {
     // ignore recording mcts action info if there is no search
-    if (getMCTS()->getRootNode()->getCount() > 0) { return BaseActor::getActionInfo(); }
+    if (getMCTS()->getRootNode()->getCount() > 0) {
+        if (!is_full_search_) {
+            std::vector<std::pair<std::string, std::string>> action_info;
+            action_info.push_back({"V", getMCTSValue()});
+            action_info.push_back({"R", getEnvReward()});
+            action_info.push_back({"PS", "0"});
+            return action_info;
+        }
+        return BaseActor::getActionInfo();
+    }
     return {};
 }
 
@@ -192,7 +224,7 @@ void ZeroActor::step()
 {
     assert(alphazero_network_ || muzero_network_);
     int num_simulation = getMCTS()->getNumSimulation();
-    int num_simulation_left = config::actor_num_simulation + 1 - num_simulation;
+    int num_simulation_left = std::max(1, getMCTS()->getMaxSimulation() + 1 - num_simulation);
     int batch_size = std::min(config::actor_mcts_think_batch_size,
                               (alphazero_network_ || num_simulation > 0) ? num_simulation_left : 1 /* initial inference for root node */);
     assert(batch_size > 0);
@@ -268,6 +300,7 @@ MCTSNode* ZeroActor::decideActionNode()
 void ZeroActor::addNoiseToNodeChildren(MCTSNode* node)
 {
     assert(node && node->getNumChildren() > 0);
+    if (!current_use_root_noise_) { return; }
     if (config::actor_use_dirichlet_noise) {
         const float epsilon = config::actor_dirichlet_noise_epsilon;
         std::vector<float> dirichlet_noise = utils::Random::randDirichlet(config::actor_dirichlet_noise_alpha, node->getNumChildren());
@@ -296,10 +329,11 @@ std::vector<MCTS::ActionCandidate> ZeroActor::sampleActionCandidates(network::Fl
         return candidate_actions ? (*candidate_actions)[idx] : Action(static_cast<int>(idx), fallback_turn);
     };
 
-    // Apply root proposal temperature only when exploration noise is enabled (eval stays at tau=1.0)
-    const bool explore_root = is_root && (config::actor_use_gumbel_noise || config::actor_use_dirichlet_noise);
+    // Apply root proposal temperature only when exploration noise is enabled (eval & noise-free PCR fast plies stay at tau=1.0)
+    const bool explore_root = is_root && current_use_root_noise_ && (config::actor_use_gumbel_noise || config::actor_use_dirichlet_noise);
     const bool use_root_temp = explore_root && config::actor_sampled_root_temperature > 0.0f && std::abs(config::actor_sampled_root_temperature - 1.0f) > 1e-6f;
-    const int num_samples = std::max(1, (explore_root && config::actor_sampled_root_action_size > 0) ? config::actor_sampled_root_action_size : config::actor_sampled_action_size);
+    const int base_samples = (current_sampled_action_size_ > 0) ? current_sampled_action_size_ : config::actor_sampled_action_size;
+    const int num_samples = std::max(1, (explore_root && config::actor_sampled_root_action_size > 0) ? std::max(base_samples, config::actor_sampled_root_action_size) : base_samples);
     std::vector<MCTS::ActionCandidate> action_candidates;
 
     // Fast path for unmasked interior MuZero nodes with replacement: reuse precomputed softmax pi directly
@@ -473,7 +507,7 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
             pi_tgt[i] = std::exp(log_pi_tgt[i]);
         }
 
-        const bool use_root_temp = is_root && (config::actor_use_gumbel_noise || config::actor_use_dirichlet_noise) && config::actor_sampled_root_temperature > 0.0f && std::abs(config::actor_sampled_root_temperature - 1.0f) > 1e-6f;
+        const bool use_root_temp = is_root && current_use_root_noise_ && (config::actor_use_gumbel_noise || config::actor_use_dirichlet_noise) && config::actor_sampled_root_temperature > 0.0f && std::abs(config::actor_sampled_root_temperature - 1.0f) > 1e-6f;
         const double inv_temp = use_root_temp ? (1.0 / static_cast<double>(config::actor_sampled_root_temperature)) : 1.0;
 
         std::vector<float> log_beta_tgt_storage;
@@ -712,8 +746,9 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
             return out;
         }
 
-        const bool explore_root = is_root && (config::actor_use_gumbel_noise || config::actor_use_dirichlet_noise);
-        const int num_samples = std::max(1, (explore_root && config::actor_sampled_root_action_size > 0) ? config::actor_sampled_root_action_size : config::actor_sampled_action_size);
+        const bool explore_root = is_root && current_use_root_noise_ && (config::actor_use_gumbel_noise || config::actor_use_dirichlet_noise);
+        const int base_samples = (current_sampled_action_size_ > 0) ? current_sampled_action_size_ : config::actor_sampled_action_size;
+        const int num_samples = std::max(1, (explore_root && config::actor_sampled_root_action_size > 0) ? std::max(base_samples, config::actor_sampled_root_action_size) : base_samples);
         const double inv_mask_temp = explore_root ? inv_mask_temp_cfg : 1.0;
         const bool greedy_first = config::actor_multiselect_greedy_first_draw || !explore_root;
         const bool flip_on_collision = explore_root && config::actor_multiselect_flip_on_collision;
@@ -946,7 +981,7 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
             pi_pair[i] = std::exp(log_pi_pair[i]);
         }
 
-        const bool use_root_temp = is_root && (config::actor_use_gumbel_noise || config::actor_use_dirichlet_noise) && config::actor_sampled_root_temperature > 0.0f && std::abs(config::actor_sampled_root_temperature - 1.0f) > 1e-6f;
+        const bool use_root_temp = is_root && current_use_root_noise_ && (config::actor_use_gumbel_noise || config::actor_use_dirichlet_noise) && config::actor_sampled_root_temperature > 0.0f && std::abs(config::actor_sampled_root_temperature - 1.0f) > 1e-6f;
         const double inv_temp = use_root_temp ? (1.0 / static_cast<double>(config::actor_sampled_root_temperature)) : 1.0;
 
         std::vector<float> log_beta_pair_storage;
@@ -1027,8 +1062,9 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
 
         // Fast two-stage i.i.d. sampling with replacement + exact chain-rule IS correction.
         if (config::actor_use_sampled_actions && config::actor_sampled_with_replacement) {
-            const bool explore_root = is_root && (config::actor_use_gumbel_noise || config::actor_use_dirichlet_noise);
-            const int num_samples = std::max(1, (explore_root && config::actor_sampled_root_action_size > 0) ? config::actor_sampled_root_action_size : config::actor_sampled_action_size);
+            const bool explore_root = is_root && current_use_root_noise_ && (config::actor_use_gumbel_noise || config::actor_use_dirichlet_noise);
+            const int base_samples = (current_sampled_action_size_ > 0) ? current_sampled_action_size_ : config::actor_sampled_action_size;
+            const int num_samples = std::max(1, (explore_root && config::actor_sampled_root_action_size > 0) ? std::max(base_samples, config::actor_sampled_root_action_size) : base_samples);
             std::discrete_distribution<size_t> pair_dist(beta_pair.begin(), beta_pair.end());
 
             struct DrawnAction {
