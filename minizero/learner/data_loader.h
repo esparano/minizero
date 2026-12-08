@@ -33,7 +33,16 @@ public:
           pct_target_(nullptr),
           pct_max_pairs_(0),
           aux_own_(nullptr),
-          aux_prod_share_(nullptr) {}
+          aux_prod_share_(nullptr),
+          ms_cand_tgt_(nullptr),
+          ms_cand_pct_(nullptr),
+          ms_cand_pmask_(nullptr),
+          ms_cand_fmask_(nullptr),
+          ms_cand_weight_(nullptr),
+          ms_legal_pmask_(nullptr),
+          ms_legal_fmask_(nullptr),
+          ms_fleet_tgt_(nullptr),
+          ms_max_cands_(0) {}
     virtual ~BatchDataPtr() = default;
 
     float* features_;
@@ -49,6 +58,15 @@ public:
     int pct_max_pairs_;
     int8_t* aux_own_;
     float* aux_prod_share_;
+    int32_t* ms_cand_tgt_;
+    int32_t* ms_cand_pct_;
+    uint64_t* ms_cand_pmask_;
+    uint64_t* ms_cand_fmask_;
+    float* ms_cand_weight_;
+    uint64_t* ms_legal_pmask_;
+    uint64_t* ms_legal_fmask_;
+    int32_t* ms_fleet_tgt_;
+    int ms_max_cands_;
 };
 
 class ReplayBuffer {

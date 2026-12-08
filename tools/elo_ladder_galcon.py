@@ -281,38 +281,52 @@ def _play_single_game(
             if p1_kind == "console":
                 if tick_idx % p1_stride == 0:
                     tok1 = p1_obj.reg_genmove_token(1)
-                    p1_act_id = token_to_action_id(tok1, spec) if p1_obj.sim_spec.obs_mode == spec.obs_mode else None
+                    if tok1 and tok1[:2].upper() == "MS":
+                        p1_act_id = None
+                    else:
+                        p1_act_id = token_to_action_id(tok1, spec) if p1_obj.sim_spec.obs_mode == spec.obs_mode else None
                     p1_tokens = [] if (not tok1 or tok1.upper() == "PASS" or tok1 == "0") else [tok1]
                 else:
                     p1_act_id = 0
                     p1_tokens = []
             elif p1_kind == "policy":
                 env.set_turn(1)
-                p1_act_id = p1_obj.pick_action(env)
-                p1_tokens = [] if p1_act_id <= 0 else [action_id_to_token(p1_act_id, spec)]
+                tok1 = p1_obj.pick_token(env, spec)
+                p1_act_id = None if (tok1 and tok1[:2].upper() == "MS") else token_to_action_id(tok1, spec)
+                p1_tokens = [] if (not tok1 or tok1.upper() == "PASS" or tok1 == "0") else [tok1]
             else:
                 p1_tokens = _bot_pick_native_tokens(p1_obj, p1_name, env, 1, rng, sim_spec=spec)
 
             if p2_kind == "console":
                 if tick_idx % p2_stride == 0:
                     tok2 = p2_obj.reg_genmove_token(2)
-                    p2_act_id = token_to_action_id(tok2, spec) if p2_obj.sim_spec.obs_mode == spec.obs_mode else None
+                    if tok2 and tok2[:2].upper() == "MS":
+                        p2_act_id = None
+                    else:
+                        p2_act_id = token_to_action_id(tok2, spec) if p2_obj.sim_spec.obs_mode == spec.obs_mode else None
                     p2_tokens = [] if (not tok2 or tok2.upper() == "PASS" or tok2 == "0") else [tok2]
                 else:
                     p2_act_id = 0
                     p2_tokens = []
             elif p2_kind == "policy":
                 env.set_turn(2)
-                p2_act_id = p2_obj.pick_action(env)
-                p2_tokens = [] if p2_act_id <= 0 else [action_id_to_token(p2_act_id, spec)]
+                tok2 = p2_obj.pick_token(env, spec)
+                p2_act_id = None if (tok2 and tok2[:2].upper() == "MS") else token_to_action_id(tok2, spec)
+                p2_tokens = [] if (not tok2 or tok2.upper() == "PASS" or tok2 == "0") else [tok2]
             else:
                 p2_tokens = _bot_pick_native_tokens(p2_obj, p2_name, env, 2, rng, sim_spec=spec)
 
             if tracker is not None:
                 if p1_act_id is not None:
                     tracker.before_action(env, 1, p1_act_id)
+                elif p1_tokens and p1_tokens[0][:2].upper() == "MS":
+                    from tools.galcon_behavior_metrics import _record_ms_token_in_tracker
+                    _record_ms_token_in_tracker(tracker, env, 1, p1_tokens[0])
                 if p2_act_id is not None:
                     tracker.before_action(env, 2, p2_act_id)
+                elif p2_tokens and p2_tokens[0][:2].upper() == "MS":
+                    from tools.galcon_behavior_metrics import _record_ms_token_in_tracker
+                    _record_ms_token_in_tracker(tracker, env, 2, p2_tokens[0])
 
             if p1_kind == "console" and p1_obj is not None:
                 if p1_stride > 1:

@@ -26,7 +26,9 @@ def create_network(game_name="tietactoe",
                    pct_head_hidden_dim=64,
                    max_planets=64,
                    max_fleets_per_side=50,
-                   use_aux_heads=False):
+                   use_aux_heads=False,
+                   enable_multiselect=False,
+                   multiselect_hidden_dim=80):
 
     network = None
     if network_type_name == "alphazero":
@@ -57,6 +59,8 @@ def create_network(game_name="tietactoe",
                 pct_head_hidden_dim=pct_head_hidden_dim,
                 variant=variant,
                 use_aux_heads=use_aux_heads,
+                enable_multiselect=enable_multiselect,
+                multiselect_hidden_dim=multiselect_hidden_dim,
             )
         else:
             network = AlphaZeroNetwork(game_name,

@@ -33,8 +33,21 @@ float actor_gumbel_sigma_visit_c = 50;
 float actor_gumbel_sigma_scale_c = 1;
 bool actor_use_sampled_actions = false;
 int actor_sampled_action_size = 8;
+int actor_sampled_root_action_size = 0;
 bool actor_sampled_with_replacement = true;
 float actor_sampled_root_temperature = 1.0f;
+float actor_multiselect_mask_temp = 1.0f;
+bool actor_multiselect_greedy_first_draw = true;
+bool actor_multiselect_flip_on_collision = false;
+float actor_multiselect_mask_prior_weight = 0.35f;
+float actor_multiselect_pct_prior_weight = 0.35f;
+bool actor_use_playout_cap_randomization = false;
+float actor_pcr_full_search_prob = 0.25f;
+int actor_pcr_fast_simulations = 24;
+int actor_pcr_full_simulations = 128;
+int actor_pcr_full_sampled_action_size = 0;
+int actor_pcr_full_gumbel_sample_size = 0;
+bool actor_pcr_fast_root_noise = false;
 float actor_resign_threshold = -0.9f;
 
 // zero parameters
@@ -71,6 +84,8 @@ float learner_weight_decay = 0.0001;
 float learner_value_loss_scale = 1.0f;
 float learner_aux_ownership_loss_scale = 0.2f;
 float learner_aux_prod_share_loss_scale = 0.05f;
+float learner_multiselect_sel_loss_scale = 1.0f;
+float learner_multiselect_pct_loss_scale = 0.5f;
 float learner_grad_clip_value = 0.0f;
 int learner_num_thread = 8;
 std::string learner_torch_compile = "";
@@ -86,6 +101,7 @@ std::string nn_block_type = "resnet";
 std::string nn_policy_head_type = "flat";
 int nn_policy_head_embed_dim = 32;
 int nn_pct_head_hidden_dim = 64;
+int nn_multiselect_hidden_dim = 80;
 std::string nn_entity_slice_mode = "legacy";
 bool nn_use_bf16 = false;
 
@@ -112,6 +128,8 @@ float env_galcon_neutral_max_production = 100.0f;
 int env_galcon_fleet_top_k = 3;
 int env_galcon_physics_substeps = 5;
 bool env_galcon_enable_fleet_redirection = false;
+bool env_galcon_enable_multiselect = false;
+bool env_galcon_multiselect_allow_joint = true;
 bool env_galcon_simultaneous_moves = true;
 int env_galcon_map_seed = -1;
 int env_galcon_landing_buckets = 7;
@@ -126,6 +144,7 @@ float env_galcon_min_aspect_ratio = 0.0f;
 float env_galcon_max_aspect_ratio = 0.0f;
 bool env_galcon_dynamic_horizon = false;
 bool env_galcon_dynamic_gamma = false;
+int env_galcon_feature_version = 1;
 float env_go_komi = 7.5;
 std::string env_go_ko_rule = "positional";
 std::string env_go_scoring_rule = "tromp_taylor";
@@ -170,8 +189,21 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("actor_gumbel_sigma_scale_c", actor_gumbel_sigma_scale_c, "hyperparameter for the monotonically increasing transformation sigma in Gumbel Zero", "Actor"); // ref: GZ, Sec. 3.4
     cl.addParameter("actor_use_sampled_actions", actor_use_sampled_actions, "true for enabling Sampled MCTS (Sampled AlphaZero / Sampled MuZero: expand at most K sampled actions per node)", "Actor");
     cl.addParameter("actor_sampled_action_size", actor_sampled_action_size, "number of action draws K per expanded node when actor_use_sampled_actions is true", "Actor");
+    cl.addParameter("actor_sampled_root_action_size", actor_sampled_root_action_size, "optional root action draw count K_root when root exploration noise is enabled (0 = use actor_sampled_action_size)", "Actor");
     cl.addParameter("actor_sampled_with_replacement", actor_sampled_with_replacement, "true for Hubert et al. i.i.d. draws with replacement and empirical/IS prior; false for without-replacement Gumbel-Top-K", "Actor");
     cl.addParameter("actor_sampled_root_temperature", actor_sampled_root_temperature, "root proposal temperature for sampled actions when exploration noise is enabled (uses exact IS correction)", "Actor");
+    cl.addParameter("actor_multiselect_mask_temp", actor_multiselect_mask_temp, "Bernoulli mask exploration temperature on stochastic target samples in multiselect mode", "Actor");
+    cl.addParameter("actor_multiselect_greedy_first_draw", actor_multiselect_greedy_first_draw, "true to use deterministic argmax mask and pct on first draw of each target (legacy); false to sample mask and pct stochastically on all training root draws", "Actor");
+    cl.addParameter("actor_multiselect_flip_on_collision", actor_multiselect_flip_on_collision, "true to toggle one borderline legal entity when a repeat root draw collides with an already-sampled mask for the same target", "Actor");
+    cl.addParameter("actor_multiselect_mask_prior_weight", actor_multiselect_mask_prior_weight, "weight on length-normalized Bernoulli mask log-prob in Gumbel multiselect prior", "Actor");
+    cl.addParameter("actor_multiselect_pct_prior_weight", actor_multiselect_pct_prior_weight, "weight on send-percentage log-prob in Gumbel multiselect prior", "Actor");
+    cl.addParameter("actor_use_playout_cap_randomization", actor_use_playout_cap_randomization, "true for KataGo playout cap randomization (alternates deep full-search plies with fast value-only plies when exploration noise is enabled)", "Actor");
+    cl.addParameter("actor_pcr_full_search_prob", actor_pcr_full_search_prob, "probability of running a full-search ply (which trains policy + pct + value + aux) under playout cap randomization", "Actor");
+    cl.addParameter("actor_pcr_fast_simulations", actor_pcr_fast_simulations, "MCTS simulation count on fast (value/aux-only, policy-masked) plies under playout cap randomization", "Actor");
+    cl.addParameter("actor_pcr_full_simulations", actor_pcr_full_simulations, "MCTS simulation count on full-search plies under playout cap randomization (0 uses actor_num_simulation)", "Actor");
+    cl.addParameter("actor_pcr_full_sampled_action_size", actor_pcr_full_sampled_action_size, "optional override for sampled action count K on full-search plies (0 uses actor_sampled_action_size)", "Actor");
+    cl.addParameter("actor_pcr_full_gumbel_sample_size", actor_pcr_full_gumbel_sample_size, "optional override for Gumbel sample size m on full-search plies (0 uses actor_gumbel_sample_size)", "Actor");
+    cl.addParameter("actor_pcr_fast_root_noise", actor_pcr_fast_root_noise, "true to keep root exploration noise and root proposal temp on fast plies (false = KataGo default, cleaner value rollouts)", "Actor");
     cl.addParameter("actor_resign_threshold", actor_resign_threshold, "the threshold determining when to resign in the actor", "Actor");                                       // ref: AG, Sec. Methods
 
     // zero parameters
@@ -208,6 +240,8 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("learner_value_loss_scale", learner_value_loss_scale, "hyperparameter for scaling of the value loss", "Learner");
     cl.addParameter("learner_aux_ownership_loss_scale", learner_aux_ownership_loss_scale, "loss weight for training-only 3s/7s/12s per-planet ownership auxiliary head (0 disables)", "Learner");
     cl.addParameter("learner_aux_prod_share_loss_scale", learner_aux_prod_share_loss_scale, "loss weight for training-only 3s/7s/12s future production share auxiliary head (0 disables)", "Learner");
+    cl.addParameter("learner_multiselect_sel_loss_scale", learner_multiselect_sel_loss_scale, "loss weight for multiselect per-entity Bernoulli mask BCE loss", "Learner");
+    cl.addParameter("learner_multiselect_pct_loss_scale", learner_multiselect_pct_loss_scale, "loss weight for multiselect send-percentage cross-entropy loss", "Learner");
     cl.addParameter("learner_grad_clip_value", learner_grad_clip_value, "global gradient norm clip threshold (0 disables clipping)", "Learner");
     cl.addParameter("learner_num_thread", learner_num_thread, "the number of threads for training", "Learner");
     cl.addParameter("learner_torch_compile", learner_torch_compile, "optional torch.compile mode for OP on CUDA: empty, default, or reduce-overhead", "Learner");
@@ -223,6 +257,7 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("nn_policy_head_type", nn_policy_head_type, "policy head architecture: flat or factored_spatial", "Network");
     cl.addParameter("nn_policy_head_embed_dim", nn_policy_head_embed_dim, "embedding dim for factored_spatial policy head", "Network");
     cl.addParameter("nn_pct_head_hidden_dim", nn_pct_head_hidden_dim, "hidden dim for conditional send-percentage policy head", "Network");
+    cl.addParameter("nn_multiselect_hidden_dim", nn_multiselect_hidden_dim, "hidden dim for multiselect target/selection/pct policy MLPs", "Network");
     cl.addParameter("nn_entity_slice_mode", nn_entity_slice_mode, "entity transformer slicing mode: legacy (GPU->CPU sync), exact (CPU zero-sync), or bucket (CPU zero-sync bucketed shapes)", "Network");
     cl.addParameter("nn_use_bf16", nn_use_bf16, "enable CUDA BF16 autocast for SP inference and OP forward pass (CPU stays FP32)", "Network");
 
@@ -259,6 +294,8 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("env_galcon_fleet_top_k", env_galcon_fleet_top_k, "top-k fleets per cell per side encoded individually", "Environment");
     cl.addParameter("env_galcon_physics_substeps", env_galcon_physics_substeps, "20 Hz physics substeps per tick", "Environment");
     cl.addParameter("env_galcon_enable_fleet_redirection", env_galcon_enable_fleet_redirection, "enable mid-flight fleet redirection actions", "Environment");
+    cl.addParameter("env_galcon_enable_multiselect", env_galcon_enable_multiselect, "enable target-first multi-select composite actions (select subset of friendly planets and fleets -> 1 target per tick)", "Environment");
+    cl.addParameter("env_galcon_multiselect_allow_joint", env_galcon_multiselect_allow_joint, "true = allow selecting both friendly planets and fleets simultaneously in one move; false = planets-only OR fleets-only per move", "Environment");
     cl.addParameter("env_galcon_simultaneous_moves", env_galcon_simultaneous_moves, "enable simultaneous-move 0.25s ticks (both players act on same pre-tick state)", "Environment");
     cl.addParameter("env_galcon_map_seed", env_galcon_map_seed, "fixed map seed (>=0) or -1 for random map per episode", "Environment");
     cl.addParameter("env_galcon_landing_buckets", env_galcon_landing_buckets, "number of landing ETA buckets (10, 7, or 3)", "Environment");
@@ -273,6 +310,7 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("env_galcon_max_aspect_ratio", env_galcon_max_aspect_ratio, "maximum map aspect ratio W/H (0 = fixed grid_max_x/y)", "Environment");
     cl.addParameter("env_galcon_dynamic_horizon", env_galcon_dynamic_horizon, "compute per-episode max ticks dynamically from farthest planet pair D_max", "Environment");
     cl.addParameter("env_galcon_dynamic_gamma", env_galcon_dynamic_gamma, "compute per-episode horizon-matched discount gamma = 0.60^(1/T_max)", "Environment");
+    cl.addParameter("env_galcon_feature_version", env_galcon_feature_version, "entity observation schema: 1=36ch legacy (no step_frac), 2=63ch v2_core (J_fixed nearf + nearby planets), 3=65ch v2_dfull (+2ch 0.25*asinh DiscreteFlow FullAttack), 4=78ch v4 (+E12 PlanetTimeline +I localFA/surplus +K obs edge), 5=88ch v5 (+12-bucket DiscreteFlow 0.5s FullAttack timeline)", "Environment");
 #elif GO
     cl.addParameter("env_go_komi", env_go_komi, "the komi in Go", "Environment");
     cl.addParameter("env_go_ko_rule", env_go_ko_rule, "the ko rules in Go: positional (only consider stones), situational (consider stones and the turn)", "Environment");

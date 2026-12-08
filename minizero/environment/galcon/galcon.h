@@ -4,6 +4,7 @@
 #include "configuration.h"
 #include "sim_core_api.h"
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -19,8 +20,32 @@ public:
     GalconAction(int action_id, Player player) : BaseAction(action_id, player) {}
     GalconAction(const std::vector<std::string>& action_string_args);
 
+    static GalconAction makeMultiselect(Player player, int16_t target_idx, int8_t pct_idx, uint64_t planet_mask, uint64_t fleet_mask);
+    static bool parseMultiselectToken(const std::string& tok, int16_t& out_target_idx, int8_t& out_pct_idx, uint64_t& out_planet_mask, uint64_t& out_fleet_mask);
+
+    inline bool isMultiselect() const { return is_multiselect_; }
+    inline int16_t getMsTargetIdx() const { return ms_target_idx_; }
+    inline int8_t getMsPctIdx() const { return ms_pct_idx_; }
+    inline uint64_t getMsPlanetMask() const { return ms_planet_mask_; }
+    inline uint64_t getMsFleetMask() const { return ms_fleet_mask_; }
+    inline bool sameMultiselect(const GalconAction& o) const
+    {
+        return is_multiselect_ == o.is_multiselect_ &&
+               ms_target_idx_ == o.ms_target_idx_ &&
+               ms_pct_idx_ == o.ms_pct_idx_ &&
+               ms_planet_mask_ == o.ms_planet_mask_ &&
+               ms_fleet_mask_ == o.ms_fleet_mask_;
+    }
+
     inline Player nextPlayer() const override { return getNextPlayer(getPlayer(), kGalconNumPlayer); }
     std::string toConsoleString() const override;
+
+private:
+    bool is_multiselect_ = false;
+    int16_t ms_target_idx_ = -1;
+    int8_t ms_pct_idx_ = 0;
+    uint64_t ms_planet_mask_ = 0ULL;
+    uint64_t ms_fleet_mask_ = 0ULL;
 };
 
 struct GalconPlanetInit {
@@ -47,6 +72,7 @@ public:
     void resetWithPlanets(const std::vector<GalconPlanetInit>& planets, uint32_t map_seed = 0, double half_x = 0.0, double half_y = 0.0);
 
     bool act(const GalconAction& action) override;
+    bool actFastReplay(const GalconAction& action);
     bool act(const std::vector<std::string>& action_string_args) override;
     bool actWithExactSendRatio(Player player, int32_t src_cell, int32_t dst_cell, double ratio);
     bool actEntitySendWithExactRatio(Player player, int32_t src_idx, int32_t dst_idx, double ratio);
@@ -78,10 +104,11 @@ public:
     inline std::string name() const override
     {
         if (is_entity_mode_) {
+            const std::string suffix = enable_multiselect_ ? "_ms" : "";
             if (min_planets_ > 0 && max_planets_gen_ > min_planets_) {
-                return kGalconName + "_entity_" + std::to_string(min_planets_) + "to" + std::to_string(max_planets_gen_) + "p_p" + std::to_string(max_planets_) + "_f" + std::to_string(max_fleets_per_side_);
+                return kGalconName + "_entity_" + std::to_string(min_planets_) + "to" + std::to_string(max_planets_gen_) + "p_p" + std::to_string(max_planets_) + "_f" + std::to_string(max_fleets_per_side_) + suffix;
             }
-            return kGalconName + "_entity_" + std::to_string(num_planets_) + "p_p" + std::to_string(max_planets_) + "_f" + std::to_string(max_fleets_per_side_);
+            return kGalconName + "_entity_" + std::to_string(num_planets_) + "p_p" + std::to_string(max_planets_) + "_f" + std::to_string(max_fleets_per_side_) + suffix;
         }
         return kGalconName + "_" + std::to_string(num_planets_) + "p_" + std::to_string(grid_width_) + "x" + std::to_string(grid_height_);
     }
@@ -110,10 +137,19 @@ public:
         return (num_send_pcts_ <= 1) ? send_ratio_ : (static_cast<double>(pct_idx + 1) / static_cast<double>(num_send_pcts_));
     }
     inline int getObsChannels() const { return obs_channels_; }
+    inline bool isMultiselectEnabled() const { return enable_multiselect_; }
     inline bool isSimultaneousMoves() const { return simultaneous_moves_; }
     inline bool hasPendingAction() const { return has_pending_action_; }
+    inline bool isMultiselect() const { return enable_multiselect_; }
+    inline bool isMultiselectAllowJoint() const { return multiselect_allow_joint_; }
     inline const SimState* getSimState() const { return sim_state_; }
     std::vector<int32_t> getSortedFriendlyFleetIds(int32_t player) const;
+    int getNumActivePlanets() const;
+    void getLegalMultiselectMasks(int32_t target_idx, uint64_t& out_planet_mask, uint64_t& out_fleet_mask) const;
+    void getLegalMultiselectMasksForPlayer(int32_t player, int32_t target_idx, uint64_t& out_planet_mask, uint64_t& out_fleet_mask) const;
+    void getBaseLegalMultiselectState(uint64_t& out_base_planet_mask, uint64_t& out_base_fleet_mask, int32_t out_fleet_targets[64]) const;
+    int getMinLegalPctIdxForPlanetMask(uint64_t planet_mask) const;
+    void getMultiselectGeometry(int32_t target_idx, std::vector<float>& out_dist, std::vector<float>& out_already_tgt) const;
 
     static void setUpEnv();
     static bool isEntityObsMode();
@@ -141,12 +177,14 @@ private:
     void resolveEpisodeMapSpec(uint32_t seed, int& out_num_planets, double& out_half_x, double& out_half_y, double& out_neutral_max_cost) const;
     void generateAndSettleMap(uint32_t seed, std::vector<GalconPlanetInit>& out_planets, double& out_half_x, double& out_half_y) const;
     void applyAction(int action_id, int32_t cur_player);
+    void applyGalconAction(const GalconAction& action, int32_t cur_player);
+    void applyMultiselectAction(const GalconAction& action, int32_t cur_player);
     void applySendWithRatio(int32_t src_cell, int32_t dst_cell, int32_t cur_player, double ratio);
     void applyEntitySendWithRatio(int32_t src_idx, int32_t dst_idx, int32_t cur_player, double ratio);
     void collectSortedFleets(int32_t cur_player, std::vector<FleetSnapshot>& out_friendly, std::vector<FleetSnapshot>& out_enemy) const;
     std::vector<float> getEntityFeatures(utils::Rotation rotation) const;
     void applyOrderToken(const std::string& tok, int32_t cur_player);
-    void commitPendingPair(Player cur_player_enum, int cur_action_id, bool cur_exact, int32_t cur_src_cell, int32_t cur_dst_cell, double cur_ratio);
+    void commitPendingPair(Player cur_player_enum, const GalconAction& cur_action, bool cur_exact, int32_t cur_src_cell, int32_t cur_dst_cell, double cur_ratio);
     void clearPendingAction();
     void updateTerminalState();
     void updateLegalMask();
@@ -173,7 +211,10 @@ private:
     int physics_substeps_;
     int fleet_top_k_;
     int landing_bucket_mode_;
+    int feature_version_ = 1;
     bool enable_fleet_redirection_;
+    bool enable_multiselect_;
+    bool multiselect_allow_joint_ = false;
     bool simultaneous_moves_;
     int num_send_pcts_;
     int grid_width_;
@@ -202,8 +243,26 @@ private:
     double max_fleet_radius_;
     double max_expected_eta_;
 
+    struct CalibObsEntry {
+        float r_phys;
+        float perp;
+        float t_mult;
+    };
+    struct MapCalibGeom {
+        int np = 0;
+        std::vector<float> raw_d;   // surface-to-surface minus 2*kShipRadius
+        std::vector<float> d_nom;   // nominal 20-ship directed distance for tunnel routing
+        std::vector<float> d_small; // 1-ship trickle directed distance (with v5 det/lag scale)
+        std::vector<float> p_rad;
+        std::vector<std::vector<CalibObsEntry>> obs_lists;
+    };
+
     std::vector<double> bucket_lowers_;
     std::vector<double> bucket_uppers_;
+    std::vector<float> cached_raw_dist_;
+    std::vector<float> cached_obs_dist_;
+    int cached_dist_np_ = 0;
+    std::shared_ptr<const MapCalibGeom> cached_calib_geom_;
 
     SimState* sim_state_;
     uint32_t map_seed_;
@@ -218,6 +277,7 @@ private:
     bool has_pending_action_;
     Player pending_player_;
     int pending_action_id_;
+    GalconAction pending_action_;
     bool pending_has_exact_ratio_;
     int32_t pending_src_cell_;
     int32_t pending_dst_cell_;
@@ -228,11 +288,21 @@ private:
 
 class GalconEnvLoader : public BaseEnvLoader<GalconAction, GalconEnv> {
 public:
+    struct MultiselectPolicyEntry {
+        int16_t target_idx = -1; // -1 = PASS, 0..P-1 = target planet
+        int8_t pct_idx = 0;
+        uint64_t planet_mask = 0ULL;
+        uint64_t fleet_mask = 0ULL;
+        float prob = 0.0f;
+    };
+
     void reset() override;
     bool loadFromString(const std::string& content) override;
+    std::string toString() const override;
     void loadFromEnvironment(const GalconEnv& env, const std::vector<std::vector<std::pair<std::string, std::string>>>& action_info_history = {}) override;
     std::vector<float> getFeatures(const int pos, utils::Rotation rotation = utils::Rotation::kRotationNone) const override;
     void getFeaturesAndAuxTargets(const int pos, utils::Rotation rotation, std::vector<float>& out_features, std::vector<int8_t>& out_aux_own, std::vector<float>& out_aux_prod_share) const;
+    void getFeaturesAndMultiselectLegalMasks(const int pos, utils::Rotation rotation, std::vector<float>& out_features, std::vector<int8_t>& out_aux_own, std::vector<float>& out_aux_prod_share, bool with_aux, uint64_t& out_legal_planets, uint64_t& out_legal_fleets, std::vector<int32_t>& out_fleet_targets) const;
     std::vector<float> getActionFeatures(const int pos, utils::Rotation rotation = utils::Rotation::kRotationNone) const override;
     std::vector<float> getValue(const int pos) const override;
     inline std::vector<float> getReward(const int pos) const override
@@ -243,16 +313,18 @@ public:
     inline std::string name() const override
     {
         if (GalconEnv::isEntityObsMode()) {
+            const std::string suffix = config::env_galcon_enable_multiselect ? "_ms" : "";
             if (config::env_galcon_min_planets > 0 && config::env_galcon_max_planets_gen > config::env_galcon_min_planets) {
-                return kGalconName + "_entity_" + std::to_string(config::env_galcon_min_planets) + "to" + std::to_string(config::env_galcon_max_planets_gen) + "p_p" + std::to_string(GalconEnv::computeMaxPlanets()) + "_f" + std::to_string(GalconEnv::computeMaxFleetsPerSide());
+                return kGalconName + "_entity_" + std::to_string(config::env_galcon_min_planets) + "to" + std::to_string(config::env_galcon_max_planets_gen) + "p_p" + std::to_string(GalconEnv::computeMaxPlanets()) + "_f" + std::to_string(GalconEnv::computeMaxFleetsPerSide()) + suffix;
             }
-            return kGalconName + "_entity_" + std::to_string(config::env_galcon_num_planets) + "p_p" + std::to_string(GalconEnv::computeMaxPlanets()) + "_f" + std::to_string(GalconEnv::computeMaxFleetsPerSide());
+            return kGalconName + "_entity_" + std::to_string(config::env_galcon_num_planets) + "p_p" + std::to_string(GalconEnv::computeMaxPlanets()) + "_f" + std::to_string(GalconEnv::computeMaxFleetsPerSide()) + suffix;
         }
         return kGalconName + "_" + std::to_string(config::env_galcon_num_planets) + "p_" + std::to_string(GalconEnv::computeGridWidth()) + "x" + std::to_string(GalconEnv::computeGridHeight());
     }
     int getPolicySize() const override;
     int getPairPolicySize() const;
     void getSparsePolicy(const int pos, utils::Rotation rotation, std::vector<std::pair<int, float>>& out_entries) const;
+    void getSparseMultiselectPolicy(const int pos, std::vector<MultiselectPolicyEntry>& out_entries) const;
     int getRotatePosition(int position, utils::Rotation rotation) const override;
     int getRotateAction(int action_id, utils::Rotation rotation) const override;
 

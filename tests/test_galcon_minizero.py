@@ -3297,7 +3297,8 @@ def test_katago_aux_heads_jit_and_dataloader():
 
         assert len(batches) == 2
         for batch in batches:
-            features, _, _, _, _, loss_scale, _, _, ecounts, aux_batch = batch
+            features, _, _, _, _, loss_scale, _, _, ecounts, aux_batch, ms_batch = batch
+            assert ms_batch is None
             assert aux_batch is not None
             aux_own, aux_prod = aux_batch
             assert aux_own.shape == (4, 64, 3)
@@ -3308,7 +3309,7 @@ def test_katago_aux_heads_jit_and_dataloader():
 
         # Verify finite aux loss + gradients flowing into both aux heads and trunk
         net_aux.train()
-        features, _, _, _, _, loss_scale, _, _, ecounts, aux_batch = batches[0]
+        features, _, _, _, _, loss_scale, _, _, ecounts, aux_batch, _ = batches[0]
         p_act, f_own, f_ene = ecounts
         out_tr = net_aux.forward_with_counts(features, p_act, f_own, f_ene)
         aux_own, aux_prod = aux_batch

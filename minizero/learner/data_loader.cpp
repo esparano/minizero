@@ -202,7 +202,29 @@ void DataLoaderThread::setAlphaZeroTrainingData(int batch_index)
     auto data_ptr = getSharedData()->getDataPtr();
     std::vector<float> features;
 #if GALCON
-    if (data_ptr->aux_own_ != nullptr && data_ptr->aux_prod_share_ != nullptr) {
+    const bool use_ms = config::env_galcon_enable_multiselect && data_ptr->ms_cand_tgt_ != nullptr;
+    const bool with_aux = (data_ptr->aux_own_ != nullptr && data_ptr->aux_prod_share_ != nullptr);
+    if (use_ms) {
+        std::vector<int8_t> aux_own;
+        std::vector<float> aux_prod_share;
+        uint64_t legal_planets = 0ULL;
+        uint64_t legal_fleets = 0ULL;
+        std::vector<int32_t> fleet_targets;
+        env_loader.getFeaturesAndMultiselectLegalMasks(
+            pos, rotation, features, aux_own, aux_prod_share, with_aux,
+            legal_planets, legal_fleets, fleet_targets);
+        if (with_aux) {
+            std::copy(aux_own.begin(), aux_own.end(), data_ptr->aux_own_ + aux_own.size() * static_cast<size_t>(batch_index));
+            std::copy(aux_prod_share.begin(), aux_prod_share.end(), data_ptr->aux_prod_share_ + aux_prod_share.size() * static_cast<size_t>(batch_index));
+        }
+        data_ptr->ms_legal_pmask_[batch_index] = legal_planets;
+        data_ptr->ms_legal_fmask_[batch_index] = legal_fleets;
+        const int f_side = env::galcon::GalconEnv::computeMaxFleetsPerSide();
+        int32_t* ft_dst = data_ptr->ms_fleet_tgt_ + static_cast<size_t>(batch_index) * static_cast<size_t>(f_side);
+        std::fill_n(ft_dst, f_side, -1);
+        const int n_copy = std::min(f_side, static_cast<int>(fleet_targets.size()));
+        for (int s = 0; s < n_copy; ++s) { ft_dst[s] = fleet_targets[static_cast<size_t>(s)]; }
+    } else if (with_aux) {
         std::vector<int8_t> aux_own;
         std::vector<float> aux_prod_share;
         env_loader.getFeaturesAndAuxTargets(pos, rotation, features, aux_own, aux_prod_share);
@@ -223,6 +245,53 @@ void DataLoaderThread::setAlphaZeroTrainingData(int batch_index)
     std::copy(value.begin(), value.end(), data_ptr->value_ + value.size() * batch_index);
 
 #if GALCON
+    if (use_ms) {
+        const int max_planets = env::galcon::GalconEnv::computeMaxPlanets();
+        const int pol_size = env_loader.getPairPolicySize(); // 1 + max_planets
+        const int max_cands = data_ptr->ms_max_cands_;
+        float* pol_dst = data_ptr->policy_ + static_cast<size_t>(batch_index) * static_cast<size_t>(pol_size);
+        std::fill_n(pol_dst, pol_size, 0.0f);
+
+        int32_t* tgt_dst = data_ptr->ms_cand_tgt_ + static_cast<size_t>(batch_index) * static_cast<size_t>(max_cands);
+        int32_t* pct_dst = data_ptr->ms_cand_pct_ + static_cast<size_t>(batch_index) * static_cast<size_t>(max_cands);
+        uint64_t* pm_dst = data_ptr->ms_cand_pmask_ + static_cast<size_t>(batch_index) * static_cast<size_t>(max_cands);
+        uint64_t* fm_dst = data_ptr->ms_cand_fmask_ + static_cast<size_t>(batch_index) * static_cast<size_t>(max_cands);
+        float* w_dst = data_ptr->ms_cand_weight_ + static_cast<size_t>(batch_index) * static_cast<size_t>(max_cands);
+        std::fill_n(tgt_dst, max_cands, -1);
+        std::fill_n(pct_dst, max_cands, 0);
+        std::fill_n(pm_dst, max_cands, 0ULL);
+        std::fill_n(fm_dst, max_cands, 0ULL);
+        std::fill_n(w_dst, max_cands, 0.0f);
+
+        std::vector<env::galcon::GalconEnvLoader::MultiselectPolicyEntry> entries;
+        env_loader.getSparseMultiselectPolicy(pos, entries);
+
+        std::vector<env::galcon::GalconEnvLoader::MultiselectPolicyEntry> non_pass;
+        non_pass.reserve(entries.size());
+        for (const auto& e : entries) {
+            if (e.prob <= 0.0f) { continue; }
+            if (e.target_idx < 0) {
+                pol_dst[0] += e.prob;
+            } else if (e.target_idx < max_planets) {
+                pol_dst[1 + e.target_idx] += e.prob;
+                non_pass.push_back(e);
+            }
+        }
+        if (static_cast<int>(non_pass.size()) > max_cands) {
+            std::partial_sort(non_pass.begin(), non_pass.begin() + max_cands, non_pass.end(),
+                              [](const auto& a, const auto& b) { return a.prob > b.prob; });
+            non_pass.resize(static_cast<size_t>(max_cands));
+        }
+        for (size_t k = 0; k < non_pass.size(); ++k) {
+            tgt_dst[k] = static_cast<int32_t>(non_pass[k].target_idx);
+            pct_dst[k] = static_cast<int32_t>(non_pass[k].pct_idx);
+            pm_dst[k] = non_pass[k].planet_mask;
+            fm_dst[k] = non_pass[k].fleet_mask;
+            w_dst[k] = non_pass[k].prob;
+        }
+        return;
+    }
+
     if (config::env_galcon_num_send_pcts > 1 && data_ptr->pct_pair_idx_ != nullptr) {
         const int num_pcts = config::env_galcon_num_send_pcts;
         const int cells = env::galcon::GalconEnv::computeNumSlots();

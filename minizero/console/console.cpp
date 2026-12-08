@@ -54,13 +54,21 @@ void Console::initialize()
         network_ = createNetwork(config::nn_file_name, gpu_id);
     }
     if (!actor_) {
-        uint64_t max_branch = (config::actor_use_sampled_actions && config::actor_sampled_action_size > 0)
-                                  ? std::min<uint64_t>(network_->getActionSize(), static_cast<uint64_t>(config::actor_sampled_action_size))
+        int effective_max_sim = config::actor_num_simulation;
+        int effective_max_k = config::actor_sampled_action_size;
+        if (config::actor_use_playout_cap_randomization) {
+            effective_max_sim = std::max({effective_max_sim, config::actor_pcr_full_simulations, config::actor_pcr_fast_simulations});
+            if (config::actor_pcr_full_sampled_action_size > 0) {
+                effective_max_k = std::max(effective_max_k, config::actor_pcr_full_sampled_action_size);
+            }
+        }
+        uint64_t max_branch = (config::actor_use_sampled_actions && effective_max_k > 0)
+                                  ? std::min<uint64_t>(network_->getActionSize(), static_cast<uint64_t>(effective_max_k))
                                   : static_cast<uint64_t>(network_->getActionSize());
-        uint64_t tree_node_size = static_cast<uint64_t>(config::actor_num_simulation + 1) * max_branch;
+        uint64_t tree_node_size = static_cast<uint64_t>(effective_max_sim + 1) * max_branch;
 #if GALCON
         if (config::env_galcon_simultaneous_moves) {
-            tree_node_size = static_cast<uint64_t>(config::actor_num_simulation + 2) * 2 * max_branch;
+            tree_node_size = static_cast<uint64_t>(effective_max_sim + 2) * 2 * max_branch;
         }
 #endif
         actor_ = actor::createActor(tree_node_size, network_);

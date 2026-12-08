@@ -536,6 +536,191 @@ class EntityConditionalPercentageHead(nn.Module):
         }
 
 
+class MultiselectTargetHead(nn.Module):
+    """Target-first multi-select target & PASS head: outputs (B, 1 + P_max) logits and h_global (B, D)."""
+
+    def __init__(self, d_model: int, hidden_dim: int, max_planets: int):
+        super(MultiselectTargetHead, self).__init__()
+        self.d_model = int(d_model)
+        self.hidden_dim = int(hidden_dim)
+        self.max_planets = int(max_planets)
+
+        self.glob_proj = nn.Linear(4 * self.d_model, self.d_model)
+        self.glob_norm = nn.LayerNorm(self.d_model)
+
+        self.pass_fc1 = nn.Linear(self.d_model, self.hidden_dim)
+        self.pass_fc2 = nn.Linear(self.hidden_dim, 1)
+
+        self.tgt_p_fc = nn.Linear(self.d_model, self.hidden_dim, bias=False)
+        self.tgt_g_fc = nn.Linear(self.d_model, self.hidden_dim, bias=True)
+        self.tgt_out = nn.Linear(self.hidden_dim, 1)
+
+        nn.init.zeros_(self.pass_fc2.weight)
+        nn.init.zeros_(self.pass_fc2.bias)
+        nn.init.zeros_(self.tgt_out.weight)
+        nn.init.zeros_(self.tgt_out.bias)
+
+    def forward(
+        self,
+        val_in: torch.Tensor,
+        h_p: torch.Tensor,
+        p_valid: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        bsz = h_p.shape[0]
+        p_act = h_p.shape[1]
+        h_global = self.glob_norm(self.glob_proj(val_in))
+        pass_logit = self.pass_fc2(F.relu(self.pass_fc1(h_global))).float()
+        tgt_h = F.relu(self.tgt_p_fc(h_p) + self.tgt_g_fc(h_global).unsqueeze(1))
+        tgt_act = self.tgt_out(tgt_h).squeeze(-1).float()
+        tgt_act = tgt_act.masked_fill(~p_valid, -1.0e4)
+        tgt_full = torch.full((bsz, self.max_planets), -1.0e4, device=h_p.device, dtype=torch.float32)
+        tgt_full[:, :p_act] = tgt_act
+        policy_logit = torch.cat([pass_logit, tgt_full], dim=-1)
+        return policy_logit, h_global
+
+
+class MultiselectMaskHead(nn.Module):
+    """Per-entity Bernoulli selection head conditioned on chosen target planet t and pairwise geometry."""
+
+    def __init__(self, d_model: int, hidden_dim: int, max_planets: int, max_fleets_per_side: int):
+        super(MultiselectMaskHead, self).__init__()
+        self.d_model = int(d_model)
+        self.hidden_dim = int(hidden_dim)
+        self.max_planets = int(max_planets)
+        self.max_fleets_per_side = int(max_fleets_per_side)
+
+        self.own_fc = nn.Linear(self.d_model, self.hidden_dim, bias=False)
+        self.tgt_fc = nn.Linear(self.d_model, self.hidden_dim, bias=True)
+        self.prod_fc = nn.Linear(self.d_model, self.hidden_dim, bias=False)
+        self.extra_fc = nn.Linear(4, self.hidden_dim, bias=False)
+        self.out_fc = nn.Linear(self.hidden_dim, 1, bias=True)
+        # Sparse negative init: planets start at -1.2 (p~0.23, ~0.31 at temp=1.5),
+        # fleets start at -2.7 (p~0.06, ~0.14 at temp=1.5) to prevent early 50%-fleet redirect storms.
+        self.fleet_bias = nn.Parameter(torch.full((1,), -1.5))
+
+        nn.init.zeros_(self.out_fc.weight)
+        nn.init.constant_(self.out_fc.bias, -1.2)
+
+    def forward(
+        self,
+        ms_feat: torch.Tensor,
+        tgt_idx: torch.Tensor,
+        p_act: int,
+        f_own_act: int,
+    ) -> torch.Tensor:
+        bsz = ms_feat.shape[0]
+        k_cands = tgt_idx.shape[1]
+        d = self.d_model
+        p_max = self.max_planets
+
+        p_slice = ms_feat[:, 1:1 + p_act, :]
+        if f_own_act > 0:
+            f_slice = ms_feat[:, 1 + p_max:1 + p_max + f_own_act, :]
+            ent_slice = torch.cat([p_slice, f_slice], dim=1)
+            is_fleet_1d = torch.cat([
+                torch.zeros((p_act,), device=ms_feat.device, dtype=ms_feat.dtype),
+                torch.ones((f_own_act,), device=ms_feat.device, dtype=ms_feat.dtype),
+            ], dim=0)
+        else:
+            ent_slice = p_slice
+            is_fleet_1d = torch.zeros((p_act,), device=ms_feat.device, dtype=ms_feat.dtype)
+
+        e_act = ent_slice.shape[1]
+        h_ent = ent_slice[:, :, :d]
+        ex_x = ent_slice[:, :, d + 1]
+        ex_y = ent_slice[:, :, d + 2]
+        ex_r = ent_slice[:, :, d + 3]
+
+        tgt_safe = tgt_idx.to(torch.long).clamp(min=0, max=p_max - 1)
+        p_full = ms_feat[:, 1:1 + p_max, :]
+        h_tgt = torch.gather(p_full[:, :, :d], 1, tgt_safe.unsqueeze(-1).expand(-1, -1, d))
+        tx = torch.gather(p_full[:, :, d + 1], 1, tgt_safe)
+        ty = torch.gather(p_full[:, :, d + 2], 1, tgt_safe)
+        tr = torch.gather(p_full[:, :, d + 3], 1, tgt_safe)
+
+        dx = ex_x.unsqueeze(1) - tx.unsqueeze(2)
+        dy = ex_y.unsqueeze(1) - ty.unsqueeze(2)
+        dist = torch.sqrt(dx * dx + dy * dy + 1.0e-12)
+        flight = torch.clamp(4.0 * dist - ex_r.unsqueeze(1) - tr.unsqueeze(2), min=0.0)
+        log_eta = torch.log1p(flight) / 3.0
+        inv_eta = 1.0 / (1.0 + 0.5 * flight)
+        is_fleet = is_fleet_1d.view(1, 1, e_act).expand(bsz, k_cands, e_act)
+        extra = torch.stack([dist, log_eta, inv_eta, is_fleet], dim=-1)
+
+        h = F.relu(
+            self.own_fc(h_ent).unsqueeze(1)
+            + self.tgt_fc(h_tgt).unsqueeze(2)
+            + self.prod_fc(h_ent.unsqueeze(1) * h_tgt.unsqueeze(2))
+            + self.extra_fc(extra)
+        )
+        return self.out_fc(h).squeeze(-1).float() + is_fleet.float() * self.fleet_bias.float()
+
+    @torch.jit.export
+    def get_weights(self) -> Dict[str, torch.Tensor]:
+        return {
+            "sel_own_w": self.own_fc.weight.detach(),
+            "sel_tgt_w": self.tgt_fc.weight.detach(),
+            "sel_tgt_b": self.tgt_fc.bias.detach(),
+            "sel_prod_w": self.prod_fc.weight.detach(),
+            "sel_extra_w": self.extra_fc.weight.detach(),
+            "sel_out_w": self.out_fc.weight.detach(),
+            "sel_out_b": self.out_fc.bias.detach(),
+            "sel_fleet_bias": self.fleet_bias.detach(),
+        }
+
+
+class MultiselectPctHead(nn.Module):
+    """Conditional send-percentage head conditioned on [h_global, h_target, mean(h_selected_planets)]."""
+
+    def __init__(self, d_model: int, hidden_dim: int, num_send_pcts: int, max_planets: int):
+        super(MultiselectPctHead, self).__init__()
+        self.d_model = int(d_model)
+        self.hidden_dim = int(hidden_dim)
+        self.num_send_pcts = max(1, int(num_send_pcts))
+        self.max_planets = int(max_planets)
+
+        self.glob_fc = nn.Linear(self.d_model, self.hidden_dim, bias=False)
+        self.tgt_fc = nn.Linear(self.d_model, self.hidden_dim, bias=True)
+        self.sel_fc = nn.Linear(self.d_model, self.hidden_dim, bias=False)
+        self.out_fc = nn.Linear(self.hidden_dim, self.num_send_pcts, bias=True)
+
+        nn.init.zeros_(self.out_fc.weight)
+        nn.init.zeros_(self.out_fc.bias)
+
+    def forward(
+        self,
+        ms_feat: torch.Tensor,
+        tgt_idx: torch.Tensor,
+        pmask_bits: torch.Tensor,
+    ) -> torch.Tensor:
+        d = self.d_model
+        p_max = self.max_planets
+        p_act = pmask_bits.shape[2]
+
+        h_glob = ms_feat[:, 0, :d]
+        tgt_safe = tgt_idx.to(torch.long).clamp(min=0, max=p_max - 1)
+        h_tgt = torch.gather(ms_feat[:, 1:1 + p_max, :d], 1, tgt_safe.unsqueeze(-1).expand(-1, -1, d))
+        h_p = ms_feat[:, 1:1 + p_act, :d]
+
+        pm_f = pmask_bits.to(h_p.dtype)
+        sel_cnt = pm_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
+        h_sel = torch.bmm(pm_f, h_p) / sel_cnt
+
+        h = F.relu(self.glob_fc(h_glob).unsqueeze(1) + self.tgt_fc(h_tgt) + self.sel_fc(h_sel))
+        return self.out_fc(h).float()
+
+    @torch.jit.export
+    def get_weights(self) -> Dict[str, torch.Tensor]:
+        return {
+            "pct_glob_w": self.glob_fc.weight.detach(),
+            "pct_tgt_w": self.tgt_fc.weight.detach(),
+            "pct_tgt_b": self.tgt_fc.bias.detach(),
+            "pct_sel_w": self.sel_fc.weight.detach(),
+            "pct_out_w": self.out_fc.weight.detach(),
+            "pct_out_b": self.out_fc.bias.detach(),
+        }
+
+
 class GalconEntityTransformerNetwork(nn.Module):
     """Size- & shape-agnostic Planet/Fleet Entity Transformer for AlphaZero Galcon.
 
@@ -569,6 +754,8 @@ class GalconEntityTransformerNetwork(nn.Module):
         pct_head_hidden_dim: int = 64,
         variant: str = "bipartite",
         use_aux_heads: bool = False,
+        enable_multiselect: bool = False,
+        multiselect_hidden_dim: int = 80,
     ):
         super(GalconEntityTransformerNetwork, self).__init__()
         self.game_name = game_name
@@ -587,8 +774,10 @@ class GalconEntityTransformerNetwork(nn.Module):
         self.max_fleets_per_side = int(max_fleets_per_side)
         self.num_send_pcts = max(1, int(num_send_pcts))
         self.pair_action_size = int(pair_action_size) if int(pair_action_size) > 0 else int(action_size)
-        self.has_pct_head = (self.num_send_pcts > 1)
-        self.has_redirect = (self.pair_action_size > 1 + self.max_planets * self.max_planets)
+        self.enable_multiselect = bool(enable_multiselect)
+        self.multiselect_hidden_dim = int(multiselect_hidden_dim) if int(multiselect_hidden_dim) > 0 else int(num_hidden_channels)
+        self.has_pct_head = (self.num_send_pcts > 1) and (not self.enable_multiselect)
+        self.has_redirect = (not self.enable_multiselect) and (self.pair_action_size > 1 + self.max_planets * self.max_planets)
         self.is_entity_transformer = True
         self.variant = str(variant).lower()
         assert self.variant in ("bipartite", "fast", "unified"), f"Unknown entity transformer variant: {variant}"
@@ -620,8 +809,12 @@ class GalconEntityTransformerNetwork(nn.Module):
             nn.Linear(d_model, d_model),
         )
 
-        # Shared pairwise edge encoders (computed once per forward pass for speed)
-        self.pp_edge_enc = nn.Sequential(nn.Linear(8, edge_hidden), nn.SiLU())
+        # Shared pairwise edge encoders (computed once per forward pass for speed).
+        # v4+ schema (ent_channels >= 78) adds a 9th planet-planet edge feature:
+        # corridor obstacle detour estimate (K) in seconds, scaled to match v2/v4 feature scale.
+        self.use_obs_edge = self.ent_channels >= 78
+        pp_edge_dim = 9 if self.use_obs_edge else 8
+        self.pp_edge_enc = nn.Sequential(nn.Linear(pp_edge_dim, edge_hidden), nn.SiLU())
         self.fp_edge_enc = nn.Sequential(nn.Linear(9, edge_hidden), nn.SiLU())
 
         if self.variant == "fast":
@@ -701,6 +894,39 @@ class GalconEntityTransformerNetwork(nn.Module):
         else:
             self.aux_own_head = None
             self.aux_prod_head = None
+
+        # Optional Target-First Multi-Select heads (target -> joint planet+fleet mask -> send%)
+        if self.enable_multiselect:
+            self.ms_target_head: Optional[MultiselectTargetHead] = MultiselectTargetHead(
+                d_model=d_model,
+                hidden_dim=self.multiselect_hidden_dim,
+                max_planets=self.max_planets,
+            )
+            self.ms_sel_head: Optional[MultiselectMaskHead] = MultiselectMaskHead(
+                d_model=d_model,
+                hidden_dim=self.multiselect_hidden_dim,
+                max_planets=self.max_planets,
+                max_fleets_per_side=self.max_fleets_per_side,
+            )
+            self.ms_pct_head: Optional[MultiselectPctHead] = MultiselectPctHead(
+                d_model=d_model,
+                hidden_dim=self.multiselect_hidden_dim,
+                num_send_pcts=self.num_send_pcts,
+                max_planets=self.max_planets,
+            )
+            for mod in (
+                self.p_policy_proj, self.p_policy_norm,
+                self.send_src_proj, self.send_dst_proj, self.send_src_bias, self.send_dst_bias, self.send_edge_out,
+                self.f_policy_proj, self.f_policy_norm,
+                self.redir_src_proj, self.redir_dst_proj, self.redir_src_bias, self.redir_dst_bias, self.redir_edge_out,
+                self.pass_fc1, self.pass_norm, self.pass_fc2,
+            ):
+                for p in mod.parameters():
+                    p.requires_grad_(False)
+        else:
+            self.ms_target_head = None
+            self.ms_sel_head = None
+            self.ms_pct_head = None
 
         # Zero-init dst projections, unary biases, edge logit projections, and pass output for uniform init
         nn.init.zeros_(self.send_dst_proj.weight)
@@ -797,6 +1023,44 @@ class GalconEntityTransformerNetwork(nn.Module):
         empty: Dict[str, torch.Tensor] = {}
         return empty
 
+    @torch.jit.export
+    def is_multiselect(self) -> bool:
+        return self.enable_multiselect
+
+    @torch.jit.export
+    def get_multiselect_head_weights(self) -> Dict[str, torch.Tensor]:
+        out: Dict[str, torch.Tensor] = {}
+        if self.ms_sel_head is not None:
+            for k, v in self.ms_sel_head.get_weights().items():
+                out[k] = v
+        if self.ms_pct_head is not None:
+            for k, v in self.ms_pct_head.get_weights().items():
+                out[k] = v
+        return out
+
+    @torch.jit.export
+    def score_multiselect_sel(
+        self,
+        ms_feat: torch.Tensor,
+        tgt_idx: torch.Tensor,
+        p_act: int,
+        f_own_act: int,
+    ) -> torch.Tensor:
+        if self.ms_sel_head is not None:
+            return self.ms_sel_head(ms_feat, tgt_idx, p_act, f_own_act)
+        return torch.zeros((ms_feat.shape[0], tgt_idx.shape[1], max(1, p_act + f_own_act)), dtype=torch.float32, device=ms_feat.device)
+
+    @torch.jit.export
+    def score_multiselect_pct(
+        self,
+        ms_feat: torch.Tensor,
+        tgt_idx: torch.Tensor,
+        pmask_bits: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.ms_pct_head is not None:
+            return self.ms_pct_head(ms_feat, tgt_idx, pmask_bits)
+        return torch.zeros((ms_feat.shape[0], tgt_idx.shape[1], self.num_send_pcts), dtype=torch.float32, device=ms_feat.device)
+
     def _masked_mean_max(self, x: torch.Tensor, valid: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         vf = valid.to(x.dtype)
         cnt = vf.sum(dim=1, keepdim=True).clamp_min(1.0)
@@ -858,10 +1122,32 @@ class GalconEntityTransformerNetwork(nn.Module):
         map_diam = (dist_pp * pp_valid_f).amax(dim=(-2, -1), keepdim=True).clamp_min(1.0e-3)
         dist_rel_pp = dist_pp / map_diam
         eye_p = torch.eye(p_act, device=device, dtype=dtype).unsqueeze(0).expand(bsz, -1, -1)
-        e_pp = torch.stack(
-            [dx_pp, dy_pp, dist_pp, log_eta_pp, inv_eta_pp, dist_rel_pp, eye_p, pp_valid_f],
-            dim=-1,
-        )
+        if self.use_obs_edge:
+            vx_ij = dx_pp.unsqueeze(3)
+            vy_ij = dy_pp.unsqueeze(3)
+            len_ij = dist_pp.unsqueeze(3).clamp_min(1.0e-5)
+            kx_i = px.unsqueeze(1).unsqueeze(2) - px.unsqueeze(2).unsqueeze(3)
+            ky_i = py.unsqueeze(1).unsqueeze(2) - py.unsqueeze(2).unsqueeze(3)
+            proj = (kx_i * vx_ij + ky_i * vy_ij) / len_ij
+            perp_sec = 4.0 * torch.abs(kx_i * vy_ij - ky_i * vx_ij) / len_ij
+            clearance_sec = pr.unsqueeze(1).unsqueeze(2) + 0.25
+            in_seg = (proj > 0.0) & (proj < len_ij)
+            idx = torch.arange(p_act, device=device)
+            not_ij = (idx.view(1, 1, 1, p_act) != idx.view(1, p_act, 1, 1)) & (
+                idx.view(1, 1, 1, p_act) != idx.view(1, 1, p_act, 1)
+            )
+            k_val = p_valid.view(bsz, 1, 1, p_act) & in_seg & not_ij
+            detour_sec = (0.6 * torch.clamp(clearance_sec - perp_sec, min=0.0) * k_val.to(dtype)).sum(dim=-1)
+            obs_feat = (0.25 * torch.log1p(detour_sec) / 3.0) * pp_valid_f
+            e_pp = torch.stack(
+                [dx_pp, dy_pp, dist_pp, log_eta_pp, inv_eta_pp, dist_rel_pp, eye_p, pp_valid_f, obs_feat],
+                dim=-1,
+            )
+        else:
+            e_pp = torch.stack(
+                [dx_pp, dy_pp, dist_pp, log_eta_pp, inv_eta_pp, dist_rel_pp, eye_p, pp_valid_f],
+                dim=-1,
+            )
         e_pp_h = self.pp_edge_enc(e_pp)
         d_pp = 0.25 * flight_pp
 
@@ -882,6 +1168,7 @@ class GalconEntityTransformerNetwork(nn.Module):
 
             fx = f_raw[:, :, 1]
             fy = f_raw[:, :, 2]
+            fr = f_raw[:, :, 8]
             fvx = f_raw[:, :, 10]
             fvy = f_raw[:, :, 11]
             ftgt = f_raw[:, :, 13].round().to(torch.long)
@@ -917,8 +1204,10 @@ class GalconEntityTransformerNetwork(nn.Module):
             h_f = h_f * f_valid.to(h_f.dtype).unsqueeze(-1)
         else:
             f_valid = torch.zeros((bsz, 1), device=device, dtype=torch.bool)
+            f_valid_f = torch.zeros((bsz, 1), device=device, dtype=dtype)
             fx = torch.zeros((bsz, 1), device=device, dtype=dtype)
             fy = torch.zeros((bsz, 1), device=device, dtype=dtype)
+            fr = torch.zeros((bsz, 1), device=device, dtype=dtype)
             h_f = torch.zeros((bsz, 1, self.num_hidden_channels), device=device, dtype=h_p.dtype)
             e_fp = torch.zeros((bsz, 1, p_act, 9), device=device, dtype=dtype)
             e_fp_h = torch.zeros((bsz, 1, p_act, 32), device=device, dtype=e_pp_h.dtype)
@@ -939,7 +1228,48 @@ class GalconEntityTransformerNetwork(nn.Module):
         if has_fleets:
             h_f = self.final_norm_f(h_f) * f_valid.to(h_f.dtype).unsqueeze(-1)
 
-        # Policy features
+        # Shared size-agnostic global pooling (used by Value head, Aux prod head, and Multi-Select head)
+        hp_mean, hp_max = self._masked_mean_max(h_p, p_valid)
+        if has_fleets:
+            hf_mean, hf_max = self._masked_mean_max(h_f, f_valid)
+        else:
+            hf_mean = torch.zeros((bsz, self.num_hidden_channels), device=device, dtype=h_p.dtype)
+            hf_max = torch.zeros((bsz, self.num_hidden_channels), device=device, dtype=h_p.dtype)
+        val_in = torch.cat([hp_mean, hp_max, hf_mean, hf_max], dim=-1)
+        val_h = F.relu(self.val_norm(self.val_fc1(val_in)))
+        value = torch.tanh(self.val_fc2(val_h).float()) * turn_sign.float()
+
+        if self.ms_target_head is not None:
+            policy_logit, h_global = self.ms_target_head(val_in, h_p, p_valid)
+            policy = torch.softmax(policy_logit, dim=1)
+
+            d = self.num_hidden_channels
+            ms_feat = torch.zeros((bsz, 1 + p_max + f_side, d + 4), device=device, dtype=dtype)
+            ms_feat[:, 0, :d] = h_global.to(dtype)
+            ms_feat[:, 1:1 + p_act, :d] = h_p.to(dtype)
+            ms_feat[:, 1:1 + p_act, d] = p_valid_f
+            ms_feat[:, 1:1 + p_act, d + 1] = px
+            ms_feat[:, 1:1 + p_act, d + 2] = py
+            ms_feat[:, 1:1 + p_act, d + 3] = pr
+            if f_own_act > 0:
+                ms_feat[:, 1 + p_max:1 + p_max + f_own_act, :d] = h_f[:, :f_own_act, :].to(dtype)
+                ms_feat[:, 1 + p_max:1 + p_max + f_own_act, d] = f_valid_f[:, :f_own_act]
+                ms_feat[:, 1 + p_max:1 + p_max + f_own_act, d + 1] = fx[:, :f_own_act]
+                ms_feat[:, 1 + p_max:1 + p_max + f_own_act, d + 2] = fy[:, :f_own_act]
+                ms_feat[:, 1 + p_max:1 + p_max + f_own_act, d + 3] = fr[:, :f_own_act]
+
+            out: Dict[str, torch.Tensor] = {
+                "policy_logit": policy_logit,
+                "policy": policy,
+                "value": value,
+                "ms_feat": ms_feat,
+            }
+            if include_aux and self.aux_own_head is not None and self.aux_prod_head is not None:
+                out["aux_own_logit"] = self.aux_own_head(h_p).float().reshape(bsz, p_act, 3, 3)
+                out["aux_prod_logit"] = self.aux_prod_head(val_in).float()
+            return out
+
+        # Single-order policy features
         p_pol = F.relu(self.p_policy_norm(self.p_policy_proj(h_p)))
         p_pol = p_pol * p_valid.to(p_pol.dtype).unsqueeze(-1)
         p_pol_mean, p_pol_max = self._masked_mean_max(p_pol, p_valid)
@@ -999,18 +1329,7 @@ class GalconEntityTransformerNetwork(nn.Module):
         policy_logit = policy_logit.float()
         policy = torch.softmax(policy_logit, dim=1)
 
-        # Value head (size-agnostic masked global pooling)
-        hp_mean, hp_max = self._masked_mean_max(h_p, p_valid)
-        if has_fleets:
-            hf_mean, hf_max = self._masked_mean_max(h_f, f_valid)
-        else:
-            hf_mean = torch.zeros((bsz, self.num_hidden_channels), device=device, dtype=h_p.dtype)
-            hf_max = torch.zeros((bsz, self.num_hidden_channels), device=device, dtype=h_p.dtype)
-        val_in = torch.cat([hp_mean, hp_max, hf_mean, hf_max], dim=-1)
-        val_h = F.relu(self.val_norm(self.val_fc1(val_in)))
-        value = torch.tanh(self.val_fc2(val_h).float()) * turn_sign.float()
-
-        out: Dict[str, torch.Tensor] = {
+        out = {
             "policy_logit": policy_logit,
             "policy": policy,
             "value": value,

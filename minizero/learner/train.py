@@ -209,12 +209,19 @@ class MinizeroDadaLoader:
         self.data_loader = py.DataLoader(conf_file_name)
         self.data_loader.initialize()
         self.data_list = []
+        self._ms_device_consts = {}
         self.value_accumulator = np.ones(1) if py.get_nn_discrete_value_size() == 1 else np.arange(-int(py.get_nn_discrete_value_size() / 2), int(py.get_nn_discrete_value_size() / 2) + 1)
         self.num_send_pcts = py.get_nn_num_send_pcts() if hasattr(py, "get_nn_num_send_pcts") else 1
         self.pair_action_size = py.get_nn_pair_action_size() if hasattr(py, "get_nn_pair_action_size") else py.get_nn_action_size()
-        self.use_pct_head = (self.num_send_pcts > 1 and py.get_nn_type_name() == "alphazero")
+        self.use_multiselect = (
+            hasattr(py, "get_env_galcon_enable_multiselect")
+            and bool(py.get_env_galcon_enable_multiselect())
+            and py.get_nn_type_name() == "alphazero"
+        )
+        self.use_pct_head = (not self.use_multiselect) and (self.num_send_pcts > 1 and py.get_nn_type_name() == "alphazero")
         sampled_k = py.get_sampled_action_size() if hasattr(py, "get_sampled_action_size") else 16
         self.pct_max_pairs = max(16, int(sampled_k))
+        self.ms_max_cands = max(8, int(sampled_k))
         self.entity_slice_mode = py.get_nn_entity_slice_mode() if hasattr(py, "get_nn_entity_slice_mode") else "legacy"
         self.entity_max_planets = py.get_env_galcon_max_planets() if hasattr(py, "get_env_galcon_max_planets") else 64
         self.entity_max_fleets_per_side = py.get_env_galcon_max_fleets_per_side() if hasattr(py, "get_env_galcon_max_fleets_per_side") else 50
@@ -228,8 +235,10 @@ class MinizeroDadaLoader:
         self.use_aux_heads = (
             (aux_own_s > 0.0 or aux_prod_s > 0.0)
             and self.is_entity_obs
-            and self.use_pct_head
-            and hasattr(self.data_loader, "sample_data_pct_aux")
+            and (
+                (self.use_pct_head and hasattr(self.data_loader, "sample_data_pct_aux"))
+                or (self.use_multiselect and hasattr(self.data_loader, "sample_data_ms_aux"))
+            )
         )
         self.aux_num_horizons = 3
 
@@ -259,9 +268,17 @@ class MinizeroDadaLoader:
         pct_target = None
         aux_own = None
         aux_prod_share = None
+        ms_cand_tgt = None
+        ms_cand_pct = None
+        ms_cand_pmask = None
+        ms_cand_fmask = None
+        ms_cand_weight = None
+        ms_legal_pmask = None
+        ms_legal_fmask = None
+        ms_fleet_tgt = None
         if py.get_nn_type_name() == "alphazero":
             action_features = None
-            pol_dim = self.pair_action_size if self.use_pct_head else py.get_nn_action_size()
+            pol_dim = self.pair_action_size if (self.use_pct_head or self.use_multiselect) else py.get_nn_action_size()
             policy = np.zeros(bs * pol_dim, dtype=np.float32)
             value = np.zeros(bs * py.get_nn_discrete_value_size(), dtype=np.float32)
             reward = None
@@ -269,6 +286,15 @@ class MinizeroDadaLoader:
                 pct_pair_idx = np.zeros(bs * self.pct_max_pairs, dtype=np.int32)
                 pct_pair_weight = np.zeros(bs * self.pct_max_pairs, dtype=np.float32)
                 pct_target = np.zeros(bs * self.pct_max_pairs * self.num_send_pcts, dtype=np.float32)
+            if self.use_multiselect:
+                ms_cand_tgt = np.full(bs * self.ms_max_cands, -1, dtype=np.int32)
+                ms_cand_pct = np.zeros(bs * self.ms_max_cands, dtype=np.int32)
+                ms_cand_pmask = np.zeros(bs * self.ms_max_cands, dtype=np.uint64)
+                ms_cand_fmask = np.zeros(bs * self.ms_max_cands, dtype=np.uint64)
+                ms_cand_weight = np.zeros(bs * self.ms_max_cands, dtype=np.float32)
+                ms_legal_pmask = np.zeros(bs, dtype=np.uint64)
+                ms_legal_fmask = np.zeros(bs, dtype=np.uint64)
+                ms_fleet_tgt = np.full(bs * self.entity_max_fleets_per_side, -1, dtype=np.int32)
             if self.use_aux_heads:
                 aux_own = np.full(bs * self.entity_max_planets * self.aux_num_horizons, -1, dtype=np.int8)
                 aux_prod_share = np.full(bs * self.aux_num_horizons, 0.5, dtype=np.float32)
@@ -291,6 +317,14 @@ class MinizeroDadaLoader:
             "pct_target": pct_target,
             "aux_own": aux_own,
             "aux_prod_share": aux_prod_share,
+            "ms_cand_tgt": ms_cand_tgt,
+            "ms_cand_pct": ms_cand_pct,
+            "ms_cand_pmask": ms_cand_pmask,
+            "ms_cand_fmask": ms_cand_fmask,
+            "ms_cand_weight": ms_cand_weight,
+            "ms_legal_pmask": ms_legal_pmask,
+            "ms_legal_fmask": ms_legal_fmask,
+            "ms_fleet_tgt": ms_fleet_tgt,
         }
 
     def close(self):
@@ -329,6 +363,29 @@ class MinizeroDadaLoader:
         )
 
     def _sample_raw(self, slot_idx):
+        if self.use_multiselect:
+            buf = self._buffer_slots[slot_idx]
+            ms_args = (
+                buf["ms_cand_tgt"],
+                buf["ms_cand_pct"],
+                buf["ms_cand_pmask"],
+                buf["ms_cand_fmask"],
+                buf["ms_cand_weight"],
+                buf["ms_legal_pmask"],
+                buf["ms_legal_fmask"],
+                buf["ms_fleet_tgt"],
+                self.ms_max_cands,
+            )
+            if self.use_aux_heads:
+                self.data_loader.sample_data_ms_aux(
+                    *self._slot_args(slot_idx),
+                    *ms_args,
+                    buf["aux_own"],
+                    buf["aux_prod_share"],
+                )
+            else:
+                self.data_loader.sample_data_ms(*self._slot_args(slot_idx), *ms_args)
+            return buf
         if self.use_pct_head:
             buf = self._buffer_slots[slot_idx]
             if self.use_aux_heads:
@@ -354,6 +411,29 @@ class MinizeroDadaLoader:
         return self._buffer_slots[slot_idx]
 
     def _start_sample_raw(self, slot_idx):
+        if self.use_multiselect:
+            buf = self._buffer_slots[slot_idx]
+            ms_args = (
+                buf["ms_cand_tgt"],
+                buf["ms_cand_pct"],
+                buf["ms_cand_pmask"],
+                buf["ms_cand_fmask"],
+                buf["ms_cand_weight"],
+                buf["ms_legal_pmask"],
+                buf["ms_legal_fmask"],
+                buf["ms_fleet_tgt"],
+                self.ms_max_cands,
+            )
+            if self.use_aux_heads:
+                self.data_loader.start_sample_data_ms_aux(
+                    *self._slot_args(slot_idx),
+                    *ms_args,
+                    buf["aux_own"],
+                    buf["aux_prod_share"],
+                )
+            else:
+                self.data_loader.start_sample_data_ms(*self._slot_args(slot_idx), *ms_args)
+            return
         if self.use_pct_head:
             buf = self._buffer_slots[slot_idx]
             if self.use_aux_heads:
@@ -410,7 +490,7 @@ class MinizeroDadaLoader:
                 (bs, -1, py.get_nn_num_action_feature_channels(), py.get_nn_hidden_channel_height(), py.get_nn_hidden_channel_width()),
                 device,
             )
-            pol_dim = self.pair_action_size if self.use_pct_head else py.get_nn_action_size()
+            pol_dim = self.pair_action_size if (self.use_pct_head or self.use_multiselect) else py.get_nn_action_size()
             policy = self._to_device(buf["policy"], (bs, -1, pol_dim), device)
             value = self._to_device(buf["value"], (bs, -1, py.get_nn_discrete_value_size()), device)
             reward = None if buf["reward"] is None else self._to_device(buf["reward"], (bs, -1, py.get_nn_discrete_value_size()), device)
@@ -428,7 +508,67 @@ class MinizeroDadaLoader:
                 aux_own = self._to_device(buf["aux_own"], (bs, self.entity_max_planets, self.aux_num_horizons), device)
                 aux_prod_share = self._to_device(buf["aux_prod_share"], (bs, self.aux_num_horizons), device)
                 aux_batch = (aux_own, aux_prod_share)
-        return features, action_features, policy, value, reward, loss_scale, sampled_index, pct_batch, entity_counts, aux_batch
+            ms_batch = None
+            if self.use_multiselect:
+                k_c = self.ms_max_cands
+                p_act_u = entity_counts[0] if entity_counts is not None else self.entity_max_planets
+                f_own_u = entity_counts[1] if entity_counts is not None else self.entity_max_fleets_per_side
+                dev_key = str(device)
+                consts = self._ms_device_consts.get(dev_key)
+                if consts is None:
+                    bit_masks_np = np.left_shift(np.uint64(1), np.arange(64, dtype=np.uint64)).view(np.int64)
+                    bit_masks_t = torch.from_numpy(bit_masks_np.copy()).to(device)
+                    p_ids_t = torch.arange(64, dtype=torch.int32, device=device)
+                    consts = (bit_masks_t, p_ids_t)
+                    self._ms_device_consts[dev_key] = consts
+                bit_masks_t, p_ids_t = consts
+
+                cand_tgt = self._to_device(buf["ms_cand_tgt"], (bs, k_c), device)
+                cand_pct = self._to_device(buf["ms_cand_pct"], (bs, k_c), device)
+                cand_weight = self._to_device(buf["ms_cand_weight"], (bs, k_c), device)
+                cand_pm = self._to_device(buf["ms_cand_pmask"].view(np.int64), (bs, k_c), device)
+                legal_pm = self._to_device(buf["ms_legal_pmask"].view(np.int64), (bs,), device)
+
+                p_masks = bit_masks_t[:p_act_u]
+                pmask_bits = ((cand_pm.unsqueeze(-1) & p_masks) != 0).to(torch.float32)
+                legal_p_base = (legal_pm.unsqueeze(-1) & p_masks) != 0
+                cand_legal_p = legal_p_base.unsqueeze(1) & (p_ids_t[:p_act_u].view(1, 1, p_act_u) != cand_tgt.unsqueeze(-1))
+                sel_n_planets = pmask_bits.sum(dim=-1)
+
+                if f_own_u > 0:
+                    cand_fm = self._to_device(buf["ms_cand_fmask"].view(np.int64), (bs, k_c), device)
+                    legal_fm = self._to_device(buf["ms_legal_fmask"].view(np.int64), (bs,), device)
+                    fleet_tgt_full = buf["ms_fleet_tgt"].reshape(bs, self.entity_max_fleets_per_side)
+                    fleet_tgt_slice = np.ascontiguousarray(fleet_tgt_full[:, :f_own_u])
+                    fleet_tgt = self._to_device(fleet_tgt_slice, (bs, f_own_u), device)
+
+                    f_masks = bit_masks_t[:f_own_u]
+                    fmask_bits = ((cand_fm.unsqueeze(-1) & f_masks) != 0).to(torch.float32)
+                    legal_f_base = (legal_fm.unsqueeze(-1) & f_masks) != 0
+                    cand_legal_f = legal_f_base.unsqueeze(1) & (fleet_tgt.unsqueeze(1) != cand_tgt.unsqueeze(-1))
+                    sel_target = torch.cat([pmask_bits, fmask_bits], dim=-1)
+                    sel_legal = torch.cat([cand_legal_p, cand_legal_f], dim=-1).to(torch.float32)
+                    sel_n_fleets = fmask_bits.sum(dim=-1)
+                else:
+                    sel_target = pmask_bits
+                    sel_legal = cand_legal_p.to(torch.float32)
+                    sel_n_fleets = torch.zeros((bs, k_c), dtype=torch.float32, device=device)
+
+                has_planet_send = (cand_pm != 0).to(torch.float32)
+                ms_batch = (
+                    cand_tgt,
+                    cand_pct,
+                    cand_weight,
+                    pmask_bits,
+                    sel_target,
+                    sel_legal,
+                    has_planet_send,
+                    sel_n_planets,
+                    sel_n_fleets,
+                    p_act_u,
+                    f_own_u,
+                )
+        return features, action_features, policy, value, reward, loss_scale, sampled_index, pct_batch, entity_counts, aux_batch, ms_batch
 
     def sample_data(self, device='cpu'):
         return self._pack_batch(self._sample_raw(0), device)
@@ -517,22 +657,25 @@ class Model:
                                       use_aux_heads=(
                                           (float(py.get_aux_ownership_loss_scale()) if hasattr(py, "get_aux_ownership_loss_scale") else 0.0) > 0.0
                                           or (float(py.get_aux_prod_share_loss_scale()) if hasattr(py, "get_aux_prod_share_loss_scale") else 0.0) > 0.0
-                                      ))
+                                      ),
+                                      enable_multiselect=bool(py.get_env_galcon_enable_multiselect()) if hasattr(py, "get_env_galcon_enable_multiselect") else False,
+                                      multiselect_hidden_dim=int(py.get_nn_multiselect_hidden_dim()) if hasattr(py, "get_nn_multiselect_hidden_dim") else 80)
         with _GpuProcessLock.hold(self.device):
             self.network.to(self.device)
             use_fused = (self.device.type == "cuda")
+            trainable_params = [p for p in self.network.parameters() if p.requires_grad]
             if py.get_optimizer().lower() == "adam":
-                self.optimizer = optim.Adam(self.network.parameters(),
+                self.optimizer = optim.Adam(trainable_params,
                                             lr=py.get_learning_rate(),
                                             weight_decay=py.get_weight_decay(),
                                             fused=use_fused)
             elif py.get_optimizer().lower() == "adamw":
-                self.optimizer = optim.AdamW(self.network.parameters(),
+                self.optimizer = optim.AdamW(trainable_params,
                                              lr=py.get_learning_rate(),
                                              weight_decay=py.get_weight_decay(),
                                              fused=use_fused)
             else:
-                self.optimizer = optim.SGD(self.network.parameters(),
+                self.optimizer = optim.SGD(trainable_params,
                                            lr=py.get_learning_rate(),
                                            momentum=py.get_momentum(),
                                            weight_decay=py.get_weight_decay())
@@ -583,13 +726,20 @@ class Model:
 
 
 def calculate_loss(network_output, label_policy, label_value, label_reward, loss_scale):
-    # policy
+    # policy (mask out PCR fast-search plies whose label_policy is all zeros; normalize by valid count)
+    policy_mask = (label_policy.sum(dim=1) > 1e-6).to(dtype=loss_scale.dtype)
+    valid_policy_count = policy_mask.sum().clamp_min(1.0)
     if py.use_gumbel():
-        loss_policy = (nn.functional.kl_div(nn.functional.log_softmax(network_output["policy_logit"], dim=1), label_policy, reduction='none').sum(dim=1) * loss_scale).mean()
+        per_sample_policy = nn.functional.kl_div(
+            nn.functional.log_softmax(network_output["policy_logit"], dim=1),
+            label_policy,
+            reduction='none',
+        ).sum(dim=1)
     else:
-        loss_policy = -((label_policy * nn.functional.log_softmax(network_output["policy_logit"], dim=1)).sum(dim=1) * loss_scale).mean()
+        per_sample_policy = -(label_policy * nn.functional.log_softmax(network_output["policy_logit"], dim=1)).sum(dim=1)
+    loss_policy = (per_sample_policy * loss_scale * policy_mask).sum() / valid_policy_count
 
-    # value
+    # value (trains on 100% of plies, both full-search and fast-search)
     if py.get_nn_discrete_value_size() == 1:
         loss_value = (nn.functional.mse_loss(network_output["value"], label_value, reduction='none').squeeze(1) * loss_scale).mean()
     else:
@@ -632,9 +782,11 @@ def materialize_training_info(training_info):
 
 def calculate_accuracy(output, label, batch_size):
     with torch.no_grad():
+        valid = label.detach().sum(dim=1) > 1e-6
+        denom = valid.to(dtype=torch.float64).sum().clamp_min(1.0)
         max_output = output.detach().argmax(dim=1)
         max_label = label.detach().argmax(dim=1)
-        return (max_output == max_label).to(dtype=torch.float64).sum() / float(batch_size)
+        return ((max_output == max_label) & valid).to(dtype=torch.float64).sum() / denom
 
 
 def calculate_policy_and_value_diagnostics(network_output, label_policy, label_value, is_scalar_value):
@@ -644,14 +796,16 @@ def calculate_policy_and_value_diagnostics(network_output, label_policy, label_v
         policy_entropy = -(probs * log_probs).sum(dim=1).mean()
 
         target_p = label_policy.detach().clamp_min(0.0)
+        valid_f = (target_p.sum(dim=1) > 1e-6).to(dtype=target_p.dtype)
+        valid_denom = valid_f.sum().clamp_min(1.0)
         safe_target_log_p = torch.where(
             target_p > 0,
             torch.log(target_p.clamp_min(1e-12)),
             torch.zeros_like(target_p),
         )
-        target_policy_entropy = -(target_p * safe_target_log_p).sum(dim=1).mean()
+        target_policy_entropy = (-(target_p * safe_target_log_p).sum(dim=1) * valid_f).sum() / valid_denom
         policy_action0_prob = probs[:, 0].mean()
-        target_action0_prob = target_p[:, 0].mean()
+        target_action0_prob = (target_p[:, 0] * valid_f).sum() / valid_denom
 
         result = {
             "policy_entropy": policy_entropy.float(),
@@ -659,13 +813,15 @@ def calculate_policy_and_value_diagnostics(network_output, label_policy, label_v
             "policy_action0_prob": policy_action0_prob.float(),
             "target_action0_prob": target_action0_prob.float(),
         }
+        if hasattr(py, "use_playout_cap_randomization") and py.use_playout_cap_randomization():
+            result["pcr_full_search_rate"] = valid_f.mean().float()
         if is_scalar_value and "value" in network_output:
             result["predicted_values"] = network_output["value"].detach().float().mean()
             result["target_value"] = label_value.detach().float().mean()
     return result
 
 
-def calculate_pct_loss_and_diagnostics(base_net, pct_feat, pct_batch, loss_scale, num_cells):
+def calculate_pct_loss_and_diagnostics(base_net, pct_feat, pct_batch, loss_scale, num_cells, policy_mask=None):
     pct_pair_idx, pct_pair_weight, pct_target = pct_batch
     src_idx = torch.div(pct_pair_idx, num_cells, rounding_mode="floor")
     dst_idx = pct_pair_idx % num_cells
@@ -675,7 +831,11 @@ def calculate_pct_loss_and_diagnostics(base_net, pct_feat, pct_batch, loss_scale
         per_pair = nn.functional.kl_div(pct_log_probs, pct_target, reduction="none").sum(dim=-1)
     else:
         per_pair = -(pct_target * pct_log_probs).sum(dim=-1)
-    loss_pct = ((per_pair * pct_pair_weight).sum(dim=-1) * loss_scale).mean()
+    if policy_mask is None:
+        loss_pct = ((per_pair * pct_pair_weight).sum(dim=-1) * loss_scale).mean()
+    else:
+        pm = policy_mask.to(dtype=loss_scale.dtype)
+        loss_pct = ((per_pair * pct_pair_weight).sum(dim=-1) * loss_scale * pm).sum() / pm.sum().clamp_min(1.0)
 
     with torch.no_grad():
         w = pct_pair_weight.detach()
@@ -699,6 +859,76 @@ def calculate_pct_loss_and_diagnostics(base_net, pct_feat, pct_batch, loss_scale
         "loss_policy_pct": loss_pct,
         "policy_pct_entropy": policy_pct_entropy.float(),
         "target_pct_entropy": target_pct_entropy.float(),
+        "policy_mean_send_pct": policy_mean_send_pct.float(),
+        "target_mean_send_pct": target_mean_send_pct.float(),
+        "accuracy_policy_pct": accuracy_policy_pct.float(),
+    }
+
+
+def calculate_ms_loss_and_diagnostics(base_net, ms_feat, ms_batch, loss_scale, policy_mask=None):
+    (
+        ms_cand_tgt,
+        ms_cand_pct,
+        ms_cand_weight,
+        pmask_bits,
+        sel_target,
+        sel_legal,
+        has_planet_send,
+        sel_n_planets,
+        sel_n_fleets,
+        p_act_u,
+        f_own_u,
+    ) = ms_batch
+
+    sel_logits = base_net.score_multiselect_sel(ms_feat, ms_cand_tgt, p_act_u, f_own_u)  # (B, K, E_act)
+    bce = nn.functional.binary_cross_entropy_with_logits(sel_logits, sel_target, reduction="none")
+    legal_cnt = sel_legal.sum(dim=-1).clamp_min(1.0)
+    per_cand_sel = (bce * sel_legal).sum(dim=-1) / legal_cnt
+
+    pct_logits = base_net.score_multiselect_pct(ms_feat, ms_cand_tgt, pmask_bits)  # (B, K, num_pcts)
+    num_pcts = pct_logits.shape[-1]
+    pct_log_probs = nn.functional.log_softmax(pct_logits, dim=-1)
+    tgt_pct_idx = ms_cand_pct.to(torch.long).clamp(0, num_pcts - 1)
+    ce_pct = -torch.gather(pct_log_probs, -1, tgt_pct_idx.unsqueeze(-1)).squeeze(-1)
+    pct_w = ms_cand_weight * has_planet_send
+
+    if policy_mask is None:
+        loss_ms_sel = ((per_cand_sel * ms_cand_weight).sum(dim=-1) * loss_scale).mean()
+        loss_ms_pct = ((ce_pct * pct_w).sum(dim=-1) * loss_scale).mean()
+    else:
+        pm = policy_mask.to(dtype=loss_scale.dtype)
+        pm_denom = pm.sum().clamp_min(1.0)
+        loss_ms_sel = ((per_cand_sel * ms_cand_weight).sum(dim=-1) * loss_scale * pm).sum() / pm_denom
+        loss_ms_pct = ((ce_pct * pct_w).sum(dim=-1) * loss_scale * pm).sum() / pm_denom
+
+    with torch.no_grad():
+        w = ms_cand_weight.detach()
+        w_sum = w.sum().clamp_min(1e-8)
+        pw = pct_w.detach()
+        pw_sum = pw.sum().clamp_min(1e-8)
+
+        pred_sel = (sel_logits.detach() > 0.0).float()
+        cand_acc = ((pred_sel == sel_target) * sel_legal).sum(dim=-1) / legal_cnt
+        ms_sel_accuracy = (cand_acc * w).sum() / w_sum
+        ms_avg_planets_selected = (sel_n_planets * w).sum() / w_sum
+        ms_avg_fleets_selected = (sel_n_fleets * w).sum() / w_sum
+
+        probs = pct_log_probs.detach().exp()
+        pred_ent = -(probs * pct_log_probs.detach()).sum(dim=-1)
+        policy_pct_entropy = (pred_ent * pw).sum() / pw_sum
+        pct_grid = torch.arange(1, num_pcts + 1, device=pct_logits.device, dtype=pct_logits.dtype) / float(num_pcts)
+        policy_mean_send_pct = ((probs * pct_grid).sum(dim=-1) * pw).sum() / pw_sum
+        target_mean_send_pct = (((tgt_pct_idx.float() + 1.0) / float(num_pcts)) * pw).sum() / pw_sum
+        accuracy_policy_pct = ((pct_logits.detach().argmax(dim=-1) == tgt_pct_idx).float() * pw).sum() / pw_sum
+
+    return loss_ms_sel, loss_ms_pct, {
+        "loss_ms_sel": loss_ms_sel,
+        "loss_ms_pct": loss_ms_pct,
+        "loss_policy_pct": loss_ms_pct,
+        "ms_sel_accuracy": ms_sel_accuracy.float(),
+        "ms_avg_planets_selected": ms_avg_planets_selected.float(),
+        "ms_avg_fleets_selected": ms_avg_fleets_selected.float(),
+        "policy_pct_entropy": policy_pct_entropy.float(),
         "policy_mean_send_pct": policy_mean_send_pct.float(),
         "target_mean_send_pct": target_mean_send_pct.float(),
         "accuracy_policy_pct": accuracy_policy_pct.float(),
@@ -741,7 +971,7 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
         elif warmup_steps > 0 and model.training_step == warmup_steps:
             for pg in model.optimizer.param_groups:
                 pg["lr"] = base_lr
-        features, action_features, label_policy, label_value, label_reward, loss_scale, sampled_index, pct_batch, entity_counts, aux_batch = batch
+        features, action_features, label_policy, label_value, label_reward, loss_scale, sampled_index, pct_batch, entity_counts, aux_batch, ms_batch = batch
 
         if entity_counts is not None and entity_counts not in model.seen_entity_shapes:
             model.seen_entity_shapes.add(entity_counts)
@@ -786,9 +1016,21 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
                         fn_fwd = model.network if model.nan_guard_disable_compile else model.train_forward
                         network_output = fn_fwd(features)
                 loss_policy_pair, loss_value, _ = calculate_loss(network_output, label_policy[:, 0], label_value[:, 0], None, loss_scale)
-                if pct_batch is not None and "pct_feat" in network_output:
+                policy_mask = (label_policy[:, 0].sum(dim=1) > 1e-6).to(dtype=loss_scale.dtype)
+                if ms_batch is not None and "ms_feat" in network_output:
+                    loss_ms_sel, loss_ms_pct, ms_diag = calculate_ms_loss_and_diagnostics(
+                        base_net, network_output["ms_feat"], ms_batch, loss_scale, policy_mask=policy_mask
+                    )
+                    ms_sel_scale = float(py.get_multiselect_sel_loss_scale()) if hasattr(py, "get_multiselect_sel_loss_scale") else 1.0
+                    ms_pct_scale = float(py.get_multiselect_pct_loss_scale()) if hasattr(py, "get_multiselect_pct_loss_scale") else 0.5
+                    loss_policy = loss_policy_pair + ms_sel_scale * loss_ms_sel + ms_pct_scale * loss_ms_pct
+                    step_metrics['loss_ms_tgt'] = loss_policy_pair
+                    step_metrics['loss_policy_pair'] = loss_policy_pair
+                    for mk, mv in ms_diag.items():
+                        step_metrics[mk] = mv
+                elif pct_batch is not None and "pct_feat" in network_output:
                     loss_policy_pct, pct_diag = calculate_pct_loss_and_diagnostics(
-                        base_net, network_output["pct_feat"], pct_batch, loss_scale, num_cells
+                        base_net, network_output["pct_feat"], pct_batch, loss_scale, num_cells, policy_mask=policy_mask
                     )
                     loss_policy = loss_policy_pair + loss_policy_pct
                     step_metrics['loss_policy_pair'] = loss_policy_pair

@@ -2,7 +2,10 @@
 #include <algorithm>
 #include <limits>
 #include <memory>
+#include <string>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace minizero::actor {
 
@@ -30,11 +33,46 @@ std::string GumbelZero::getMCTSPolicy(const std::shared_ptr<MCTS>& mcts) const
         }
     }
     value_pi = (mcts->getRootNode()->getChild(0)->getAction().getPlayer() == env::charToPlayer(config::actor_mcts_value_flipping_player) ? -value_pi : value_pi);
+    const int max_sim = std::max(1, mcts->getMaxSimulation());
     float non_visited_node_value = (pi_sum > 0.0f)
-                                       ? 1.0f / (1 + config::actor_num_simulation) * (value_pi + (config::actor_num_simulation / pi_sum) * q_sum)
+                                       ? 1.0f / (1 + max_sim) * (value_pi + (max_sim / pi_sum) * q_sum)
                                        : value_pi;
 
     // calculate completed Q-values
+#if GALCON
+    if (config::env_galcon_enable_multiselect) {
+        std::vector<std::pair<std::string, float>> new_logits;
+        new_logits.reserve(static_cast<size_t>(mcts->getRootNode()->getNumChildren()));
+        float max_logit = -std::numeric_limits<float>::max();
+        float max_child_count = 0;
+        for (int i = 0; i < mcts->getRootNode()->getNumChildren(); ++i) { max_child_count = fmax(max_child_count, mcts->getRootNode()->getChild(i)->getCount()); }
+        for (int i = 0; i < mcts->getRootNode()->getNumChildren(); ++i) {
+            MCTSNode* child = mcts->getRootNode()->getChild(i);
+            float value = (child->getCount() == 0 ? non_visited_node_value : child->getNormalizedMean(mcts->getTreeValueBound(), discount));
+            float logit_without_noise = child->getPolicyLogit() - child->getPolicyNoise();
+            float score = logit_without_noise + (config::actor_gumbel_sigma_visit_c + max_child_count) * config::actor_gumbel_sigma_scale_c * value;
+            new_logits.emplace_back(child->getAction().toConsoleString(), score);
+            max_logit = fmax(max_logit, score);
+        }
+
+        std::sort(new_logits.begin(), new_logits.end(), [](const auto& a, const auto& b) {
+            return a.second > b.second;
+        });
+        const size_t max_entries = static_cast<size_t>(std::max(8, mcts->getGumbelSampleSize()));
+        if (new_logits.size() > max_entries) { new_logits.resize(max_entries); }
+
+        std::ostringstream oss;
+        bool first = true;
+        for (auto& logit : new_logits) {
+            logit.second = logit.second - max_logit;
+            if (logit.second < -7.0f) { continue; }
+            if (!first) { oss << ","; }
+            first = false;
+            oss << logit.first << ":" << exp(logit.second);
+        }
+        return oss.str();
+    }
+#endif
     std::unordered_map<int, float> new_logits;
     float max_logit = -std::numeric_limits<float>::max();
     float max_child_count = 0;
@@ -93,14 +131,16 @@ std::vector<MCTSNode*> GumbelZero::selection(const std::shared_ptr<MCTS>& mcts)
 
 void GumbelZero::sequentialHalving(const std::shared_ptr<MCTS>& mcts)
 {
+    const int max_sim = std::max(1, mcts->getMaxSimulation());
+    const int gumbel_m = std::max(1, mcts->getGumbelSampleSize());
     if (mcts->getNumSimulation() == 1) {
         // collect candidates
         candidates_.clear();
         for (int i = 0; i < mcts->getRootNode()->getNumChildren(); ++i) { candidates_.push_back(mcts->getRootNode()->getChild(i)); }
         sort(candidates_.begin(), candidates_.end(), [](const MCTSNode* lhs, const MCTSNode* rhs) { return lhs->getPolicyLogit() > rhs->getPolicyLogit(); });
-        if (static_cast<int>(candidates_.size()) > config::actor_gumbel_sample_size) { candidates_.resize(config::actor_gumbel_sample_size); }
-        sample_size_ = std::max(1, config::actor_gumbel_sample_size);
-        simulation_budget_ = std::max(1.0, std::floor(config::actor_num_simulation / (std::log2(std::max(2, config::actor_gumbel_sample_size)) * sample_size_)));
+        if (static_cast<int>(candidates_.size()) > gumbel_m) { candidates_.resize(gumbel_m); }
+        sample_size_ = gumbel_m;
+        simulation_budget_ = std::max(1.0, std::floor(max_sim / (std::log2(std::max(2, gumbel_m)) * sample_size_)));
     } else {
         bool all_candidates_reach_budget = true;
         for (auto node : candidates_) {
@@ -110,7 +150,7 @@ void GumbelZero::sequentialHalving(const std::shared_ptr<MCTS>& mcts)
         }
 
         if (all_candidates_reach_budget) {
-            int next_budget = std::floor(config::actor_num_simulation / (std::log2(std::max(2, config::actor_gumbel_sample_size)) * sample_size_ / 2));
+            int next_budget = std::floor(max_sim / (std::log2(std::max(2, gumbel_m)) * sample_size_ / 2));
             if (next_budget > 0 && sample_size_ > 2) {
                 sample_size_ /= 2;
                 assert(sample_size_ > 0);
