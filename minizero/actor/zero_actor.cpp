@@ -636,7 +636,7 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
         };
 
         std::vector<float> raw_pct;
-        auto pick_pct = [&](int tgt_idx, uint64_t pmask, bool greedy, int& out_pct_idx, double& out_log_pi_pct) {
+        auto pick_pct = [&](int tgt_idx, uint64_t pmask, bool greedy, double pct_inv_temp, int& out_pct_idx, double& out_log_pi_pct) {
             if (pmask == 0ULL || num_pcts <= 1) {
                 out_pct_idx = 0;
                 out_log_pi_pct = 0.0;
@@ -667,10 +667,10 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
             std::vector<double> beta_p(static_cast<size_t>(legal_cnt));
             double max_s = -std::numeric_limits<double>::infinity();
             for (int k = 0; k < legal_cnt; ++k) {
-                max_s = std::max(max_s, static_cast<double>(raw_pct[static_cast<size_t>(min_pct + k)]) * inv_temp);
+                max_s = std::max(max_s, static_cast<double>(raw_pct[static_cast<size_t>(min_pct + k)]) * pct_inv_temp);
             }
             for (int k = 0; k < legal_cnt; ++k) {
-                beta_p[static_cast<size_t>(k)] = std::exp(static_cast<double>(raw_pct[static_cast<size_t>(min_pct + k)]) * inv_temp - max_s);
+                beta_p[static_cast<size_t>(k)] = std::exp(static_cast<double>(raw_pct[static_cast<size_t>(min_pct + k)]) * pct_inv_temp - max_s);
             }
             std::discrete_distribution<int> pct_dist(beta_p.begin(), beta_p.end());
             const int chosen_k = pct_dist(utils::Random::generator_);
@@ -738,7 +738,7 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
                 if (pmask == 0ULL && fmask == 0ULL) { fallback_best_entity(sel, pmask, fmask); }
                 int pct_idx = 0;
                 double dummy_lp = 0.0;
-                pick_pct(t, pmask, /*greedy=*/true, pct_idx, dummy_lp);
+                pick_pct(t, pmask, /*greedy=*/true, 1.0, pct_idx, dummy_lp);
                 best_act = Action::makeMultiselect(env_transition.getTurn(), static_cast<int16_t>(t), static_cast<int8_t>(pct_idx), pmask, fmask);
             }
             std::vector<MCTS::ActionCandidate> out;
@@ -750,6 +750,9 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
         const int base_samples = (current_sampled_action_size_ > 0) ? current_sampled_action_size_ : config::actor_sampled_action_size;
         const int num_samples = std::max(1, (explore_root && config::actor_sampled_root_action_size > 0) ? std::max(base_samples, config::actor_sampled_root_action_size) : base_samples);
         const double inv_mask_temp = explore_root ? inv_mask_temp_cfg : 1.0;
+        const double inv_pct_temp = (explore_root && config::actor_multiselect_pct_temp > 0.0f)
+                                        ? (1.0 / static_cast<double>(std::max(1e-3f, config::actor_multiselect_pct_temp)))
+                                        : inv_temp;
         const bool greedy_first = config::actor_multiselect_greedy_first_draw || !explore_root;
         const bool flip_on_collision = explore_root && config::actor_multiselect_flip_on_collision;
         const double w_mask = static_cast<double>(config::actor_multiselect_mask_prior_weight);
@@ -870,7 +873,7 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
 
             int pct_idx = 0;
             double log_pi_pct = 0.0;
-            pick_pct(t, pmask, greedy_draw, pct_idx, log_pi_pct);
+            pick_pct(t, pmask, greedy_draw, inv_pct_temp, pct_idx, log_pi_pct);
             ++sel.draw_count;
 
             const double mean_bern_lp = compute_mean_bern_logp(sel, pmask, fmask);

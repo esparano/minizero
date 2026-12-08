@@ -989,3 +989,125 @@ def test_v5_discrete_flow_fullattack_timeline_and_e2e(tmp_path):
     assert res.returncode == 0, f"v5_pcr smoke failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
     op_log = (run_dir / "op.log").read_text()
     assert "loss_ms_tgt:" in op_log and "pcr_full_search_rate:" in op_log and "NaN-Guard" not in op_log
+
+
+def test_ms_pct_exploration_temperature(tmp_path: Path):
+    """Verify actor_multiselect_pct_temp widens root pct sampling without affecting eval mode."""
+    from build.galcon import minizero_py as mz_py
+    from minizero.network.py.create_network import create_network
+
+    assert mz_py.load_config_string(_load_ms_cfg_str(num_planets=8, max_steps=60))
+    env = mz_py.Environment()
+    env.reset_seed(42)
+
+    net = create_network(
+        game_name=env.name(),
+        num_input_channels=mz_py.get_nn_num_input_channels(),
+        input_channel_height=mz_py.get_nn_input_channel_height(),
+        input_channel_width=mz_py.get_nn_input_channel_width(),
+        num_hidden_channels=32,
+        hidden_channel_height=mz_py.get_nn_hidden_channel_height(),
+        hidden_channel_width=mz_py.get_nn_hidden_channel_width(),
+        num_action_feature_channels=mz_py.get_nn_num_action_feature_channels(),
+        num_blocks=2,
+        action_size=mz_py.get_nn_action_size(),
+        num_value_hidden_channels=32,
+        discrete_value_size=mz_py.get_nn_discrete_value_size(),
+        network_type_name="alphazero",
+        norm_type="LN",
+        policy_head_type="factored_spatial",
+        policy_head_embed_dim=32,
+        block_type="entity_transformer_fast",
+        num_send_pcts=20,
+        pair_action_size=mz_py.get_nn_pair_action_size(),
+        pct_head_hidden_dim=32,
+        max_planets=64,
+        max_fleets_per_side=50,
+        use_aux_heads=True,
+        enable_multiselect=True,
+        multiselect_hidden_dim=32,
+    )
+    # Force a collapsed pct head (+10 logit on index 13 = 70% sends), active planet send, no PASS.
+    with torch.no_grad():
+        net.ms_target_head.tgt_out.weight.zero_()
+        net.ms_target_head.tgt_out.bias.fill_(2.0)
+        net.ms_target_head.pass_fc2.weight.zero_()
+        net.ms_target_head.pass_fc2.bias.fill_(-10.0)
+        net.ms_sel_head.out_fc.weight.zero_()
+        net.ms_sel_head.out_fc.bias.fill_(2.0)
+        net.ms_pct_head.out_fc.weight.zero_()
+        net.ms_pct_head.out_fc.bias.zero_()
+        net.ms_pct_head.out_fc.bias[13] = 10.0  # 70%
+    net.eval()
+
+    pt_path = tmp_path / "ms_collapsed_pct.pt"
+    torch.jit.script(net).save(str(pt_path))
+
+    def sample_pcts(pct_temp: float, gumbel_noise: bool, n_trials: int = 24) -> list[int]:
+        cfg_lines = _load_ms_cfg_str(num_planets=8, max_steps=60).replace(":", "\n") + "\n" + "\n".join([
+            "program_seed=123",
+            "program_auto_seed=false",
+            "program_quiet=true",
+            "actor_num_simulation=8",
+            "actor_use_gumbel=true",
+            f"actor_use_gumbel_noise={'true' if gumbel_noise else 'false'}",
+            "actor_use_dirichlet_noise=false",
+            "actor_gumbel_sample_size=8",
+            "actor_use_sampled_actions=true",
+            "actor_sampled_action_size=8",
+            "actor_sampled_root_action_size=16",
+            "actor_sampled_with_replacement=true",
+            "actor_sampled_root_temperature=1.25",
+            "actor_multiselect_mask_temp=1.0",
+            f"actor_multiselect_pct_temp={pct_temp}",
+            "actor_multiselect_greedy_first_draw=true",
+            "actor_multiselect_flip_on_collision=false",
+            "actor_multiselect_mask_prior_weight=0.35",
+            "actor_multiselect_pct_prior_weight=0.0",
+            "actor_select_action_by_count=true",
+            "actor_select_action_by_softmax_count=false",
+            "nn_num_blocks=2",
+            "nn_num_hidden_channels=32",
+            "nn_num_value_hidden_channels=32",
+            "nn_block_type=entity_transformer_fast",
+            "nn_multiselect_hidden_dim=32",
+            "nn_entity_slice_mode=bucket",
+            f"nn_file_name={pt_path}",
+        ])
+        cfg_file = tmp_path / f"pct_t{pct_temp}_n{int(gumbel_noise)}.cfg"
+        cfg_file.write_text(cfg_lines)
+        cmds = ["reset_seed 42"] + ["reg_genmove b"] * n_trials + ["quit"]
+        env_vars = os.environ.copy()
+        env_vars["CUDA_VISIBLE_DEVICES"] = ""
+        env_vars["OMP_NUM_THREADS"] = "1"
+        res = subprocess.run(
+            [str(ROOT / "build" / "galcon" / "minizero_galcon"), "-mode", "console", "-conf_file", str(cfg_file)],
+            input="\n".join(cmds) + "\n",
+            capture_output=True,
+            text=True,
+            env=env_vars,
+            timeout=60,
+        )
+        assert res.returncode == 0, f"console failed:\n{res.stderr}"
+        pcts = []
+        for line in res.stdout.splitlines():
+            line = line.strip()
+            if line.startswith("= MS"):
+                tok = line[2:].strip()
+                parts = tok[2:].split("_")
+                pcts.append(int(parts[1]))
+        assert len(pcts) == n_trials, f"Expected {n_trials} MS moves, got {len(pcts)}: {res.stdout}"
+        return pcts
+
+    # 1. Default pct_temp=0.0 inherits tau_root=1.25 -> collapsed +10 spike stays almost entirely on 70%
+    pcts_default = sample_pcts(0.0, gumbel_noise=True)
+    assert pcts_default.count(70) >= 22, f"Expected collapsed pct at pct_temp=0.0, got {pcts_default}"
+
+    # 2. High pct_temp=8.0 widens exploration across distinct send percentages on stochastic root draws
+    pcts_heated = sample_pcts(8.0, gumbel_noise=True)
+    assert len(set(pcts_heated)) >= 4, f"Expected diverse pcts at pct_temp=8.0, got {pcts_heated}"
+    assert pcts_heated.count(70) < len(pcts_heated), f"Expected non-70% exploration, got {pcts_heated}"
+
+    # 3. Eval mode (gumbel_noise=false) MUST ignore pct_temp and stay sharp on 70%
+    pcts_eval = sample_pcts(8.0, gumbel_noise=False)
+    assert all(p == 70 for p in pcts_eval), f"Eval mode leaked pct_temp! got {pcts_eval}"
