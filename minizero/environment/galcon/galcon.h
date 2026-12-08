@@ -210,6 +210,7 @@ private:
     int physics_substeps_;
     int fleet_top_k_;
     int landing_bucket_mode_;
+    int feature_version_ = 1;
     bool enable_fleet_redirection_;
     bool enable_multiselect_;
     bool multiselect_allow_joint_ = false;
@@ -243,6 +244,9 @@ private:
 
     std::vector<double> bucket_lowers_;
     std::vector<double> bucket_uppers_;
+    std::vector<float> cached_raw_dist_;
+    std::vector<float> cached_obs_dist_;
+    int cached_dist_np_ = 0;
 
     SimState* sim_state_;
     uint32_t map_seed_;

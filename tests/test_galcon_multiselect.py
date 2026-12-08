@@ -571,6 +571,7 @@ def test_step_frac_disabled_and_simultaneous_resign_e2e(tmp_path):
             "zero_num_parallel_games=4",
             "zero_num_threads=2",
             "learner_training_step=2",
+            "learner_training_display_step=2",
             "learner_batch_size=8",
             "learner_num_thread=2",
             "env_galcon_num_planets=8",
@@ -599,3 +600,99 @@ def test_step_frac_disabled_and_simultaneous_resign_e2e(tmp_path):
         assert len(moves) == 2, f"Expected immediate resign after tick 0 (2 half-plies), got {len(moves)}: {g[:120]}"
         assert ("RE[1]" in g) or ("RE[-1]" in g), f"Expected decisive resign RE tag in {g[:120]}"
     assert "NaN-Guard" not in (run_dir / "op.log").read_text()
+
+
+def test_v2_core_and_v2_dfull_schemas_e2e(tmp_path):
+    """Verify compact v2_core (65 ch) and v2_dfull (67 ch) feature invariants + 1-iter PCR+resign CPU training."""
+    from build.galcon import minizero_py as mz_py
+
+    # 1. v2_core (version=2): 63 entity + 2 turn = 65 channels
+    assert mz_py.load_config_string(_load_ms_cfg_str(num_planets=8, max_steps=60) + ":env_galcon_feature_version=2")
+    assert mz_py.get_nn_num_input_channels() == 65
+    env2 = mz_py.Environment()
+    env2.reset_seed(123)
+    assert env2.step_simultaneous(["MS2_50_1_0"], ["MS3_50_2_0"])
+    env2.set_turn(1)
+    f2 = np.array(env2.features(0), dtype=np.float32)
+    assert f2.shape[0] == 65 and np.isfinite(f2).all()
+    # Global scale populated on planet ch 9 & 16 and fleet ch 9 & 5
+    assert float(f2[9, 0, 0]) > 0.0 and float(f2[16, 0, 0]) > 0.0
+    assert abs(float(f2[9, 0, 0]) - float(f2[9, 64, 0])) < 1e-6
+    assert abs(float(f2[16, 0, 0]) - float(f2[5, 64, 0])) < 1e-6
+    # nearby_fleets (37..50) >= inc_fleets (23..36) everywhere
+    assert float(np.min(f2[37:51, :8, 0] - f2[23:37, :8, 0])) >= -1e-6
+
+    # 2. v2_dfull (version=3): 65 entity + 2 turn = 67 channels, signed FullAttack min_net / end_net
+    assert mz_py.load_config_string(_load_ms_cfg_str(num_planets=8, max_steps=60) + ":env_galcon_feature_version=3")
+    assert mz_py.get_nn_num_input_channels() == 67
+    env3 = mz_py.Environment()
+    env3.reset_seed(123)
+    planets = env3.get_planets()
+    p_id = [int(p["id"]) for p in planets]
+    # P1 overwhelmingly strong (p0=200 ships), P2 weak (p1=10 ships)
+    p_owner = [1, 2, 0, 0, 0, 0, 0, 0]
+    p_ships = [200.0, 10.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0]
+    p_x = [float(p["x"]) for p in planets]
+    p_y = [float(p["y"]) for p in planets]
+    p_prod = [100.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0]
+    p_radius = [float(p["radius"]) for p in planets]
+    env3.reset_with_planets(p_id, p_owner, p_ships, p_x, p_y, p_prod, p_radius, 123)
+    env3.set_turn(1)
+    f3_p1 = np.array(env3.features(0), dtype=np.float32)
+    assert f3_p1.shape[0] == 67 and np.isfinite(f3_p1).all()
+    # From P1's perspective: both min_net (ch 63) and end_net (ch 64) on p0 must be strictly positive
+    assert float(f3_p1[63, 0, 0]) > 0.1 and float(f3_p1[64, 0, 0]) > 0.1
+    # From P2's perspective: both min_net and end_net on p0 must be strictly negative
+    env3.set_turn(2)
+    f3_p2 = np.array(env3.features(0), dtype=np.float32)
+    assert float(f3_p2[63, 0, 0]) < -0.1 and float(f3_p2[64, 0, 0]) < -0.1
+
+    # 3. 1-iter CPU e2e smoke with galcon_20p_v2_dfull_pcr.cfg (v3 + PCR + resign)
+    cfg_path = tmp_path / "v2_dfull_pcr_smoke.cfg"
+    cfg_path.write_text(
+        (ROOT / "cfg" / "galcon_20p_v2_dfull_pcr.cfg").read_text()
+        + "\n"
+        + "\n".join([
+            "nn_num_blocks=2",
+            "nn_num_hidden_channels=32",
+            "nn_num_value_hidden_channels=32",
+            "nn_policy_head_embed_dim=32",
+            "nn_pct_head_hidden_dim=32",
+            "nn_multiselect_hidden_dim=32",
+            "nn_use_bf16=false",
+            "learner_torch_compile=",
+            "actor_num_simulation=8",
+            "actor_pcr_fast_simulations=4",
+            "actor_pcr_full_simulations=8",
+            "actor_gumbel_sample_size=4",
+            "actor_pcr_full_gumbel_sample_size=4",
+            "actor_sampled_action_size=4",
+            "actor_sampled_root_action_size=8",
+            "zero_num_games_per_iteration=4",
+            "zero_num_parallel_games=4",
+            "zero_num_threads=2",
+            "learner_training_step=2",
+            "learner_training_display_step=2",
+            "learner_batch_size=8",
+            "learner_num_thread=2",
+            "env_galcon_num_planets=8",
+            "env_galcon_max_episode_steps=30",
+        ])
+        + "\n"
+    )
+    run_dir = tmp_path / f"pytest_v2_dfull_{os.getpid()}"
+    env_vars = os.environ.copy()
+    env_vars["SP_BATCH"] = "4"
+    env_vars["SP_THREADS"] = "2"
+    env_vars["ENABLE_ELO"] = "0"
+    res = subprocess.run(
+        ["bash", str(ROOT / "scripts" / "train-galcon.sh"), str(run_dir), "1", str(cfg_path), "cpu", "19877"],
+        cwd=str(ROOT),
+        env=env_vars,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert res.returncode == 0, f"v2_dfull_pcr smoke failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    op_log = (run_dir / "op.log").read_text()
+    assert "loss_ms_tgt:" in op_log and "pcr_full_search_rate:" in op_log and "NaN-Guard" not in op_log

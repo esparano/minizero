@@ -148,6 +148,7 @@ extern float env_galcon_min_aspect_ratio;
 extern float env_galcon_max_aspect_ratio;
 extern bool env_galcon_dynamic_horizon;
 extern bool env_galcon_dynamic_gamma;
+extern int env_galcon_feature_version;
 extern float env_go_komi;
 extern std::string env_go_ko_rule;
 extern std::string env_go_scoring_rule;

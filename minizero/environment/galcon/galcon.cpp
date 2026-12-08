@@ -374,6 +374,7 @@ void GalconEnv::initConfig()
     physics_substeps_ = std::max(1, config::env_galcon_physics_substeps);
     fleet_top_k_ = config::env_galcon_fleet_top_k;
     landing_bucket_mode_ = config::env_galcon_landing_buckets;
+    feature_version_ = config::env_galcon_feature_version;
     enable_fleet_redirection_ = config::env_galcon_enable_fleet_redirection;
     enable_multiselect_ = is_entity_mode_ && config::env_galcon_enable_multiselect;
     multiselect_allow_joint_ = config::env_galcon_multiselect_allow_joint;
@@ -434,8 +435,17 @@ void GalconEnv::initConfig()
             pair_policy_size_ = 1 + pair_action_count_ + (enable_fleet_redirection_ ? redir_action_count_ : 0);
             total_num_actions_ = 1 + num_send_pcts_ * pair_action_count_ + (enable_fleet_redirection_ ? redir_action_count_ : 0);
         }
-        // 16 non-bucket planet channels + 2 * n_buckets incoming channels (min 20 for fleet token layout)
-        obs_channels_ = std::max(20, 16 + 2 * static_cast<int>(bucket_lowers_.size()));
+        // Entity obs_channels_:
+        //   v1 (legacy, no step_frac): max(20, 16 + 2 * n_buckets) = 36
+        //   v2 (v2_core):              63 (scale + per-owner + 4-slice inc/nearby fleets [7b] + nearby planets [6b])
+        //   v3 (v2_dfull):             65 (v2_core + 2ch 0.25*asinh Full HiveMind FullAttack [min_net, end_net])
+        if (feature_version_ == 2) {
+            obs_channels_ = 63;
+        } else if (feature_version_ == 3) {
+            obs_channels_ = 65;
+        } else {
+            obs_channels_ = std::max(20, 16 + 2 * static_cast<int>(bucket_lowers_.size()));
+        }
     } else {
         grid_width_ = computeValidatedGridCells(grid_max_x_, grid_square_size_, "env_galcon_grid_max_x");
         grid_height_ = computeValidatedGridCells(grid_max_y_, grid_square_size_, "env_galcon_grid_max_y");
@@ -491,6 +501,7 @@ GalconEnv::GalconEnv(const GalconEnv& other)
       physics_substeps_(other.physics_substeps_),
       fleet_top_k_(other.fleet_top_k_),
       landing_bucket_mode_(other.landing_bucket_mode_),
+      feature_version_(other.feature_version_),
       enable_fleet_redirection_(other.enable_fleet_redirection_),
       enable_multiselect_(other.enable_multiselect_),
       multiselect_allow_joint_(other.multiselect_allow_joint_),
@@ -522,6 +533,9 @@ GalconEnv::GalconEnv(const GalconEnv& other)
       max_expected_eta_(other.max_expected_eta_),
       bucket_lowers_(other.bucket_lowers_),
       bucket_uppers_(other.bucket_uppers_),
+      cached_raw_dist_(other.cached_raw_dist_),
+      cached_obs_dist_(other.cached_obs_dist_),
+      cached_dist_np_(other.cached_dist_np_),
       sim_state_(other.sim_state_ ? sim_clone(other.sim_state_) : nullptr),
       map_seed_(other.map_seed_),
       episode_half_x_(other.episode_half_x_),
@@ -566,6 +580,7 @@ GalconEnv& GalconEnv::operator=(const GalconEnv& other)
     physics_substeps_ = other.physics_substeps_;
     fleet_top_k_ = other.fleet_top_k_;
     landing_bucket_mode_ = other.landing_bucket_mode_;
+    feature_version_ = other.feature_version_;
     enable_fleet_redirection_ = other.enable_fleet_redirection_;
     enable_multiselect_ = other.enable_multiselect_;
     multiselect_allow_joint_ = other.multiselect_allow_joint_;
@@ -597,6 +612,9 @@ GalconEnv& GalconEnv::operator=(const GalconEnv& other)
     max_expected_eta_ = other.max_expected_eta_;
     bucket_lowers_ = other.bucket_lowers_;
     bucket_uppers_ = other.bucket_uppers_;
+    cached_raw_dist_ = other.cached_raw_dist_;
+    cached_obs_dist_ = other.cached_obs_dist_;
+    cached_dist_np_ = other.cached_dist_np_;
     if (other.sim_state_) {
         if (sim_state_) {
             sim_copy_into(other.sim_state_, sim_state_);
@@ -648,6 +666,7 @@ GalconEnv::GalconEnv(GalconEnv&& other) noexcept
       physics_substeps_(other.physics_substeps_),
       fleet_top_k_(other.fleet_top_k_),
       landing_bucket_mode_(other.landing_bucket_mode_),
+      feature_version_(other.feature_version_),
       enable_fleet_redirection_(other.enable_fleet_redirection_),
       enable_multiselect_(other.enable_multiselect_),
       multiselect_allow_joint_(other.multiselect_allow_joint_),
@@ -679,6 +698,9 @@ GalconEnv::GalconEnv(GalconEnv&& other) noexcept
       max_expected_eta_(other.max_expected_eta_),
       bucket_lowers_(std::move(other.bucket_lowers_)),
       bucket_uppers_(std::move(other.bucket_uppers_)),
+      cached_raw_dist_(std::move(other.cached_raw_dist_)),
+      cached_obs_dist_(std::move(other.cached_obs_dist_)),
+      cached_dist_np_(other.cached_dist_np_),
       sim_state_(other.sim_state_),
       map_seed_(other.map_seed_),
       episode_half_x_(other.episode_half_x_),
@@ -725,6 +747,7 @@ GalconEnv& GalconEnv::operator=(GalconEnv&& other) noexcept
     physics_substeps_ = other.physics_substeps_;
     fleet_top_k_ = other.fleet_top_k_;
     landing_bucket_mode_ = other.landing_bucket_mode_;
+    feature_version_ = other.feature_version_;
     enable_fleet_redirection_ = other.enable_fleet_redirection_;
     enable_multiselect_ = other.enable_multiselect_;
     multiselect_allow_joint_ = other.multiselect_allow_joint_;
@@ -756,6 +779,9 @@ GalconEnv& GalconEnv::operator=(GalconEnv&& other) noexcept
     max_expected_eta_ = other.max_expected_eta_;
     bucket_lowers_ = std::move(other.bucket_lowers_);
     bucket_uppers_ = std::move(other.bucket_uppers_);
+    cached_raw_dist_ = std::move(other.cached_raw_dist_);
+    cached_obs_dist_ = std::move(other.cached_obs_dist_);
+    cached_dist_np_ = other.cached_dist_np_;
     sim_state_ = other.sim_state_;
     other.sim_state_ = nullptr;
     map_seed_ = other.map_seed_;
@@ -1020,6 +1046,35 @@ void GalconEnv::resetWithPlanets(const std::vector<GalconPlanetInit>& planets, u
     }
 
     map_seed_ = map_seed;
+    // Cache static planet-to-planet surface distances and obstacle-detour corridor distances once per map.
+    cached_dist_np_ = np;
+    cached_raw_dist_.assign(static_cast<size_t>(np) * static_cast<size_t>(np), 0.0f);
+    cached_obs_dist_.assign(static_cast<size_t>(np) * static_cast<size_t>(np), 0.0f);
+    for (int32_t i = 0; i < np; ++i) {
+        for (int32_t j = i + 1; j < np; ++j) {
+            const double dx = p_x[j] - p_x[i];
+            const double dy = p_y[j] - p_y[i];
+            const double cc = std::hypot(dx, dy);
+            const float raw_d = static_cast<float>(std::max(0.0, cc - p_radius[i] - p_radius[j]));
+            double extra = 0.0;
+            if (cc > 1e-3) {
+                const double inv_cc = 1.0 / cc;
+                for (int32_t k = 0; k < np; ++k) {
+                    if (k == i || k == j) { continue; }
+                    const double proj = ((p_x[k] - p_x[i]) * dx + (p_y[k] - p_y[i]) * dy) * inv_cc;
+                    if (proj <= 0.0 || proj >= cc) { continue; }
+                    const double perp = std::abs((p_x[k] - p_x[i]) * dy - (p_y[k] - p_y[i]) * dx) * inv_cc;
+                    const double clearance = p_radius[k] + 10.0;
+                    if (perp < clearance) { extra += 0.6 * (clearance - perp); }
+                }
+            }
+            const float obs_d = raw_d + static_cast<float>(extra);
+            cached_raw_dist_[static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(j)] = raw_d;
+            cached_raw_dist_[static_cast<size_t>(j) * static_cast<size_t>(np) + static_cast<size_t>(i)] = raw_d;
+            cached_obs_dist_[static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(j)] = obs_d;
+            cached_obs_dist_[static_cast<size_t>(j) * static_cast<size_t>(np) + static_cast<size_t>(i)] = obs_d;
+        }
+    }
     turn_ = Player::kPlayer1;
     actions_.clear();
     observations_.clear();
@@ -2512,7 +2567,8 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
         }
     }
 
-    const int n_buckets = static_cast<int>(bucket_lowers_.size());
+    const bool is_v2_plus = (feature_version_ == 2 || feature_version_ == 3);
+    const int n_buckets = is_v2_plus ? 0 : static_cast<int>(bucket_lowers_.size());
     std::vector<double> inc_fr(static_cast<size_t>(np) * static_cast<size_t>(n_buckets), 0.0);
     std::vector<double> inc_en(static_cast<size_t>(np) * static_cast<size_t>(n_buckets), 0.0);
     const double speed = std::max(1e-6, fleet_speed_);
@@ -2526,7 +2582,7 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
             } else {
                 total_en_ships += f.ships;
             }
-            if (f.tgt_idx >= 0 && f.tgt_idx < np) {
+            if (!is_v2_plus && f.tgt_idx >= 0 && f.tgt_idx < np) {
                 const double dx = view.p_x[f.tgt_idx] - f.cx;
                 const double dy = view.p_y[f.tgt_idx] - f.cy;
                 const double dist = std::hypot(dx, dy);
@@ -2551,9 +2607,10 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
     const float inv_all_prod = static_cast<float>(1.0 / std::max(total_all_prod, 1.0));
     const float my_ships_share = static_cast<float>(total_my_ships / std::max(total_my_ships + total_en_ships, 1.0));
     const float my_prod_share = static_cast<float>(total_my_prod / std::max(total_my_prod + total_en_prod, 1.0));
-    // Channel 9 intentionally zeroed (step_frac permanently disabled to prevent end-of-game buzzer sniping
-    // and ensure train -> live g3 generalization without a countdown clock).
+    // Channel 9: permanently 0.0f in v1 (step_frac disabled); repurposed as total_player_ships_log in v2/v3.
     const float num_planets_log = static_cast<float>(std::log(static_cast<double>(std::max(2, np))) / std::log(64.0));
+    const float total_player_ships_log = static_cast<float>(std::log1p((total_my_ships + total_en_ships) / 100.0) / 3.0);
+    const float total_player_prod_log = static_cast<float>(std::log1p((total_my_prod + total_en_prod) / 200.0) / 3.0);
 
     // Planet tokens: 0 .. np - 1
     for (int32_t i = 0; i < np; ++i) {
@@ -2563,6 +2620,8 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
         const double ships = std::max(0.0, view.p_ships[i]);
         const double prod = std::max(0.0, view.p_prod[i]);
         const double wall_clear = std::max(0.0, std::min(episode_half_x_ - std::abs(view.p_x[i]), episode_half_y_ - std::abs(view.p_y[i]))) / speed;
+        const float ships_log_v = static_cast<float>(std::log1p(ships / 25.0) / 3.0);
+        const float prod_v = static_cast<float>(prod / 100.0);
 
         set(0, i, 1.0f);
         set(1, i, rx);
@@ -2570,19 +2629,305 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
         set(3, i, (own == cur_player) ? 1.0f : 0.0f);
         set(4, i, (own == opp_player) ? 1.0f : 0.0f);
         set(5, i, (own == 0) ? 1.0f : 0.0f);
-        set(6, i, static_cast<float>(std::log1p(ships / 25.0) / 3.0));
+        set(6, i, ships_log_v);
         set(7, i, static_cast<float>(ships) * inv_all_ships);
         set(8, i, static_cast<float>(view.p_radius[i] / speed));
-        set(9, i, 0.0f);
-        set(10, i, static_cast<float>(prod / 100.0));
+        set(9, i, is_v2_plus ? total_player_ships_log : 0.0f);
+        set(10, i, prod_v);
         set(11, i, static_cast<float>(prod) * inv_all_prod);
         set(12, i, my_ships_share);
         set(13, i, my_prod_share);
         set(14, i, num_planets_log);
         set(15, i, static_cast<float>(std::log1p(wall_clear) / 3.0));
-        for (int b = 0; b < n_buckets; ++b) {
-            set(16 + b, i, static_cast<float>(std::log1p(inc_fr[static_cast<size_t>(i) * static_cast<size_t>(n_buckets) + static_cast<size_t>(b)] / 25.0) / 3.0));
-            set(16 + n_buckets + b, i, static_cast<float>(std::log1p(inc_en[static_cast<size_t>(i) * static_cast<size_t>(n_buckets) + static_cast<size_t>(b)] / 25.0) / 3.0));
+        if (!is_v2_plus) {
+            for (int b = 0; b < n_buckets; ++b) {
+                set(16 + b, i, static_cast<float>(std::log1p(inc_fr[static_cast<size_t>(i) * static_cast<size_t>(n_buckets) + static_cast<size_t>(b)] / 25.0) / 3.0));
+                set(16 + n_buckets + b, i, static_cast<float>(std::log1p(inc_en[static_cast<size_t>(i) * static_cast<size_t>(n_buckets) + static_cast<size_t>(b)] / 25.0) / 3.0));
+            }
+        } else {
+            // Compact v2_core channels 16..22: global prod scale + per-owner planet ships & prod
+            set(16, i, total_player_prod_log);
+            set(17, i, (own == cur_player) ? ships_log_v : 0.0f);
+            set(18, i, (own == opp_player) ? ships_log_v : 0.0f);
+            set(19, i, (own == 0) ? ships_log_v : 0.0f);
+            set(20, i, (own == cur_player) ? prod_v : 0.0f);
+            set(21, i, (own == opp_player) ? prod_v : 0.0f);
+            set(22, i, (own == 0) ? prod_v : 0.0f);
+        }
+    }
+
+    if (is_v2_plus) {
+        // Compact v2_core bucket layout:
+        //   ch 23..29: 4-slice inc_friendly[0..6]       [0, 0.25, 0.75, 1.5, 3, 5, 8, inf)
+        //   ch 30..36: 4-slice inc_enemy[0..6]
+        //   ch 37..43: 4-slice nearby_fleet_friendly[0..6]
+        //   ch 44..50: 4-slice nearby_fleet_enemy[0..6]
+        //   ch 51..56: nearby_planet_friendly[0..5]     [0, 1, 2, 3.5, 5.5, 8, inf)
+        //   ch 57..62: nearby_planet_enemy[0..5]
+        static constexpr double kSliceOff[4] = {-0.75, -0.25, 0.25, 0.85};
+        static constexpr double kSliceWt[4] = {0.20, 0.30, 0.30, 0.20};
+        auto find_fb7 = [](double t) -> int {
+            if (t < 0.25) { return 0; }
+            if (t < 0.75) { return 1; }
+            if (t < 1.50) { return 2; }
+            if (t < 3.00) { return 3; }
+            if (t < 5.00) { return 4; }
+            if (t < 8.00) { return 5; }
+            return 6;
+        };
+        auto find_pb6 = [](double t) -> int {
+            if (t < 1.0) { return 0; }
+            if (t < 2.0) { return 1; }
+            if (t < 3.5) { return 2; }
+            if (t < 5.5) { return 3; }
+            if (t < 8.0) { return 4; }
+            return 5;
+        };
+
+        std::vector<double> inc4_fr(static_cast<size_t>(np) * 7, 0.0);
+        std::vector<double> inc4_en(static_cast<size_t>(np) * 7, 0.0);
+        std::vector<double> near_f_fr(static_cast<size_t>(np) * 7, 0.0);
+        std::vector<double> near_f_en(static_cast<size_t>(np) * 7, 0.0);
+        std::vector<double> near_p_fr(static_cast<size_t>(np) * 6, 0.0);
+        std::vector<double> near_p_en(static_cast<size_t>(np) * 6, 0.0);
+
+        const bool has_cache = (cached_dist_np_ == np && cached_raw_dist_.size() == static_cast<size_t>(np) * static_cast<size_t>(np));
+        auto get_raw_d = [&](int32_t i, int32_t j) -> float {
+            if (has_cache) { return cached_raw_dist_[static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(j)]; }
+            const double d = std::hypot(view.p_x[j] - view.p_x[i], view.p_y[j] - view.p_y[i]);
+            return static_cast<float>(std::max(0.0, d - view.p_radius[i] - view.p_radius[j]));
+        };
+        auto get_obs_d = [&](int32_t i, int32_t j) -> float {
+            if (has_cache) { return cached_obs_dist_[static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(j)]; }
+            return get_raw_d(i, j);
+        };
+
+        for (int32_t i = 0; i < np; ++i) {
+            const int32_t own = view.p_owner[i];
+            if (own != cur_player && own != opp_player) { continue; }
+            const double sh = std::max(0.0, view.p_ships[i]);
+            if (sh <= 0.0) { continue; }
+            auto& dst = (own == cur_player) ? near_p_fr : near_p_en;
+            for (int32_t j = 0; j < np; ++j) {
+                if (i == j) { continue; }
+                const int b = find_pb6(static_cast<double>(get_raw_d(i, j)) / speed);
+                dst[static_cast<size_t>(j) * 6 + static_cast<size_t>(b)] += sh;
+            }
+        }
+
+        auto accum_v2_fleets = [&](const std::vector<FleetSnapshot>& fls, bool is_fr) {
+            auto& near_arr = is_fr ? near_f_fr : near_f_en;
+            auto& inc_arr = is_fr ? inc4_fr : inc4_en;
+            for (const auto& f : fls) {
+                if (f.ships <= 0.0) { continue; }
+                const double r_t = std::max(0.0, f.radius) / speed;
+                const bool multi = (f.ships >= 3.0 && f.radius > 1.5);
+                for (int32_t j = 0; j < np; ++j) {
+                    const double d = std::hypot(view.p_x[j] - f.cx, view.p_y[j] - f.cy);
+                    const double eta_mid = std::max(0.0, d - view.p_radius[j] - kShipRadius) / speed;
+                    if (multi) {
+                        for (int s = 0; s < 4; ++s) {
+                            const double e = std::max(0.0, eta_mid + kSliceOff[s] * r_t);
+                            const double w = f.ships * kSliceWt[s];
+                            const int b = find_fb7(e);
+                            near_arr[static_cast<size_t>(j) * 7 + static_cast<size_t>(b)] += w;
+                            if (j == f.tgt_idx) { inc_arr[static_cast<size_t>(j) * 7 + static_cast<size_t>(b)] += w; }
+                        }
+                    } else {
+                        const int b = find_fb7(eta_mid);
+                        near_arr[static_cast<size_t>(j) * 7 + static_cast<size_t>(b)] += f.ships;
+                        if (j == f.tgt_idx) { inc_arr[static_cast<size_t>(j) * 7 + static_cast<size_t>(b)] += f.ships; }
+                    }
+                }
+            }
+        };
+        accum_v2_fleets(fr_fleets, true);
+        accum_v2_fleets(en_fleets, false);
+
+        for (int32_t i = 0; i < np; ++i) {
+            for (int b = 0; b < 7; ++b) {
+                set(23 + b, i, static_cast<float>(std::log1p(inc4_fr[static_cast<size_t>(i) * 7 + static_cast<size_t>(b)] / 25.0) / 3.0));
+                set(30 + b, i, static_cast<float>(std::log1p(inc4_en[static_cast<size_t>(i) * 7 + static_cast<size_t>(b)] / 25.0) / 3.0));
+                set(37 + b, i, static_cast<float>(std::log1p(near_f_fr[static_cast<size_t>(i) * 7 + static_cast<size_t>(b)] / 25.0) / 3.0));
+                set(44 + b, i, static_cast<float>(std::log1p(near_f_en[static_cast<size_t>(i) * 7 + static_cast<size_t>(b)] / 25.0) / 3.0));
+            }
+            for (int b = 0; b < 6; ++b) {
+                set(51 + b, i, static_cast<float>(std::log1p(near_p_fr[static_cast<size_t>(i) * 6 + static_cast<size_t>(b)] / 25.0) / 3.0));
+                set(57 + b, i, static_cast<float>(std::log1p(near_p_en[static_cast<size_t>(i) * 6 + static_cast<size_t>(b)] / 25.0) / 3.0));
+            }
+        }
+
+        if (feature_version_ == 3) {
+            // v2_dfull channels 63..64: rescaled smooth Full HiveMind FullAttack (0.25 * asinh(net/25)/3)
+            struct FaEvent {
+                float dist;
+                float ships;
+                float prod;
+                int8_t owner; // +1 = cur_player, -1 = opp_player
+                int8_t kind;  // 0 = ship arrival, 1 = production stream onset
+            };
+            static constexpr float kProdDiv = 50.0f;
+            static constexpr float kTrickleLag = 0.50f;
+            const float relay_dist = static_cast<float>(0.30 * speed);
+            const float settle_dist = static_cast<float>(0.50 * speed);
+            const float prod_per_dist = 1.0f / (kProdDiv * static_cast<float>(speed));
+
+            std::vector<float> tun_my(static_cast<size_t>(np) * static_cast<size_t>(np));
+            std::vector<float> tun_en(static_cast<size_t>(np) * static_cast<size_t>(np));
+            for (int32_t i = 0; i < np; ++i) {
+                for (int32_t j = 0; j < np; ++j) {
+                    const float d = get_obs_d(i, j);
+                    tun_my[static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(j)] = d;
+                    tun_en[static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(j)] = d;
+                }
+            }
+            for (int32_t k = 0; k < np; ++k) {
+                const int32_t k_own = view.p_owner[k];
+                if (k_own != cur_player && k_own != opp_player) { continue; }
+                auto& tun = (k_own == cur_player) ? tun_my : tun_en;
+                for (int32_t i = 0; i < np; ++i) {
+                    const float ik = tun[static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(k)] + relay_dist;
+                    for (int32_t j = 0; j < np; ++j) {
+                        const float via = ik + tun[static_cast<size_t>(k) * static_cast<size_t>(np) + static_cast<size_t>(j)];
+                        float& cur = tun[static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(j)];
+                        if (via < cur) { cur = via; }
+                    }
+                }
+            }
+
+            std::vector<FaEvent> ev;
+            ev.reserve(384);
+            auto append_fleets_fa = [&](int32_t t, const std::vector<FleetSnapshot>& fls, int8_t own) {
+                for (const auto& f : fls) {
+                    if (f.ships <= 0.0) { continue; }
+                    const float d_mid = static_cast<float>(std::max(0.0, std::hypot(view.p_x[t] - f.cx, view.p_y[t] - f.cy) - view.p_radius[t] - kShipRadius));
+                    if (f.ships >= 3.0 && f.radius > 1.5) {
+                        const float r = static_cast<float>(f.radius);
+                        ev.push_back({std::max(0.0f, d_mid - 0.65f * r), static_cast<float>(0.25 * f.ships), 0.0f, own, 0});
+                        ev.push_back({d_mid, static_cast<float>(0.50 * f.ships), 0.0f, own, 0});
+                        ev.push_back({d_mid + 0.85f * r, static_cast<float>(0.25 * f.ships), 0.0f, own, 0});
+                    } else {
+                        ev.push_back({d_mid, static_cast<float>(f.ships), 0.0f, own, 0});
+                    }
+                }
+            };
+
+            for (int32_t t = 0; t < np; ++t) {
+                ev.clear();
+                for (int32_t i = 0; i < np; ++i) {
+                    const int32_t i_own_raw = view.p_owner[i];
+                    if (i == t || (i_own_raw != cur_player && i_own_raw != opp_player)) { continue; }
+                    const int8_t own = (i_own_raw == cur_player) ? 1 : -1;
+                    const float sh = static_cast<float>(std::max(0.0, view.p_ships[i]));
+                    const float pr = static_cast<float>(std::max(0.0, view.p_prod[i]));
+                    const float trickle = (kTrickleLag * kProdDiv / std::max(10.0f, pr) + 0.125f) * static_cast<float>(speed);
+                    const float d_raw = get_raw_d(i, t);
+                    const float d_tun = (own == 1)
+                                            ? tun_my[static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(t)]
+                                            : tun_en[static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(t)];
+                    ev.push_back({d_tun + trickle, 0.0f, pr, own, 1});
+                    if (sh >= 6.0f && d_tun > 1e-3f) {
+                        const float su = std::sqrt(std::min(50.0f, sh) - 1.0f);
+                        const float obs_extra = std::max(0.0f, d_tun - d_raw);
+                        const float hf = std::min(d_tun * 0.45f, 4.5f * su + 0.45f * obs_extra);
+                        const float ht = 5.5f * su + 1.50f * obs_extra;
+                        ev.push_back({std::max(0.0f, d_tun - 0.80f * hf), 0.22f * sh, 0.0f, own, 0});
+                        ev.push_back({d_tun, 0.38f * sh, 0.0f, own, 0});
+                        ev.push_back({d_tun + 0.65f * ht, 0.27f * sh, 0.0f, own, 0});
+                        ev.push_back({d_tun + 1.30f * ht, 0.13f * sh, 0.0f, own, 0});
+                    } else if (sh > 1e-6f) {
+                        ev.push_back({d_tun, sh, 0.0f, own, 0});
+                    }
+                }
+                append_fleets_fa(t, fr_fleets, 1);
+                append_fleets_fa(t, en_fleets, -1);
+
+                std::sort(ev.begin(), ev.end(), [](const FaEvent& a, const FaEvent& b) {
+                    if (a.dist != b.dist) { return a.dist < b.dist; }
+                    return a.kind < b.kind;
+                });
+                const int32_t t_own_raw = view.p_owner[t];
+                int cur_owner = (t_own_raw == cur_player) ? 1 : (t_own_raw == opp_player ? -1 : 0);
+                float cur_ships = static_cast<float>(std::max(0.0, view.p_ships[t]));
+                const float t_prod = static_cast<float>(std::max(0.0, view.p_prod[t]));
+                float my_stream = 0.0f;
+                float en_stream = 0.0f;
+                float cur_d = 0.0f;
+                bool ever_my = (cur_owner == 1);
+                float min_net = ever_my ? cur_ships : std::numeric_limits<float>::infinity();
+                const float max_d = ev.empty() ? settle_dist : (ev.back().dist + settle_dist);
+
+                auto record_state = [&]() {
+                    if (cur_owner == 1) {
+                        ever_my = true;
+                        if (cur_ships < min_net) { min_net = cur_ships; }
+                    } else if (ever_my) {
+                        const float neg = -cur_ships;
+                        if (neg < min_net) { min_net = neg; }
+                    }
+                };
+                auto advance = [&](float next_d) {
+                    const float dd = next_d - cur_d;
+                    if (dd <= 1e-5f) { return; }
+                    const float net_stream = (my_stream - en_stream) * prod_per_dist;
+                    if (cur_owner != 0) {
+                        const float own_p = t_prod * prod_per_dist;
+                        const float net_rate = (cur_owner == 1) ? (own_p + net_stream) : (-own_p + net_stream);
+                        const float signed_s = (cur_owner == 1 ? cur_ships : -cur_ships) + net_rate * dd;
+                        if (signed_s >= 0.0f) {
+                            cur_owner = 1;
+                            cur_ships = signed_s;
+                        } else {
+                            cur_owner = -1;
+                            cur_ships = -signed_s;
+                        }
+                    } else {
+                        const float rate = std::abs(net_stream);
+                        if (rate > 1e-6f) {
+                            const float delta = rate * dd;
+                            if (delta >= cur_ships) {
+                                cur_ships = delta - cur_ships;
+                                cur_owner = (net_stream >= 0.0f) ? 1 : -1;
+                            } else {
+                                cur_ships -= delta;
+                            }
+                        }
+                    }
+                    cur_d = next_d;
+                    record_state();
+                };
+
+                for (const auto& e : ev) {
+                    advance(e.dist);
+                    if (e.kind == 1) {
+                        if (e.owner == 1) { my_stream += e.prod; } else { en_stream += e.prod; }
+                    } else {
+                        if (cur_owner == 0) {
+                            if (e.ships >= cur_ships) {
+                                cur_ships = e.ships - cur_ships;
+                                cur_owner = e.owner;
+                            } else {
+                                cur_ships -= e.ships;
+                            }
+                        } else if (cur_owner == e.owner) {
+                            cur_ships += e.ships;
+                        } else {
+                            if (e.ships > cur_ships) {
+                                cur_ships = e.ships - cur_ships;
+                                cur_owner = e.owner;
+                            } else {
+                                cur_ships -= e.ships;
+                            }
+                        }
+                        record_state();
+                    }
+                }
+                advance(max_d);
+                const float end_net = (cur_owner == 1) ? cur_ships : -cur_ships;
+                const float final_min_net = ever_my ? min_net : end_net;
+                set(63, t, static_cast<float>(0.25 * std::asinh(final_min_net / 25.0) / 3.0));
+                set(64, t, static_cast<float>(0.25 * std::asinh(end_net / 25.0) / 3.0));
+            }
         }
     }
 
@@ -2617,11 +2962,11 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
             set(2, tok, ry);
             set(3, tok, is_friendly ? 1.0f : 0.0f);
             set(4, tok, is_friendly ? 0.0f : 1.0f);
-            set(5, tok, 0.0f);
+            set(5, tok, is_v2_plus ? total_player_prod_log : 0.0f);
             set(6, tok, static_cast<float>(std::log1p(ships / 25.0) / 3.0));
             set(7, tok, static_cast<float>(ships) * inv_all_ships);
             set(8, tok, static_cast<float>(f.radius / speed));
-            set(9, tok, 0.0f);
+            set(9, tok, is_v2_plus ? total_player_ships_log : 0.0f);
             set(10, tok, vx);
             set(11, tok, vy);
             set(12, tok, static_cast<float>(std::log1p(eta) / 3.0));

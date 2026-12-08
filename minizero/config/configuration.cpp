@@ -144,6 +144,7 @@ float env_galcon_min_aspect_ratio = 0.0f;
 float env_galcon_max_aspect_ratio = 0.0f;
 bool env_galcon_dynamic_horizon = false;
 bool env_galcon_dynamic_gamma = false;
+int env_galcon_feature_version = 1;
 float env_go_komi = 7.5;
 std::string env_go_ko_rule = "positional";
 std::string env_go_scoring_rule = "tromp_taylor";
@@ -309,6 +310,7 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("env_galcon_max_aspect_ratio", env_galcon_max_aspect_ratio, "maximum map aspect ratio W/H (0 = fixed grid_max_x/y)", "Environment");
     cl.addParameter("env_galcon_dynamic_horizon", env_galcon_dynamic_horizon, "compute per-episode max ticks dynamically from farthest planet pair D_max", "Environment");
     cl.addParameter("env_galcon_dynamic_gamma", env_galcon_dynamic_gamma, "compute per-episode horizon-matched discount gamma = 0.60^(1/T_max)", "Environment");
+    cl.addParameter("env_galcon_feature_version", env_galcon_feature_version, "entity observation schema: 1=36ch legacy (no step_frac), 2=63ch v2_core (scale+per-owner+4-slice inc/nearby fleets+nearby planets), 3=65ch v2_dfull (+2ch 0.25*asinh FullAttack)", "Environment");
 #elif GO
     cl.addParameter("env_go_komi", env_go_komi, "the komi in Go", "Environment");
     cl.addParameter("env_go_ko_rule", env_go_ko_rule, "the ko rules in Go: positional (only consider stones), situational (consider stones and the turn)", "Environment");
