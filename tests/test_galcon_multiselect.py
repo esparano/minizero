@@ -621,6 +621,9 @@ def test_v2_core_and_v2_dfull_schemas_e2e(tmp_path):
     assert abs(float(f2[16, 0, 0]) - float(f2[5, 64, 0])) < 1e-6
     # nearby_fleets (37..50) >= inc_fleets (23..36) everywhere
     assert float(np.min(f2[37:51, :8, 0] - f2[23:37, :8, 0])) >= -1e-6
+    # J_fixed surrounding-fleet taper: newly launched fleet from p0 -> p2 is touching p0 while facing away (theta ~ pi);
+    # with raw_e taper, its touching slice must land instantaneously in bucket 0 (<0.25s, ch 37) on p0.
+    assert float(f2[37, 0, 0]) > 0.0, f"Expected J_fixed surrounding fleet in <0.25s bucket on p0, got {f2[37, 0, 0]}"
 
     # 2. v2_dfull (version=3): 65 entity + 2 turn = 67 channels, signed FullAttack min_net / end_net
     assert mz_py.load_config_string(_load_ms_cfg_str(num_planets=8, max_steps=60) + ":env_galcon_feature_version=3")
@@ -694,5 +697,137 @@ def test_v2_core_and_v2_dfull_schemas_e2e(tmp_path):
         timeout=180,
     )
     assert res.returncode == 0, f"v2_dfull_pcr smoke failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    op_log = (run_dir / "op.log").read_text()
+    assert "loss_ms_tgt:" in op_log and "pcr_full_search_rate:" in op_log and "NaN-Guard" not in op_log
+
+
+def test_v4_schema_torchscript_and_e2e(tmp_path):
+    """Verify v4 schema (80 ch + K obs edge), PlanetTimeline 6-bin trajectory, TorchScript export, and 1-iter CPU smoke."""
+    from build.galcon import minizero_py as mz_py
+    from minizero.network.py.create_network import create_network
+
+    # 1. Verify v1/v2/v3 keep use_obs_edge=False (8 pp edge dims) and v4 auto-enables use_obs_edge=True (9 pp edge dims)
+    for ver, exp_ch, exp_obs in [(1, 38, False), (2, 65, False), (3, 67, False), (4, 80, True)]:
+        assert mz_py.load_config_string(_load_ms_cfg_str(num_planets=8, max_steps=60) + f":env_galcon_feature_version={ver}")
+        assert mz_py.get_nn_num_input_channels() == exp_ch, f"v{ver}: expected {exp_ch} ch, got {mz_py.get_nn_num_input_channels()}"
+        net = create_network(
+            game_name="galcon",
+            num_input_channels=exp_ch,
+            input_channel_height=mz_py.get_nn_input_channel_height(),
+            input_channel_width=mz_py.get_nn_input_channel_width(),
+            num_hidden_channels=32,
+            hidden_channel_height=mz_py.get_nn_hidden_channel_height(),
+            hidden_channel_width=mz_py.get_nn_hidden_channel_width(),
+            num_action_feature_channels=mz_py.get_nn_num_action_feature_channels(),
+            num_blocks=2,
+            action_size=mz_py.get_nn_action_size(),
+            num_value_hidden_channels=32,
+            discrete_value_size=mz_py.get_nn_discrete_value_size(),
+            network_type_name="alphazero",
+            norm_type="LN",
+            policy_head_type="factored_spatial",
+            policy_head_embed_dim=32,
+            block_type="entity_transformer_fast",
+            num_send_pcts=20,
+            pair_action_size=mz_py.get_nn_pair_action_size(),
+            pct_head_hidden_dim=32,
+            max_planets=64,
+            max_fleets_per_side=50,
+            use_aux_heads=True,
+            enable_multiselect=True,
+            multiselect_hidden_dim=32,
+        )
+        assert net.use_obs_edge is exp_obs
+        assert net.pp_edge_enc[0].in_features == (9 if exp_obs else 8)
+
+    # 2. v4 feature semantics: E2 6-bin signed PlanetTimeline trajectory + safe surplus (ch 77)
+    # (config is already loaded at env_galcon_feature_version=4 from the loop above)
+    env4 = mz_py.Environment()
+    env4.reset_seed(42)
+    p_id = [0, 1, 2, 3]
+    # p0 (P1, 5 ships) at (0,0) attacked by p1 (P2, 40 ships) at (120,0) (~2s flight); p2 (P1, 80 ships) safe far away.
+    p_owner = [1, 2, 1, 0]
+    p_ships = [5.0, 40.0, 80.0, 20.0]
+    p_x = [0.0, 120.0, -180.0, 60.0]
+    p_y = [0.0, 0.0, -120.0, 0.0]
+    p_prod = [15.0, 15.0, 50.0, 50.0]
+    p_radius = [15.0, 15.0, 20.0, 20.0]
+    env4.reset_with_planets(p_id, p_owner, p_ships, p_x, p_y, p_prod, p_radius, 42)
+    # P2 sends 100% from p1 (mask bit 1 -> mask=2) to p0 (target=0)
+    assert env4.step_simultaneous(["PASS"], ["MS0_100_2_0"])
+    env4.set_turn(1)
+    f4 = np.array(env4.features(0), dtype=np.float32)
+    assert f4.shape[0] == 80 and np.isfinite(f4).all()
+    # PlanetTimeline on p0: positive at t=0.5s (ch 69) before enemy lands, negative by t=6.0s (ch 73) after enemy flips it
+    assert float(f4[69, 0, 0]) > 0.0, f"Expected p0 positive at t=0.5s, got {f4[69, 0, 0]}"
+    assert float(f4[73, 0, 0]) < 0.0, f"Expected p0 negative at t=6.0s after enemy landing, got {f4[73, 0, 0]}"
+    assert float(f4[65, 0, 0]) < 0.0 and float(f4[66, 0, 0]) < 0.0, "Expected negative tl_min_net and tl_end_net on p0"
+    assert float(f4[68, 0, 0]) > 0.0, "Expected positive first_enemy_urgency on p0"
+    # Safe surplus (ch 77): negative on doomed p0 (40-ship <2s threat), 0 on enemy/neutral, strictly positive on safe p2
+    assert float(f4[77, 0, 0]) < -0.05, f"Expected negative safe surplus on threatened p0, got {f4[77, 0, 0]}"
+    assert float(f4[77, 1, 0]) == 0.0 and float(f4[77, 3, 0]) == 0.0
+    assert float(f4[77, 2, 0]) > 0.05, f"Expected positive safe surplus on safe p2, got {f4[77, 2, 0]}"
+
+    # 3. TorchScript export, save, reload, and exact numerical parity for v4 (with K obs_detour edge active)
+    net.eval()
+    ts_path = tmp_path / "v4_entity_ts.pt"
+    scripted = torch.jit.script(net)
+    scripted.save(str(ts_path))
+    loaded = torch.jit.load(str(ts_path), map_location="cpu")
+    loaded.eval()
+    feat_t = torch.from_numpy(f4).unsqueeze(0)
+    with torch.no_grad():
+        eager_out = net.forward_with_counts(feat_t, 4, 0, 1)
+        ts_out = loaded.forward_with_counts(feat_t, 4, 0, 1)
+    assert torch.allclose(eager_out["value"], ts_out["value"], atol=1e-5)
+    assert torch.allclose(eager_out["policy_logit"], ts_out["policy_logit"], atol=1e-5)
+
+    # 4. 1-iter CPU e2e smoke with galcon_20p_v4_pcr.cfg (v4 + K obs edge + PCR + resign)
+    cfg_path = tmp_path / "v4_pcr_smoke.cfg"
+    cfg_path.write_text(
+        (ROOT / "cfg" / "galcon_20p_v4_pcr.cfg").read_text()
+        + "\n"
+        + "\n".join([
+            "nn_num_blocks=2",
+            "nn_num_hidden_channels=32",
+            "nn_num_value_hidden_channels=32",
+            "nn_policy_head_embed_dim=32",
+            "nn_pct_head_hidden_dim=32",
+            "nn_multiselect_hidden_dim=32",
+            "nn_use_bf16=false",
+            "learner_torch_compile=",
+            "actor_num_simulation=8",
+            "actor_pcr_fast_simulations=4",
+            "actor_pcr_full_simulations=8",
+            "actor_gumbel_sample_size=4",
+            "actor_pcr_full_gumbel_sample_size=4",
+            "actor_sampled_action_size=4",
+            "actor_sampled_root_action_size=8",
+            "zero_num_games_per_iteration=4",
+            "zero_num_parallel_games=4",
+            "zero_num_threads=2",
+            "learner_training_step=2",
+            "learner_training_display_step=2",
+            "learner_batch_size=8",
+            "learner_num_thread=2",
+            "env_galcon_num_planets=8",
+            "env_galcon_max_episode_steps=30",
+        ])
+        + "\n"
+    )
+    run_dir = tmp_path / f"pytest_v4_{os.getpid()}"
+    env_vars = os.environ.copy()
+    env_vars["SP_BATCH"] = "4"
+    env_vars["SP_THREADS"] = "2"
+    env_vars["ENABLE_ELO"] = "0"
+    res = subprocess.run(
+        ["bash", str(ROOT / "scripts" / "train-galcon.sh"), str(run_dir), "1", str(cfg_path), "cpu", "19878"],
+        cwd=str(ROOT),
+        env=env_vars,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert res.returncode == 0, f"v4_pcr smoke failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
     op_log = (run_dir / "op.log").read_text()
     assert "loss_ms_tgt:" in op_log and "pcr_full_search_rate:" in op_log and "NaN-Guard" not in op_log

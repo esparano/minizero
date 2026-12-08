@@ -437,12 +437,15 @@ void GalconEnv::initConfig()
         }
         // Entity obs_channels_:
         //   v1 (legacy, no step_frac): max(20, 16 + 2 * n_buckets) = 36
-        //   v2 (v2_core):              63 (scale + per-owner + 4-slice inc/nearby fleets [7b] + nearby planets [6b])
+        //   v2 (v2_core):              63 (scale + per-owner + 4-slice inc / J_fixed nearby fleets [7b] + nearby planets [6b])
         //   v3 (v2_dfull):             65 (v2_core + 2ch 0.25*asinh Full HiveMind FullAttack [min_net, end_net])
+        //   v4 (v4):                   78 (v2_dfull + E1/E2 6-bin PlanetTimeline [65..74] + I localFA 3s/6s & safe_surplus [75..77]; pairs with K obs edge in PyTorch)
         if (feature_version_ == 2) {
             obs_channels_ = 63;
         } else if (feature_version_ == 3) {
             obs_channels_ = 65;
+        } else if (feature_version_ == 4) {
+            obs_channels_ = 78;
         } else {
             obs_channels_ = std::max(20, 16 + 2 * static_cast<int>(bucket_lowers_.size()));
         }
@@ -2567,7 +2570,8 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
         }
     }
 
-    const bool is_v2_plus = (feature_version_ == 2 || feature_version_ == 3);
+    const bool is_v2_plus = (feature_version_ >= 2 && feature_version_ <= 4);
+    const bool is_v4 = (feature_version_ == 4);
     const int n_buckets = is_v2_plus ? 0 : static_cast<int>(bucket_lowers_.size());
     std::vector<double> inc_fr(static_cast<size_t>(np) * static_cast<size_t>(n_buckets), 0.0);
     std::vector<double> inc_en(static_cast<size_t>(np) * static_cast<size_t>(n_buckets), 0.0);
@@ -2715,28 +2719,52 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
             }
         }
 
+        std::vector<double> en_2s_threat(static_cast<size_t>(np), 0.0);
         auto accum_v2_fleets = [&](const std::vector<FleetSnapshot>& fls, bool is_fr) {
             auto& near_arr = is_fr ? near_f_fr : near_f_en;
             auto& inc_arr = is_fr ? inc4_fr : inc4_en;
             for (const auto& f : fls) {
                 if (f.ships <= 0.0) { continue; }
+                double hx = 0.0, hy = 0.0;
+                bool has_heading = false;
+                if (f.tgt_idx >= 0 && f.tgt_idx < np) {
+                    const double tdx = view.p_x[f.tgt_idx] - f.cx;
+                    const double tdy = view.p_y[f.tgt_idx] - f.cy;
+                    const double td = std::hypot(tdx, tdy);
+                    if (td > 1e-6) {
+                        hx = tdx / td;
+                        hy = tdy / td;
+                        has_heading = true;
+                    }
+                }
                 const double r_t = std::max(0.0, f.radius) / speed;
                 const bool multi = (f.ships >= 3.0 && f.radius > 1.5);
                 for (int32_t j = 0; j < np; ++j) {
-                    const double d = std::hypot(view.p_x[j] - f.cx, view.p_y[j] - f.cy);
-                    const double eta_mid = std::max(0.0, d - view.p_radius[j] - kShipRadius) / speed;
+                    const double dx = view.p_x[j] - f.cx;
+                    const double dy = view.p_y[j] - f.cy;
+                    const double d = std::hypot(dx, dy);
+                    double turn_dt = 0.0;
+                    if (has_heading && j != f.tgt_idx && d > 1e-6) {
+                        const double cos_a = std::max(-1.0, std::min(1.0, (hx * dx + hy * dy) / d));
+                        const double theta = std::acos(cos_a);
+                        // Exact constant-speed circular-arc net delay: (theta - sin(theta)) / omega
+                        turn_dt = std::max(0.0, theta - std::sin(theta)) / kShipTurnRate;
+                    }
+                    const double raw_eta_mid = std::max(0.0, d - view.p_radius[j] - kShipRadius) / speed;
+                    const double eff_mid_eta = raw_eta_mid + turn_dt * std::min(1.0, raw_eta_mid / 0.5);
+                    if (!is_fr && eff_mid_eta < 2.0) { en_2s_threat[static_cast<size_t>(j)] += f.ships; }
                     if (multi) {
                         for (int s = 0; s < 4; ++s) {
-                            const double e = std::max(0.0, eta_mid + kSliceOff[s] * r_t);
+                            const double raw_e = std::max(0.0, raw_eta_mid + kSliceOff[s] * r_t);
+                            // Taper turn_dt linearly to 0 as raw_e -> 0 so touching/surrounding ships snap instantaneously (<0.25s).
+                            const double e_near = raw_e + turn_dt * std::min(1.0, raw_e / 0.5);
                             const double w = f.ships * kSliceWt[s];
-                            const int b = find_fb7(e);
-                            near_arr[static_cast<size_t>(j) * 7 + static_cast<size_t>(b)] += w;
-                            if (j == f.tgt_idx) { inc_arr[static_cast<size_t>(j) * 7 + static_cast<size_t>(b)] += w; }
+                            near_arr[static_cast<size_t>(j) * 7 + static_cast<size_t>(find_fb7(e_near))] += w;
+                            if (j == f.tgt_idx) { inc_arr[static_cast<size_t>(j) * 7 + static_cast<size_t>(find_fb7(raw_e))] += w; }
                         }
                     } else {
-                        const int b = find_fb7(eta_mid);
-                        near_arr[static_cast<size_t>(j) * 7 + static_cast<size_t>(b)] += f.ships;
-                        if (j == f.tgt_idx) { inc_arr[static_cast<size_t>(j) * 7 + static_cast<size_t>(b)] += f.ships; }
+                        near_arr[static_cast<size_t>(j) * 7 + static_cast<size_t>(find_fb7(eff_mid_eta))] += f.ships;
+                        if (j == f.tgt_idx) { inc_arr[static_cast<size_t>(j) * 7 + static_cast<size_t>(find_fb7(raw_eta_mid))] += f.ships; }
                     }
                 }
             }
@@ -2757,8 +2785,9 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
             }
         }
 
-        if (feature_version_ == 3) {
+        if (feature_version_ == 3 || feature_version_ == 4) {
             // v2_dfull channels 63..64: rescaled smooth Full HiveMind FullAttack (0.25 * asinh(net/25)/3)
+            // v4 also captures local-horizon FullAttack at 3s (ch 75) and 6s (ch 76).
             struct FaEvent {
                 float dist;
                 float ships;
@@ -2771,6 +2800,8 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
             const float relay_dist = static_cast<float>(0.30 * speed);
             const float settle_dist = static_cast<float>(0.50 * speed);
             const float prod_per_dist = 1.0f / (kProdDiv * static_cast<float>(speed));
+            const float dist_3s = static_cast<float>(3.0 * speed);
+            const float dist_6s = static_cast<float>(6.0 * speed);
 
             std::vector<float> tun_my(static_cast<size_t>(np) * static_cast<size_t>(np));
             std::vector<float> tun_en(static_cast<size_t>(np) * static_cast<size_t>(np));
@@ -2856,7 +2887,12 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
                 bool ever_my = (cur_owner == 1);
                 float min_net = ever_my ? cur_ships : std::numeric_limits<float>::infinity();
                 const float max_d = ev.empty() ? settle_dist : (ev.back().dist + settle_dist);
+                bool got_3s = false, got_6s = false;
+                float net_3s = 0.0f, net_6s = 0.0f;
 
+                auto cur_signed = [&]() -> float {
+                    return (cur_owner == 1) ? cur_ships : (cur_owner == -1 ? -cur_ships : 0.0f);
+                };
                 auto record_state = [&]() {
                     if (cur_owner == 1) {
                         ever_my = true;
@@ -2866,7 +2902,7 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
                         if (neg < min_net) { min_net = neg; }
                     }
                 };
-                auto advance = [&](float next_d) {
+                auto advance_step = [&](float next_d) {
                     const float dd = next_d - cur_d;
                     if (dd <= 1e-5f) { return; }
                     const float net_stream = (my_stream - en_stream) * prod_per_dist;
@@ -2896,6 +2932,21 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
                     cur_d = next_d;
                     record_state();
                 };
+                auto advance = [&](float next_d) {
+                    if (is_v4) {
+                        if (!got_3s && next_d >= dist_3s) {
+                            advance_step(dist_3s);
+                            net_3s = cur_signed();
+                            got_3s = true;
+                        }
+                        if (!got_6s && next_d >= dist_6s) {
+                            advance_step(dist_6s);
+                            net_6s = cur_signed();
+                            got_6s = true;
+                        }
+                    }
+                    advance_step(next_d);
+                };
 
                 for (const auto& e : ev) {
                     advance(e.dist);
@@ -2922,11 +2973,135 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
                         record_state();
                     }
                 }
-                advance(max_d);
+                advance(std::max(max_d, is_v4 ? dist_6s : max_d));
+                if (is_v4 && !got_3s) { net_3s = cur_signed(); }
+                if (is_v4 && !got_6s) { net_6s = cur_signed(); }
                 const float end_net = (cur_owner == 1) ? cur_ships : -cur_ships;
                 const float final_min_net = ever_my ? min_net : end_net;
                 set(63, t, static_cast<float>(0.25 * std::asinh(final_min_net / 25.0) / 3.0));
                 set(64, t, static_cast<float>(0.25 * std::asinh(end_net / 25.0) / 3.0));
+                if (is_v4) {
+                    set(75, t, static_cast<float>(0.25 * std::asinh(net_3s / 25.0) / 3.0));
+                    set(76, t, static_cast<float>(0.25 * std::asinh(net_6s / 25.0) / 3.0));
+                }
+            }
+        }
+
+        if (is_v4) {
+            // v4 channels 65..74 (E1/E2 exact do-nothing PlanetTimeline + 6-bin net trajectory) + 77 (safe sendable surplus)
+            struct TlArr {
+                float eta;
+                float ships;
+                int8_t owner; // +1 = cur_player, -1 = opp_player
+            };
+            static constexpr float kTrajT[6] = {0.5f, 1.0f, 2.0f, 3.5f, 6.0f, 10.0f};
+            static constexpr float kProdPerSecScale = 1.0f / 50.0f;
+            std::vector<std::vector<TlArr>> tl_by_planet(static_cast<size_t>(np));
+            auto push_tl = [&](const std::vector<FleetSnapshot>& fls, int8_t own) {
+                for (const auto& f : fls) {
+                    if (f.ships <= 0.0 || f.tgt_idx < 0 || f.tgt_idx >= np) { continue; }
+                    const double d = std::hypot(view.p_x[f.tgt_idx] - f.cx, view.p_y[f.tgt_idx] - f.cy);
+                    const double eta_mid = std::max(0.0, d - view.p_radius[f.tgt_idx] - kShipRadius) / speed;
+                    const double r_t = std::max(0.0, f.radius) / speed;
+                    if (f.ships >= 3.0 && f.radius > 1.5) {
+                        for (int s = 0; s < 4; ++s) {
+                            const float e = static_cast<float>(std::max(0.0, eta_mid + kSliceOff[s] * r_t));
+                            tl_by_planet[static_cast<size_t>(f.tgt_idx)].push_back({e, static_cast<float>(f.ships * kSliceWt[s]), own});
+                        }
+                    } else {
+                        tl_by_planet[static_cast<size_t>(f.tgt_idx)].push_back({static_cast<float>(eta_mid), static_cast<float>(f.ships), own});
+                    }
+                }
+            };
+            push_tl(fr_fleets, 1);
+            push_tl(en_fleets, -1);
+
+            for (int32_t t = 0; t < np; ++t) {
+                auto& arr = tl_by_planet[static_cast<size_t>(t)];
+                std::sort(arr.begin(), arr.end(), [](const TlArr& a, const TlArr& b) { return a.eta < b.eta; });
+                const int32_t t_own_raw = view.p_owner[t];
+                int cur_owner = (t_own_raw == cur_player) ? 1 : (t_own_raw == opp_player ? -1 : 0);
+                float cur_ships = static_cast<float>(std::max(0.0, view.p_ships[t]));
+                const float prod_ps = static_cast<float>(std::max(0.0, view.p_prod[t])) * kProdPerSecScale;
+                float cur_t = 0.0f;
+                bool ever_my = (cur_owner == 1);
+                float min_net = ever_my ? cur_ships : std::numeric_limits<float>::infinity();
+                float first_en = 1e9f;
+                float traj[6] = {0, 0, 0, 0, 0, 0};
+                int next_k = 0;
+
+                auto cur_signed = [&]() -> float {
+                    return (cur_owner == 1) ? cur_ships : (cur_owner == -1 ? -cur_ships : 0.0f);
+                };
+                auto record_min = [&]() {
+                    if (cur_owner == 1) {
+                        ever_my = true;
+                        if (cur_ships < min_net) { min_net = cur_ships; }
+                    } else if (ever_my) {
+                        const float neg = -cur_ships;
+                        if (neg < min_net) { min_net = neg; }
+                    }
+                };
+                auto adv_to = [&](float target_t) {
+                    while (next_k < 6 && kTrajT[next_k] <= target_t) {
+                        const float dt = kTrajT[next_k] - cur_t;
+                        if (dt > 1e-5f && cur_owner != 0) { cur_ships += prod_ps * dt; }
+                        cur_t = kTrajT[next_k];
+                        traj[next_k] = cur_signed();
+                        ++next_k;
+                    }
+                    const float dt = target_t - cur_t;
+                    if (dt > 1e-5f && cur_owner != 0) { cur_ships += prod_ps * dt; }
+                    cur_t = target_t;
+                };
+
+                for (const auto& a : arr) {
+                    if (a.owner == -1 && a.eta < first_en) { first_en = a.eta; }
+                    adv_to(a.eta);
+                    if (cur_owner == 0) {
+                        if (a.ships >= cur_ships) {
+                            cur_ships = a.ships - cur_ships;
+                            cur_owner = a.owner;
+                        } else {
+                            cur_ships -= a.ships;
+                        }
+                    } else if (cur_owner == a.owner) {
+                        cur_ships += a.ships;
+                    } else {
+                        if (a.ships > cur_ships) {
+                            cur_ships = a.ships - cur_ships;
+                            cur_owner = a.owner;
+                        } else {
+                            cur_ships -= a.ships;
+                        }
+                    }
+                    record_min();
+                }
+                const float end_t_sim = cur_t;
+                const float neu_rem = (cur_owner == 0) ? cur_ships : 0.0f;
+                const float end_net = (cur_owner == 1) ? cur_ships : -cur_ships;
+                const float tl_min = ever_my ? min_net : end_net;
+                if (next_k < 6) {
+                    adv_to(std::max(end_t_sim, kTrajT[5]));
+                    while (next_k < 6) {
+                        traj[next_k] = cur_signed();
+                        ++next_k;
+                    }
+                }
+                set(65, t, static_cast<float>(0.25 * std::asinh(tl_min / 25.0) / 3.0));
+                set(66, t, static_cast<float>(0.25 * std::asinh(end_net / 25.0) / 3.0));
+                set(67, t, static_cast<float>(0.25 * std::log1p(neu_rem / 25.0) / 3.0));
+                set(68, t, (first_en < 1e8f) ? static_cast<float>(0.25 * std::exp(-first_en / 4.0)) : 0.0f);
+                for (int k = 0; k < 6; ++k) {
+                    set(69 + k, t, static_cast<float>(0.25 * std::asinh(traj[k] / 25.0) / 3.0));
+                }
+                // ch 77: friendly safe sendable surplus
+                float surplus = 0.0f;
+                if (t_own_raw == cur_player) {
+                    const float base_safe = std::min(static_cast<float>(std::max(0.0, view.p_ships[t])), std::max(0.0f, tl_min));
+                    surplus = static_cast<float>(0.25 * std::asinh((base_safe - en_2s_threat[static_cast<size_t>(t)]) / 25.0) / 3.0);
+                }
+                set(77, t, surplus);
             }
         }
     }

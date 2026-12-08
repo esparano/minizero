@@ -809,8 +809,12 @@ class GalconEntityTransformerNetwork(nn.Module):
             nn.Linear(d_model, d_model),
         )
 
-        # Shared pairwise edge encoders (computed once per forward pass for speed)
-        self.pp_edge_enc = nn.Sequential(nn.Linear(8, edge_hidden), nn.SiLU())
+        # Shared pairwise edge encoders (computed once per forward pass for speed).
+        # v4+ schema (ent_channels >= 78) adds a 9th planet-planet edge feature:
+        # corridor obstacle detour estimate (K) in seconds, scaled to match v2/v4 feature scale.
+        self.use_obs_edge = self.ent_channels >= 78
+        pp_edge_dim = 9 if self.use_obs_edge else 8
+        self.pp_edge_enc = nn.Sequential(nn.Linear(pp_edge_dim, edge_hidden), nn.SiLU())
         self.fp_edge_enc = nn.Sequential(nn.Linear(9, edge_hidden), nn.SiLU())
 
         if self.variant == "fast":
@@ -1118,10 +1122,32 @@ class GalconEntityTransformerNetwork(nn.Module):
         map_diam = (dist_pp * pp_valid_f).amax(dim=(-2, -1), keepdim=True).clamp_min(1.0e-3)
         dist_rel_pp = dist_pp / map_diam
         eye_p = torch.eye(p_act, device=device, dtype=dtype).unsqueeze(0).expand(bsz, -1, -1)
-        e_pp = torch.stack(
-            [dx_pp, dy_pp, dist_pp, log_eta_pp, inv_eta_pp, dist_rel_pp, eye_p, pp_valid_f],
-            dim=-1,
-        )
+        if self.use_obs_edge:
+            vx_ij = dx_pp.unsqueeze(3)
+            vy_ij = dy_pp.unsqueeze(3)
+            len_ij = dist_pp.unsqueeze(3).clamp_min(1.0e-5)
+            kx_i = px.unsqueeze(1).unsqueeze(2) - px.unsqueeze(2).unsqueeze(3)
+            ky_i = py.unsqueeze(1).unsqueeze(2) - py.unsqueeze(2).unsqueeze(3)
+            proj = (kx_i * vx_ij + ky_i * vy_ij) / len_ij
+            perp_sec = 4.0 * torch.abs(kx_i * vy_ij - ky_i * vx_ij) / len_ij
+            clearance_sec = pr.unsqueeze(1).unsqueeze(2) + 0.25
+            in_seg = (proj > 0.0) & (proj < len_ij)
+            idx = torch.arange(p_act, device=device)
+            not_ij = (idx.view(1, 1, 1, p_act) != idx.view(1, p_act, 1, 1)) & (
+                idx.view(1, 1, 1, p_act) != idx.view(1, 1, p_act, 1)
+            )
+            k_val = p_valid.view(bsz, 1, 1, p_act) & in_seg & not_ij
+            detour_sec = (0.6 * torch.clamp(clearance_sec - perp_sec, min=0.0) * k_val.to(dtype)).sum(dim=-1)
+            obs_feat = (0.25 * torch.log1p(detour_sec) / 3.0) * pp_valid_f
+            e_pp = torch.stack(
+                [dx_pp, dy_pp, dist_pp, log_eta_pp, inv_eta_pp, dist_rel_pp, eye_p, pp_valid_f, obs_feat],
+                dim=-1,
+            )
+        else:
+            e_pp = torch.stack(
+                [dx_pp, dy_pp, dist_pp, log_eta_pp, inv_eta_pp, dist_rel_pp, eye_p, pp_valid_f],
+                dim=-1,
+            )
         e_pp_h = self.pp_edge_enc(e_pp)
         d_pp = 0.25 * flight_pp
 
