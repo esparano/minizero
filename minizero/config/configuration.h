@@ -41,6 +41,7 @@ extern float actor_sampled_root_temperature;
 extern float actor_multiselect_mask_temp;
 extern float actor_multiselect_pct_temp;
 extern bool actor_multiselect_greedy_first_draw;
+extern bool actor_multiselect_greedy_first_pct;
 extern bool actor_multiselect_flip_on_collision;
 extern float actor_multiselect_mask_prior_weight;
 extern float actor_multiselect_pct_prior_weight;

@@ -39,6 +39,7 @@ float actor_sampled_root_temperature = 1.0f;
 float actor_multiselect_mask_temp = 1.0f;
 float actor_multiselect_pct_temp = 0.0f;
 bool actor_multiselect_greedy_first_draw = true;
+bool actor_multiselect_greedy_first_pct = true;
 bool actor_multiselect_flip_on_collision = false;
 float actor_multiselect_mask_prior_weight = 0.35f;
 float actor_multiselect_pct_prior_weight = 0.35f;
@@ -196,6 +197,7 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("actor_multiselect_mask_temp", actor_multiselect_mask_temp, "Bernoulli mask exploration temperature on stochastic target samples in multiselect mode", "Actor");
     cl.addParameter("actor_multiselect_pct_temp", actor_multiselect_pct_temp, "send-percentage exploration temperature on stochastic root samples in multiselect mode (0 = inherit actor_sampled_root_temperature)", "Actor");
     cl.addParameter("actor_multiselect_greedy_first_draw", actor_multiselect_greedy_first_draw, "true to use deterministic argmax mask and pct on first draw of each target (legacy); false to sample mask and pct stochastically on all training root draws", "Actor");
+    cl.addParameter("actor_multiselect_greedy_first_pct", actor_multiselect_greedy_first_pct, "when actor_multiselect_greedy_first_draw is true, false disables deterministic argmax pct on draw 0 of each target at exploration roots so pct is always sampled stochastically", "Actor");
     cl.addParameter("actor_multiselect_flip_on_collision", actor_multiselect_flip_on_collision, "true to toggle one borderline legal entity when a repeat root draw collides with an already-sampled mask for the same target", "Actor");
     cl.addParameter("actor_multiselect_mask_prior_weight", actor_multiselect_mask_prior_weight, "weight on length-normalized Bernoulli mask log-prob in Gumbel multiselect prior", "Actor");
     cl.addParameter("actor_multiselect_pct_prior_weight", actor_multiselect_pct_prior_weight, "weight on send-percentage log-prob in Gumbel multiselect prior", "Actor");

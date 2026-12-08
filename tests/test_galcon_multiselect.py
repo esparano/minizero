@@ -1043,7 +1043,13 @@ def test_ms_pct_exploration_temperature(tmp_path: Path):
     pt_path = tmp_path / "ms_collapsed_pct.pt"
     torch.jit.script(net).save(str(pt_path))
 
-    def sample_pcts(pct_temp: float, gumbel_noise: bool, n_trials: int = 24) -> list[int]:
+    def sample_pcts(
+        pct_temp: float,
+        gumbel_noise: bool,
+        greedy_first_pct: bool = True,
+        k_root: int = 16,
+        n_trials: int = 24,
+    ) -> list[int]:
         cfg_lines = _load_ms_cfg_str(num_planets=8, max_steps=60).replace(":", "\n") + "\n" + "\n".join([
             "program_seed=123",
             "program_auto_seed=false",
@@ -1054,13 +1060,14 @@ def test_ms_pct_exploration_temperature(tmp_path: Path):
             "actor_use_dirichlet_noise=false",
             "actor_gumbel_sample_size=8",
             "actor_use_sampled_actions=true",
-            "actor_sampled_action_size=8",
-            "actor_sampled_root_action_size=16",
+            f"actor_sampled_action_size={min(8, k_root)}",
+            f"actor_sampled_root_action_size={k_root}",
             "actor_sampled_with_replacement=true",
             "actor_sampled_root_temperature=1.25",
             "actor_multiselect_mask_temp=1.0",
             f"actor_multiselect_pct_temp={pct_temp}",
             "actor_multiselect_greedy_first_draw=true",
+            f"actor_multiselect_greedy_first_pct={'true' if greedy_first_pct else 'false'}",
             "actor_multiselect_flip_on_collision=false",
             "actor_multiselect_mask_prior_weight=0.35",
             "actor_multiselect_pct_prior_weight=0.0",
@@ -1074,7 +1081,7 @@ def test_ms_pct_exploration_temperature(tmp_path: Path):
             "nn_entity_slice_mode=bucket",
             f"nn_file_name={pt_path}",
         ])
-        cfg_file = tmp_path / f"pct_t{pct_temp}_n{int(gumbel_noise)}.cfg"
+        cfg_file = tmp_path / f"pct_t{pct_temp}_n{int(gumbel_noise)}_g{int(greedy_first_pct)}_k{k_root}.cfg"
         cfg_file.write_text(cfg_lines)
         cmds = ["reset_seed 42"] + ["reg_genmove b"] * n_trials + ["quit"]
         env_vars = os.environ.copy()
@@ -1108,6 +1115,14 @@ def test_ms_pct_exploration_temperature(tmp_path: Path):
     assert len(set(pcts_heated)) >= 4, f"Expected diverse pcts at pct_temp=8.0, got {pcts_heated}"
     assert pcts_heated.count(70) < len(pcts_heated), f"Expected non-70% exploration, got {pcts_heated}"
 
-    # 3. Eval mode (gumbel_noise=false) MUST ignore pct_temp and stay sharp on 70%
-    pcts_eval = sample_pcts(8.0, gumbel_noise=False)
-    assert all(p == 70 for p in pcts_eval), f"Eval mode leaked pct_temp! got {pcts_eval}"
+    # 3. Single-draw root (K_root=1 -> draw_count==0 only):
+    #    greedy_first_pct=true locks draw 0 to 70%, while greedy_first_pct=false explores even on draw 0!
+    pcts_draw0_greedy = sample_pcts(8.0, gumbel_noise=True, greedy_first_pct=True, k_root=1)
+    assert all(p == 70 for p in pcts_draw0_greedy), f"Expected greedy draw-0 pct=70%, got {pcts_draw0_greedy}"
+
+    pcts_draw0_stoch = sample_pcts(8.0, gumbel_noise=True, greedy_first_pct=False, k_root=1)
+    assert len(set(pcts_draw0_stoch)) >= 4, f"Expected stochastic draw-0 pcts with greedy_first_pct=false, got {pcts_draw0_stoch}"
+
+    # 4. Eval mode (gumbel_noise=false) MUST ignore both pct_temp and greedy_first_pct=false
+    pcts_eval = sample_pcts(8.0, gumbel_noise=False, greedy_first_pct=False, k_root=1)
+    assert all(p == 70 for p in pcts_eval), f"Eval mode leaked pct_temp/greedy_first_pct! got {pcts_eval}"

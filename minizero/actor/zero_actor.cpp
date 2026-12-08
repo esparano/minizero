@@ -754,6 +754,7 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
                                         ? (1.0 / static_cast<double>(std::max(1e-3f, config::actor_multiselect_pct_temp)))
                                         : inv_temp;
         const bool greedy_first = config::actor_multiselect_greedy_first_draw || !explore_root;
+        const bool greedy_first_pct = (config::actor_multiselect_greedy_first_draw && config::actor_multiselect_greedy_first_pct) || !explore_root;
         const bool flip_on_collision = explore_root && config::actor_multiselect_flip_on_collision;
         const double w_mask = static_cast<double>(config::actor_multiselect_mask_prior_weight);
         const double w_pct = static_cast<double>(config::actor_multiselect_pct_prior_weight);
@@ -836,6 +837,7 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
             uint64_t pmask = 0ULL;
             uint64_t fmask = 0ULL;
             const bool greedy_draw = (sel.draw_count == 0) && greedy_first;
+            const bool greedy_pct_draw = (sel.draw_count == 0) && greedy_first_pct;
             const int p_lim = std::min(p_max, 64);
             const int f_lim = std::min(f_side, 64);
 
@@ -873,7 +875,7 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
 
             int pct_idx = 0;
             double log_pi_pct = 0.0;
-            pick_pct(t, pmask, greedy_draw, inv_pct_temp, pct_idx, log_pi_pct);
+            pick_pct(t, pmask, greedy_pct_draw, inv_pct_temp, pct_idx, log_pi_pct);
             ++sel.draw_count;
 
             const double mean_bern_lp = compute_mean_bern_logp(sel, pmask, fmask);
