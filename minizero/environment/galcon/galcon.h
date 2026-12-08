@@ -4,6 +4,7 @@
 #include "configuration.h"
 #include "sim_core_api.h"
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -242,11 +243,26 @@ private:
     double max_fleet_radius_;
     double max_expected_eta_;
 
+    struct CalibObsEntry {
+        float r_phys;
+        float perp;
+        float t_mult;
+    };
+    struct MapCalibGeom {
+        int np = 0;
+        std::vector<float> raw_d;   // surface-to-surface minus 2*kShipRadius
+        std::vector<float> d_nom;   // nominal 20-ship directed distance for tunnel routing
+        std::vector<float> d_small; // 1-ship trickle directed distance (with v5 det/lag scale)
+        std::vector<float> p_rad;
+        std::vector<std::vector<CalibObsEntry>> obs_lists;
+    };
+
     std::vector<double> bucket_lowers_;
     std::vector<double> bucket_uppers_;
     std::vector<float> cached_raw_dist_;
     std::vector<float> cached_obs_dist_;
     int cached_dist_np_ = 0;
+    std::shared_ptr<const MapCalibGeom> cached_calib_geom_;
 
     SimState* sim_state_;
     uint32_t map_seed_;

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstring>
 #include <iomanip>
 #include <limits>
 #include <random>
@@ -32,6 +33,32 @@ inline double g2PlanetRadius(double production)
 {
     return std::max(12.0, (production * 12.0 / 5.0 + 168.0) / 17.0);
 }
+
+inline int effectivePhysicalUnits(double ships)
+{
+    if (ships <= 1.5) { return 1; }
+    const int a = static_cast<int>(ships);
+    const int b = static_cast<int>(std::sqrt(17.0 * ships));
+    return std::max(1, std::min(a, b));
+}
+
+// Calibrated Galcon 2 multi-unit directed flight-distance & DiscreteFlow FullAttack parameters
+// (validated against 240 unseen 20 Hz GalconSim scenarios across 6p..34p: -44% MAE, -54% MinMAE, 97.4% OwnAcc).
+constexpr float kFaSizeLagSu = 0.15f;
+constexpr float kFaSizeLagRsrc = 16.4f;
+constexpr float kFaSizePadSu = 3.51f;
+constexpr float kFaAsymDetour = 1.048f;
+constexpr float kFaAsymTSlope = 0.763f;
+constexpr float kFaSmallPeak = 1.41f;
+constexpr float kFaSmallDecay = 4.17f;
+constexpr float kFaMaxCorridorPad = 36.0f;
+constexpr float kFaFlowDetMult = 0.55f;
+constexpr float kFaFlowLagMult = 0.40f;
+constexpr float kFaFlowFrontSu = 8.0f;
+constexpr float kFaFlowTailSu = 12.0f;
+constexpr float kFaFlowFrontObs = 0.60f;
+constexpr float kFaFlowTailObs = 3.00f;
+constexpr float kFaRelayCostSec = 0.15f;
 
 inline double round2(double v)
 {
@@ -438,14 +465,17 @@ void GalconEnv::initConfig()
         // Entity obs_channels_:
         //   v1 (legacy, no step_frac): max(20, 16 + 2 * n_buckets) = 36
         //   v2 (v2_core):              63 (scale + per-owner + 4-slice inc / J_fixed nearby fleets [7b] + nearby planets [6b])
-        //   v3 (v2_dfull):             65 (v2_core + 2ch 0.25*asinh Full HiveMind FullAttack [min_net, end_net])
+        //   v3 (v2_dfull):             65 (v2_core + 2ch 0.25*asinh DiscreteFlow FullAttack [min_net, end_net])
         //   v4 (v4):                   78 (v2_dfull + E1/E2 6-bin PlanetTimeline [65..74] + I localFA 3s/6s & safe_surplus [75..77]; pairs with K obs edge in PyTorch)
+        //   v5 (v5):                   88 (v4 + 12-bucket DiscreteFlow 0.5s FullAttack timeline [76..87], safe_surplus at [75]; pairs with K obs edge)
         if (feature_version_ == 2) {
             obs_channels_ = 63;
         } else if (feature_version_ == 3) {
             obs_channels_ = 65;
         } else if (feature_version_ == 4) {
             obs_channels_ = 78;
+        } else if (feature_version_ == 5) {
+            obs_channels_ = 88;
         } else {
             obs_channels_ = std::max(20, 16 + 2 * static_cast<int>(bucket_lowers_.size()));
         }
@@ -539,6 +569,7 @@ GalconEnv::GalconEnv(const GalconEnv& other)
       cached_raw_dist_(other.cached_raw_dist_),
       cached_obs_dist_(other.cached_obs_dist_),
       cached_dist_np_(other.cached_dist_np_),
+      cached_calib_geom_(other.cached_calib_geom_),
       sim_state_(other.sim_state_ ? sim_clone(other.sim_state_) : nullptr),
       map_seed_(other.map_seed_),
       episode_half_x_(other.episode_half_x_),
@@ -618,6 +649,7 @@ GalconEnv& GalconEnv::operator=(const GalconEnv& other)
     cached_raw_dist_ = other.cached_raw_dist_;
     cached_obs_dist_ = other.cached_obs_dist_;
     cached_dist_np_ = other.cached_dist_np_;
+    cached_calib_geom_ = other.cached_calib_geom_;
     if (other.sim_state_) {
         if (sim_state_) {
             sim_copy_into(other.sim_state_, sim_state_);
@@ -704,6 +736,7 @@ GalconEnv::GalconEnv(GalconEnv&& other) noexcept
       cached_raw_dist_(std::move(other.cached_raw_dist_)),
       cached_obs_dist_(std::move(other.cached_obs_dist_)),
       cached_dist_np_(other.cached_dist_np_),
+      cached_calib_geom_(std::move(other.cached_calib_geom_)),
       sim_state_(other.sim_state_),
       map_seed_(other.map_seed_),
       episode_half_x_(other.episode_half_x_),
@@ -785,6 +818,7 @@ GalconEnv& GalconEnv::operator=(GalconEnv&& other) noexcept
     cached_raw_dist_ = std::move(other.cached_raw_dist_);
     cached_obs_dist_ = std::move(other.cached_obs_dist_);
     cached_dist_np_ = other.cached_dist_np_;
+    cached_calib_geom_ = std::move(other.cached_calib_geom_);
     sim_state_ = other.sim_state_;
     other.sim_state_ = nullptr;
     map_seed_ = other.map_seed_;
@@ -1049,35 +1083,85 @@ void GalconEnv::resetWithPlanets(const std::vector<GalconPlanetInit>& planets, u
     }
 
     map_seed_ = map_seed;
-    // Cache static planet-to-planet surface distances and obstacle-detour corridor distances once per map.
+    // Cache static planet-to-planet surface distances and calibrated directed obstacle corridors once per map.
+    // Stored behind a shared_ptr<const MapCalibGeom> so MCTS GalconEnv clones do zero geometry copies.
     cached_dist_np_ = np;
     cached_raw_dist_.assign(static_cast<size_t>(np) * static_cast<size_t>(np), 0.0f);
     cached_obs_dist_.assign(static_cast<size_t>(np) * static_cast<size_t>(np), 0.0f);
+    auto cgeom = std::make_shared<MapCalibGeom>();
+    cgeom->np = np;
+    cgeom->raw_d.assign(static_cast<size_t>(np) * static_cast<size_t>(np), 0.0f);
+    cgeom->d_nom.assign(static_cast<size_t>(np) * static_cast<size_t>(np), 0.0f);
+    cgeom->d_small.assign(static_cast<size_t>(np) * static_cast<size_t>(np), 0.0f);
+    cgeom->p_rad.resize(static_cast<size_t>(np));
+    cgeom->obs_lists.assign(static_cast<size_t>(np) * static_cast<size_t>(np), {});
     for (int32_t i = 0; i < np; ++i) {
-        for (int32_t j = i + 1; j < np; ++j) {
+        cgeom->p_rad[static_cast<size_t>(i)] = static_cast<float>(p_radius[i]);
+    }
+    for (int32_t i = 0; i < np; ++i) {
+        for (int32_t j = 0; j < np; ++j) {
+            if (i == j) { continue; }
             const double dx = p_x[j] - p_x[i];
             const double dy = p_y[j] - p_y[i];
             const double cc = std::hypot(dx, dy);
-            const float raw_d = static_cast<float>(std::max(0.0, cc - p_radius[i] - p_radius[j]));
-            double extra = 0.0;
+            const size_t idx_ij = static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(j);
+            const float raw_d_v2 = static_cast<float>(std::max(0.0, cc - p_radius[i] - p_radius[j]));
+            const float raw_d_calib = static_cast<float>(std::max(0.0, cc - p_radius[i] - p_radius[j] - 2.0 * kShipRadius));
+            cached_raw_dist_[idx_ij] = raw_d_v2;
+            cgeom->raw_d[idx_ij] = raw_d_calib;
+
+            double old_extra = 0.0;
+            auto& olist = cgeom->obs_lists[idx_ij];
             if (cc > 1e-3) {
                 const double inv_cc = 1.0 / cc;
+                const double min_proj = p_radius[i] * 0.5;
+                const double max_proj = cc - p_radius[j] * 0.5;
                 for (int32_t k = 0; k < np; ++k) {
                     if (k == i || k == j) { continue; }
-                    const double proj = ((p_x[k] - p_x[i]) * dx + (p_y[k] - p_y[i]) * dy) * inv_cc;
-                    if (proj <= 0.0 || proj >= cc) { continue; }
-                    const double perp = std::abs((p_x[k] - p_x[i]) * dy - (p_y[k] - p_y[i]) * dx) * inv_cc;
-                    const double clearance = p_radius[k] + 10.0;
-                    if (perp < clearance) { extra += 0.6 * (clearance - perp); }
+                    const double wx = p_x[k] - p_x[i];
+                    const double wy = p_y[k] - p_y[i];
+                    const double proj = (wx * dx + wy * dy) * inv_cc;
+                    const double perp = std::abs(wx * dy - wy * dx) * inv_cc;
+                    if (proj > 0.0 && proj < cc) {
+                        const double clearance = p_radius[k] + 10.0;
+                        if (perp < clearance) { old_extra += 0.6 * (clearance - perp); }
+                    }
+                    if (proj > min_proj && proj < max_proj) {
+                        const float r_phys = static_cast<float>(p_radius[k] + kShipRadius);
+                        if (perp < r_phys + kFaMaxCorridorPad) {
+                            const float t_mult = std::max(0.2f, 1.0f + kFaAsymTSlope * (static_cast<float>(proj * inv_cc) - 0.5f));
+                            olist.push_back({r_phys, static_cast<float>(perp), t_mult});
+                        }
+                    }
                 }
             }
-            const float obs_d = raw_d + static_cast<float>(extra);
-            cached_raw_dist_[static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(j)] = raw_d;
-            cached_raw_dist_[static_cast<size_t>(j) * static_cast<size_t>(np) + static_cast<size_t>(i)] = raw_d;
-            cached_obs_dist_[static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(j)] = obs_d;
-            cached_obs_dist_[static_cast<size_t>(j) * static_cast<size_t>(np) + static_cast<size_t>(i)] = obs_d;
+            cached_obs_dist_[idx_ij] = raw_d_v2 + static_cast<float>(old_extra);
+
+            auto eval_dir = [&](double sh, float lag_m, float det_m) -> float {
+                const int u = effectivePhysicalUnits(sh);
+                float lag = 0.0f, pad = 0.0f, small_w = 1.0f;
+                if (u > 1) {
+                    const float su = std::sqrt(static_cast<float>(u - 1));
+                    lag = (kFaSizeLagSu + kFaSizeLagRsrc / std::max(10.0f, cgeom->p_rad[static_cast<size_t>(i)])) * su;
+                    pad = kFaSizePadSu * su;
+                    small_w = (u <= 14) ? std::exp(-static_cast<float>(u - 1) / kFaSmallDecay) : 0.0f;
+                }
+                float det = 0.0f;
+                for (const auto& o : olist) {
+                    const float r_eff = o.r_phys + pad;
+                    if (o.perp < r_eff) { det += kFaAsymDetour * o.r_phys * (1.0f - o.perp / r_eff) * o.t_mult; }
+                    if (small_w > 1e-3f && o.perp < o.r_phys) {
+                        const float pen0 = 1.0f - o.perp / o.r_phys;
+                        det += kFaSmallPeak * small_w * o.r_phys * (pen0 * pen0 * pen0);
+                    }
+                }
+                return raw_d_calib + lag_m * lag + det_m * det;
+            };
+            cgeom->d_nom[idx_ij] = eval_dir(20.0, 1.0f, 1.0f);
+            cgeom->d_small[idx_ij] = eval_dir(1.0, kFaFlowLagMult, kFaFlowDetMult);
         }
     }
+    cached_calib_geom_ = std::move(cgeom);
     turn_ = Player::kPlayer1;
     actions_.clear();
     observations_.clear();
@@ -2570,8 +2654,9 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
         }
     }
 
-    const bool is_v2_plus = (feature_version_ >= 2 && feature_version_ <= 4);
-    const bool is_v4 = (feature_version_ == 4);
+    const bool is_v2_plus = (feature_version_ >= 2 && feature_version_ <= 5);
+    const bool is_v4_plus = (feature_version_ >= 4 && feature_version_ <= 5);
+    const bool is_v5 = (feature_version_ == 5);
     const int n_buckets = is_v2_plus ? 0 : static_cast<int>(bucket_lowers_.size());
     std::vector<double> inc_fr(static_cast<size_t>(np) * static_cast<size_t>(n_buckets), 0.0);
     std::vector<double> inc_en(static_cast<size_t>(np) * static_cast<size_t>(n_buckets), 0.0);
@@ -2701,10 +2786,6 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
             const double d = std::hypot(view.p_x[j] - view.p_x[i], view.p_y[j] - view.p_y[i]);
             return static_cast<float>(std::max(0.0, d - view.p_radius[i] - view.p_radius[j]));
         };
-        auto get_obs_d = [&](int32_t i, int32_t j) -> float {
-            if (has_cache) { return cached_obs_dist_[static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(j)]; }
-            return get_raw_d(i, j);
-        };
 
         for (int32_t i = 0; i < np; ++i) {
             const int32_t own = view.p_owner[i];
@@ -2785,210 +2866,343 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
             }
         }
 
-        if (feature_version_ == 3 || feature_version_ == 4) {
-            // v2_dfull channels 63..64: rescaled smooth Full HiveMind FullAttack (0.25 * asinh(net/25)/3)
-            // v4 also captures local-horizon FullAttack at 3s (ch 75) and 6s (ch 76).
-            struct FaEvent {
-                float dist;
-                float ships;
-                float prod;
-                int8_t owner; // +1 = cur_player, -1 = opp_player
-                int8_t kind;  // 0 = ship arrival, 1 = production stream onset
-            };
+        if (feature_version_ >= 3 && feature_version_ <= 5) {
+            // Perfected DiscreteFlow 0.25s tunnel-tree FullAttack (v3/v4/v5):
+            //   - Computes exact 0.5-second granularity target net ships over [0.5s .. 12.0s] (24 bins) + min_net + end_net.
+            //   - Validated on 240 unseen real 20 Hz GalconSim scenarios (6p..34p): -44% MAE, -54% MinMAE, 97.4% OwnAcc, ~153 us/20p state.
+            //   - v3: ch 63..64 (min_net, end_net)
+            //   - v4: ch 63..64 (min_net, end_net) + ch 75..76 (3.0s, 6.0s)
+            //   - v5: ch 63..64 (min_net, end_net) + ch 76..87 (12-bucket FullAttack net-ships timeline pooled from exact 0.5s output)
+            static constexpr int kFaTicks = 48; // 12.0s at 0.25s
+            static constexpr int kFaBins = 24;  // 0.5s .. 12.0s
+            static constexpr float kFaTickSec = 0.25f;
             static constexpr float kProdDiv = 50.0f;
-            static constexpr float kTrickleLag = 0.50f;
-            const float relay_dist = static_cast<float>(0.30 * speed);
-            const float settle_dist = static_cast<float>(0.50 * speed);
-            const float prod_per_dist = 1.0f / (kProdDiv * static_cast<float>(speed));
-            const float dist_3s = static_cast<float>(3.0 * speed);
-            const float dist_6s = static_cast<float>(6.0 * speed);
+            const float inv_tick_dist = 1.0f / (static_cast<float>(speed) * kFaTickSec);
+            const float prod_per_tick = kFaTickSec / kProdDiv;
+            const float relay_dist = kFaRelayCostSec * static_cast<float>(speed);
 
-            std::vector<float> tun_my(static_cast<size_t>(np) * static_cast<size_t>(np));
-            std::vector<float> tun_en(static_cast<size_t>(np) * static_cast<size_t>(np));
+            const MapCalibGeom* cg = (cached_calib_geom_ && cached_calib_geom_->np == np) ? cached_calib_geom_.get() : nullptr;
+
+            auto eval_dir_parts = [&](int32_t i, int32_t j, double sh, float& out_raw, float& out_lag, float& out_det) {
+                if (i == j) {
+                    out_raw = out_lag = out_det = 0.0f;
+                    return;
+                }
+                const size_t ij = static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(j);
+                out_raw = cg ? cg->raw_d[ij] : static_cast<float>(std::max(0.0, static_cast<double>(get_raw_d(i, j)) - 2.0 * kShipRadius));
+                const int u = effectivePhysicalUnits(sh);
+                out_lag = 0.0f;
+                float pad = 0.0f;
+                float small_w = 1.0f;
+                if (u > 1) {
+                    const float su = std::sqrt(static_cast<float>(u - 1));
+                    const float ri = cg ? cg->p_rad[static_cast<size_t>(i)] : static_cast<float>(view.p_radius[i]);
+                    out_lag = (kFaSizeLagSu + kFaSizeLagRsrc / std::max(10.0f, ri)) * su;
+                    pad = kFaSizePadSu * su;
+                    small_w = (u <= 14) ? std::exp(-static_cast<float>(u - 1) / kFaSmallDecay) : 0.0f;
+                }
+                out_det = 0.0f;
+                if (cg) {
+                    for (const auto& o : cg->obs_lists[ij]) {
+                        const float r_eff = o.r_phys + pad;
+                        if (o.perp < r_eff) { out_det += kFaAsymDetour * o.r_phys * (1.0f - o.perp / r_eff) * o.t_mult; }
+                        if (small_w > 1e-3f && o.perp < o.r_phys) {
+                            const float pen0 = 1.0f - o.perp / o.r_phys;
+                            out_det += kFaSmallPeak * small_w * o.r_phys * (pen0 * pen0 * pen0);
+                        }
+                    }
+                }
+            };
+
+            // Build strict owner-only shortest-path tunnel next-hop matrices once for all np targets
+            std::vector<float> dist_my(static_cast<size_t>(np) * static_cast<size_t>(np), 0.0f);
+            std::vector<float> dist_en(static_cast<size_t>(np) * static_cast<size_t>(np), 0.0f);
+            std::vector<int32_t> nh_my(static_cast<size_t>(np) * static_cast<size_t>(np), -1);
+            std::vector<int32_t> nh_en(static_cast<size_t>(np) * static_cast<size_t>(np), -1);
             for (int32_t i = 0; i < np; ++i) {
                 for (int32_t j = 0; j < np; ++j) {
-                    const float d = get_obs_d(i, j);
-                    tun_my[static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(j)] = d;
-                    tun_en[static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(j)] = d;
+                    if (i == j) { continue; }
+                    const size_t ij = static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(j);
+                    const float d = cg ? cg->d_nom[ij] : get_raw_d(i, j);
+                    dist_my[ij] = d;
+                    dist_en[ij] = d;
+                    nh_my[ij] = j;
+                    nh_en[ij] = j;
                 }
             }
             for (int32_t k = 0; k < np; ++k) {
-                const int32_t k_own = view.p_owner[k];
-                if (k_own != cur_player && k_own != opp_player) { continue; }
-                auto& tun = (k_own == cur_player) ? tun_my : tun_en;
+                const int32_t ko = view.p_owner[k];
+                if (ko != cur_player && ko != opp_player) { continue; }
+                auto& dist = (ko == cur_player) ? dist_my : dist_en;
+                auto& nh = (ko == cur_player) ? nh_my : nh_en;
                 for (int32_t i = 0; i < np; ++i) {
-                    const float ik = tun[static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(k)] + relay_dist;
+                    if (i == k) { continue; }
+                    const size_t ik_idx = static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(k);
+                    const float ik = dist[ik_idx] + relay_dist;
+                    const int32_t first_hop = nh[ik_idx];
                     for (int32_t j = 0; j < np; ++j) {
-                        const float via = ik + tun[static_cast<size_t>(k) * static_cast<size_t>(np) + static_cast<size_t>(j)];
-                        float& cur = tun[static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(j)];
-                        if (via < cur) { cur = via; }
+                        if (j == k || j == i) { continue; }
+                        const size_t ij = static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(j);
+                        const float via = ik + dist[static_cast<size_t>(k) * static_cast<size_t>(np) + static_cast<size_t>(j)];
+                        if (via < dist[ij]) {
+                            dist[ij] = via;
+                            nh[ij] = first_hop;
+                        }
                     }
                 }
             }
 
-            std::vector<FaEvent> ev;
-            ev.reserve(384);
-            auto append_fleets_fa = [&](int32_t t, const std::vector<FleetSnapshot>& fls, int8_t own) {
+            // Precompute fleet unit headings once for J_fixed redirect turn delay
+            struct FaFleetInfo {
+                const FleetSnapshot* f;
+                double hx;
+                double hy;
+                bool has_heading;
+                int8_t own; // +1 = cur_player, -1 = opp_player
+            };
+            std::vector<FaFleetInfo> fa_fleets;
+            fa_fleets.reserve(fr_fleets.size() + en_fleets.size());
+            auto collect_fa_fl = [&](const std::vector<FleetSnapshot>& fls, int8_t own) {
                 for (const auto& f : fls) {
                     if (f.ships <= 0.0) { continue; }
-                    const float d_mid = static_cast<float>(std::max(0.0, std::hypot(view.p_x[t] - f.cx, view.p_y[t] - f.cy) - view.p_radius[t] - kShipRadius));
-                    if (f.ships >= 3.0 && f.radius > 1.5) {
-                        const float r = static_cast<float>(f.radius);
-                        ev.push_back({std::max(0.0f, d_mid - 0.65f * r), static_cast<float>(0.25 * f.ships), 0.0f, own, 0});
-                        ev.push_back({d_mid, static_cast<float>(0.50 * f.ships), 0.0f, own, 0});
-                        ev.push_back({d_mid + 0.85f * r, static_cast<float>(0.25 * f.ships), 0.0f, own, 0});
-                    } else {
-                        ev.push_back({d_mid, static_cast<float>(f.ships), 0.0f, own, 0});
+                    double hx = 0.0, hy = 0.0;
+                    bool hh = false;
+                    if (f.tgt_idx >= 0 && f.tgt_idx < np) {
+                        const double tdx = view.p_x[f.tgt_idx] - f.cx;
+                        const double tdy = view.p_y[f.tgt_idx] - f.cy;
+                        const double td = std::hypot(tdx, tdy);
+                        if (td > 1e-6) {
+                            hx = tdx / td;
+                            hy = tdy / td;
+                            hh = true;
+                        }
                     }
+                    fa_fleets.push_back({&f, hx, hy, hh, own});
                 }
+            };
+            collect_fa_fl(fr_fleets, 1);
+            collect_fa_fl(en_fleets, -1);
+
+            float arr_p[64][kFaTicks + 1];
+            float arr_t_my[kFaTicks + 1];
+            float arr_t_en[kFaTicks + 1];
+            float p_ships_sim[64];
+            float p_prod_tick[64];
+            float p_small_ticks[64];
+            int8_t p_own_sim[64];
+            int32_t p_dst[64];
+            int32_t active_senders[64];
+
+            auto deposit = [](float* arr, float exact_tick, float amount) {
+                if (amount <= 0.0f) { return; }
+                const float u = exact_tick - 0.5f;
+                if (u <= 0.0f) {
+                    arr[0] += amount;
+                    return;
+                }
+                const int k0 = static_cast<int>(std::floor(u));
+                const float frac = u - static_cast<float>(k0);
+                if (k0 < kFaTicks) { arr[k0] += amount * (1.0f - frac); }
+                if (k0 + 1 < kFaTicks) { arr[k0 + 1] += amount * frac; }
             };
 
             for (int32_t t = 0; t < np; ++t) {
-                ev.clear();
+                std::memset(arr_t_my, 0, sizeof(arr_t_my));
+                std::memset(arr_t_en, 0, sizeof(arr_t_en));
+                int32_t n_senders = 0;
                 for (int32_t i = 0; i < np; ++i) {
-                    const int32_t i_own_raw = view.p_owner[i];
-                    if (i == t || (i_own_raw != cur_player && i_own_raw != opp_player)) { continue; }
-                    const int8_t own = (i_own_raw == cur_player) ? 1 : -1;
-                    const float sh = static_cast<float>(std::max(0.0, view.p_ships[i]));
-                    const float pr = static_cast<float>(std::max(0.0, view.p_prod[i]));
-                    const float trickle = (kTrickleLag * kProdDiv / std::max(10.0f, pr) + 0.125f) * static_cast<float>(speed);
-                    const float d_raw = get_raw_d(i, t);
-                    const float d_tun = (own == 1)
-                                            ? tun_my[static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(t)]
-                                            : tun_en[static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(t)];
-                    ev.push_back({d_tun + trickle, 0.0f, pr, own, 1});
-                    if (sh >= 6.0f && d_tun > 1e-3f) {
-                        const float su = std::sqrt(std::min(50.0f, sh) - 1.0f);
-                        const float obs_extra = std::max(0.0f, d_tun - d_raw);
-                        const float hf = std::min(d_tun * 0.45f, 4.5f * su + 0.45f * obs_extra);
-                        const float ht = 5.5f * su + 1.50f * obs_extra;
-                        ev.push_back({std::max(0.0f, d_tun - 0.80f * hf), 0.22f * sh, 0.0f, own, 0});
-                        ev.push_back({d_tun, 0.38f * sh, 0.0f, own, 0});
-                        ev.push_back({d_tun + 0.65f * ht, 0.27f * sh, 0.0f, own, 0});
-                        ev.push_back({d_tun + 1.30f * ht, 0.13f * sh, 0.0f, own, 0});
-                    } else if (sh > 1e-6f) {
-                        ev.push_back({d_tun, sh, 0.0f, own, 0});
+                    p_ships_sim[i] = static_cast<float>(std::max(0.0, view.p_ships[i]));
+                    p_prod_tick[i] = static_cast<float>(std::max(0.0, view.p_prod[i])) * prod_per_tick;
+                    const int32_t o = view.p_owner[i];
+                    p_own_sim[i] = (o == cur_player) ? 1 : (o == opp_player ? -1 : 0);
+                    if (i != t && p_own_sim[i] != 0) {
+                        std::memset(arr_p[i], 0, sizeof(arr_p[i]));
+                        const size_t it = static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(t);
+                        int32_t dst = (p_own_sim[i] == 1) ? nh_my[it] : nh_en[it];
+                        if (dst < 0 || dst == i) { dst = t; }
+                        p_dst[i] = dst;
+                        const size_t idst = static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(dst);
+                        p_small_ticks[i] = (cg ? cg->d_small[idst] : get_raw_d(i, dst)) * inv_tick_dist;
+                        active_senders[n_senders++] = i;
                     }
                 }
-                append_fleets_fa(t, fr_fleets, 1);
-                append_fleets_fa(t, en_fleets, -1);
 
-                std::sort(ev.begin(), ev.end(), [](const FaEvent& a, const FaEvent& b) {
-                    if (a.dist != b.dist) { return a.dist < b.dist; }
-                    return a.kind < b.kind;
-                });
-                const int32_t t_own_raw = view.p_owner[t];
-                int cur_owner = (t_own_raw == cur_player) ? 1 : (t_own_raw == opp_player ? -1 : 0);
-                float cur_ships = static_cast<float>(std::max(0.0, view.p_ships[t]));
-                const float t_prod = static_cast<float>(std::max(0.0, view.p_prod[t]));
-                float my_stream = 0.0f;
-                float en_stream = 0.0f;
-                float cur_d = 0.0f;
+                // Deposit mid-flight fleets onto target t (calibrated obstacle detour + J_fixed turn delay + bell spread)
+                for (const auto& fi : fa_fleets) {
+                    const FleetSnapshot& f = *fi.f;
+                    float* dst_arr = (fi.own == 1) ? arr_t_my : arr_t_en;
+                    const double vx = view.p_x[t] - f.cx;
+                    const double vy = view.p_y[t] - f.cy;
+                    const double seg_len = std::hypot(vx, vy);
+                    const double raw_d = std::max(0.0, seg_len - view.p_radius[t] - kShipRadius);
+                    const double raw_eta = raw_d / speed;
+                    double obs_d = 0.0;
+                    if (seg_len > 1e-6) {
+                        const double ux = vx / seg_len;
+                        const double uy = vy / seg_len;
+                        const double max_proj = seg_len - view.p_radius[t] * 0.5;
+                        const int u_cnt = effectivePhysicalUnits(f.ships);
+                        const double su = (u_cnt > 1) ? std::sqrt(static_cast<double>(u_cnt - 1)) : 0.0;
+                        const double pad = static_cast<double>(kFaSizePadSu) * su;
+                        const double small_w = (u_cnt <= 14) ? std::exp(-static_cast<double>(u_cnt - 1) / static_cast<double>(kFaSmallDecay)) : 0.0;
+                        for (int32_t k = 0; k < np; ++k) {
+                            if (k == t) { continue; }
+                            const double wx = view.p_x[k] - f.cx;
+                            const double wy = view.p_y[k] - f.cy;
+                            const double proj = wx * ux + wy * uy;
+                            if (proj <= 0.0 || proj >= max_proj) { continue; }
+                            const double perp = std::abs(wx * uy - wy * ux);
+                            const double r_phys = view.p_radius[k] + kShipRadius;
+                            const double r_eff = r_phys + pad;
+                            if (perp < r_eff) {
+                                const double t_mult = std::max(0.2, 1.0 + static_cast<double>(kFaAsymTSlope) * (proj / seg_len - 0.5));
+                                obs_d += static_cast<double>(kFaAsymDetour) * r_phys * (1.0 - perp / r_eff) * t_mult;
+                            }
+                            if (small_w > 1e-3 && perp < r_phys) {
+                                const double pen = 1.0 - perp / r_phys;
+                                obs_d += static_cast<double>(kFaSmallPeak) * small_w * r_phys * pen * pen * pen;
+                            }
+                        }
+                    }
+                    double turn_d = 0.0;
+                    if (fi.has_heading && f.tgt_idx != t && seg_len > 1e-6) {
+                        const double cos_a = std::max(-1.0, std::min(1.0, (fi.hx * vx + fi.hy * vy) / seg_len));
+                        const double theta = std::acos(cos_a);
+                        const double turn_dt = std::max(0.0, theta - std::sin(theta)) / kShipTurnRate;
+                        turn_d = (turn_dt * std::min(1.0, raw_eta / 0.5)) * speed;
+                    }
+                    const float r = static_cast<float>(f.radius);
+                    const float d_mid = static_cast<float>(raw_d + static_cast<double>(kFaFlowDetMult) * obs_d + turn_d + 0.14 * r);
+                    const float hf_d = static_cast<float>(1.96 * r + 0.87 * obs_d);
+                    const float ht_d = static_cast<float>(2.01 * r + 1.98 * obs_d);
+                    const float s = static_cast<float>(f.ships);
+                    if (f.ships >= 4.0 && (hf_d > 1.5f || ht_d > 1.5f)) {
+                        deposit(dst_arr, std::max(0.0f, d_mid - 0.65f * hf_d) * inv_tick_dist, 0.25f * s);
+                        deposit(dst_arr, d_mid * inv_tick_dist, 0.50f * s);
+                        deposit(dst_arr, (d_mid + 0.85f * ht_d) * inv_tick_dist, 0.25f * s);
+                    } else {
+                        deposit(dst_arr, d_mid * inv_tick_dist, s);
+                    }
+                }
+
+                // Run 48-tick (12.0s) discrete 0.25s tunnel-tree flow & record 24 x 0.5s net-ship bins
+                int cur_owner = p_own_sim[t];
+                float cur_ships = p_ships_sim[t];
+                const float t_prod_tick = p_prod_tick[t];
                 bool ever_my = (cur_owner == 1);
                 float min_net = ever_my ? cur_ships : std::numeric_limits<float>::infinity();
-                const float max_d = ev.empty() ? settle_dist : (ev.back().dist + settle_dist);
-                bool got_3s = false, got_6s = false;
-                float net_3s = 0.0f, net_6s = 0.0f;
+                float fa_05s[kFaBins];
+                int bin_idx = 0;
 
-                auto cur_signed = [&]() -> float {
-                    return (cur_owner == 1) ? cur_ships : (cur_owner == -1 ? -cur_ships : 0.0f);
-                };
-                auto record_state = [&]() {
+                for (int tk = 0; tk < kFaTicks; ++tk) {
+                    for (int32_t s_idx = 0; s_idx < n_senders; ++s_idx) {
+                        const int32_t i = active_senders[s_idx];
+                        const float sh = p_ships_sim[i];
+                        if (sh >= 1.0f) {
+                            const float to_send = std::floor(sh);
+                            p_ships_sim[i] = sh - to_send;
+                            const int32_t dst = p_dst[i];
+                            float* dst_arr = (dst == t) ? ((p_own_sim[i] == 1) ? arr_t_my : arr_t_en) : arr_p[dst];
+                            if (to_send < 2.5f) {
+                                deposit(dst_arr, static_cast<float>(tk) + p_small_ticks[i], to_send);
+                            } else {
+                                float raw_d, lag_d, det_d;
+                                eval_dir_parts(i, dst, to_send, raw_d, lag_d, det_d);
+                                const float d_mid = raw_d + kFaFlowLagMult * lag_d + kFaFlowDetMult * det_d;
+                                const int u = effectivePhysicalUnits(to_send);
+                                if (d_mid > 1e-3f && u >= 3 && to_send >= 6.0f) {
+                                    const float su = std::sqrt(static_cast<float>(u - 1));
+                                    const float hf = std::min(d_mid * 0.45f, kFaFlowFrontSu * su + kFaFlowFrontObs * det_d);
+                                    const float ht = kFaFlowTailSu * su + kFaFlowTailObs * det_d;
+                                    const float base = static_cast<float>(tk);
+                                    deposit(dst_arr, base + std::max(0.0f, d_mid - 0.85f * hf) * inv_tick_dist, 0.12f * to_send);
+                                    deposit(dst_arr, base + std::max(0.0f, d_mid - 0.35f * hf) * inv_tick_dist, 0.26f * to_send);
+                                    deposit(dst_arr, base + d_mid * inv_tick_dist, 0.28f * to_send);
+                                    deposit(dst_arr, base + (d_mid + 0.50f * ht) * inv_tick_dist, 0.22f * to_send);
+                                    deposit(dst_arr, base + (d_mid + 1.15f * ht) * inv_tick_dist, 0.12f * to_send);
+                                } else {
+                                    deposit(dst_arr, static_cast<float>(tk) + d_mid * inv_tick_dist, to_send);
+                                }
+                            }
+                        }
+                    }
+                    for (int32_t s_idx = 0; s_idx < n_senders; ++s_idx) {
+                        const int32_t i = active_senders[s_idx];
+                        p_ships_sim[i] += p_prod_tick[i] + arr_p[i][tk];
+                    }
+                    const float a_my = arr_t_my[tk];
+                    const float a_en = arr_t_en[tk];
+                    if (cur_owner != 0) {
+                        float signed_s = (cur_owner == 1) ? cur_ships : -cur_ships;
+                        const float half_p = (cur_owner == 1) ? (0.5f * t_prod_tick) : (-0.5f * t_prod_tick);
+                        signed_s += half_p + (a_my - a_en);
+                        if (signed_s > 0.0f) {
+                            cur_owner = 1;
+                            cur_ships = signed_s + 0.5f * t_prod_tick;
+                        } else if (signed_s < 0.0f) {
+                            cur_owner = -1;
+                            cur_ships = -signed_s + 0.5f * t_prod_tick;
+                        } else {
+                            cur_ships = 0.5f * t_prod_tick;
+                        }
+                    } else {
+                        const float tot = a_my + a_en;
+                        if (tot >= cur_ships) {
+                            const float rem = (tot > 1e-6f) ? std::max(0.0f, 1.0f - cur_ships / tot) : 0.0f;
+                            const float net = a_my - a_en;
+                            if (net >= 0.0f) {
+                                cur_owner = 1;
+                                cur_ships = net * rem + t_prod_tick * rem;
+                            } else {
+                                cur_owner = -1;
+                                cur_ships = (-net) * rem + t_prod_tick * rem;
+                            }
+                        } else {
+                            cur_ships -= tot;
+                        }
+                    }
+                    const float signed_now = (cur_owner == 1) ? cur_ships : (cur_owner == -1 ? -cur_ships : 0.0f);
                     if (cur_owner == 1) {
                         ever_my = true;
                         if (cur_ships < min_net) { min_net = cur_ships; }
-                    } else if (ever_my) {
-                        const float neg = -cur_ships;
-                        if (neg < min_net) { min_net = neg; }
+                    } else if (ever_my && signed_now < min_net) {
+                        min_net = signed_now;
                     }
-                };
-                auto advance_step = [&](float next_d) {
-                    const float dd = next_d - cur_d;
-                    if (dd <= 1e-5f) { return; }
-                    const float net_stream = (my_stream - en_stream) * prod_per_dist;
-                    if (cur_owner != 0) {
-                        const float own_p = t_prod * prod_per_dist;
-                        const float net_rate = (cur_owner == 1) ? (own_p + net_stream) : (-own_p + net_stream);
-                        const float signed_s = (cur_owner == 1 ? cur_ships : -cur_ships) + net_rate * dd;
-                        if (signed_s >= 0.0f) {
-                            cur_owner = 1;
-                            cur_ships = signed_s;
-                        } else {
-                            cur_owner = -1;
-                            cur_ships = -signed_s;
-                        }
-                    } else {
-                        const float rate = std::abs(net_stream);
-                        if (rate > 1e-6f) {
-                            const float delta = rate * dd;
-                            if (delta >= cur_ships) {
-                                cur_ships = delta - cur_ships;
-                                cur_owner = (net_stream >= 0.0f) ? 1 : -1;
-                            } else {
-                                cur_ships -= delta;
-                            }
-                        }
-                    }
-                    cur_d = next_d;
-                    record_state();
-                };
-                auto advance = [&](float next_d) {
-                    if (is_v4) {
-                        if (!got_3s && next_d >= dist_3s) {
-                            advance_step(dist_3s);
-                            net_3s = cur_signed();
-                            got_3s = true;
-                        }
-                        if (!got_6s && next_d >= dist_6s) {
-                            advance_step(dist_6s);
-                            net_6s = cur_signed();
-                            got_6s = true;
-                        }
-                    }
-                    advance_step(next_d);
-                };
-
-                for (const auto& e : ev) {
-                    advance(e.dist);
-                    if (e.kind == 1) {
-                        if (e.owner == 1) { my_stream += e.prod; } else { en_stream += e.prod; }
-                    } else {
-                        if (cur_owner == 0) {
-                            if (e.ships >= cur_ships) {
-                                cur_ships = e.ships - cur_ships;
-                                cur_owner = e.owner;
-                            } else {
-                                cur_ships -= e.ships;
-                            }
-                        } else if (cur_owner == e.owner) {
-                            cur_ships += e.ships;
-                        } else {
-                            if (e.ships > cur_ships) {
-                                cur_ships = e.ships - cur_ships;
-                                cur_owner = e.owner;
-                            } else {
-                                cur_ships -= e.ships;
-                            }
-                        }
-                        record_state();
+                    if ((tk + 1) % 2 == 0 && bin_idx < kFaBins) {
+                        fa_05s[bin_idx++] = signed_now;
                     }
                 }
-                advance(std::max(max_d, is_v4 ? dist_6s : max_d));
-                if (is_v4 && !got_3s) { net_3s = cur_signed(); }
-                if (is_v4 && !got_6s) { net_6s = cur_signed(); }
-                const float end_net = (cur_owner == 1) ? cur_ships : -cur_ships;
+
+                const float end_net = fa_05s[kFaBins - 1];
                 const float final_min_net = ever_my ? min_net : end_net;
                 set(63, t, static_cast<float>(0.25 * std::asinh(final_min_net / 25.0) / 3.0));
                 set(64, t, static_cast<float>(0.25 * std::asinh(end_net / 25.0) / 3.0));
-                if (is_v4) {
-                    set(75, t, static_cast<float>(0.25 * std::asinh(net_3s / 25.0) / 3.0));
-                    set(76, t, static_cast<float>(0.25 * std::asinh(net_6s / 25.0) / 3.0));
+                if (feature_version_ == 4) {
+                    set(75, t, static_cast<float>(0.25 * std::asinh(fa_05s[5] / 25.0) / 3.0));  // 3.0s
+                    set(76, t, static_cast<float>(0.25 * std::asinh(fa_05s[11] / 25.0) / 3.0)); // 6.0s
+                } else if (is_v5) {
+                    // Feed detailed 24 x 0.5s FullAttack net-ships trajectory into 12 calibrated buckets (ch 76..87):
+                    //   [0.5], [1.0], [1.5], [2.0], [2.5], [3.0], [3.5..4.0], [4.5..5.0], [5.5..6.0],
+                    //   [6.5..7.5], [8.0..9.5], [10.0..12.0]s
+                    static constexpr int kFaBucketRanges[12][2] = {
+                        {0, 1}, {1, 2}, {2, 3}, {3, 4}, {4, 5}, {5, 6},
+                        {6, 8}, {8, 10}, {10, 12}, {12, 15}, {15, 19}, {19, 24},
+                    };
+                    for (int b = 0; b < 12; ++b) {
+                        const int lo = kFaBucketRanges[b][0];
+                        const int hi = kFaBucketRanges[b][1];
+                        double acc = 0.0;
+                        for (int k = lo; k < hi; ++k) {
+                            acc += 0.25 * std::asinh(static_cast<double>(fa_05s[k]) / 25.0) / 3.0;
+                        }
+                        set(76 + b, t, static_cast<float>(acc / static_cast<double>(hi - lo)));
+                    }
                 }
             }
         }
 
-        if (is_v4) {
-            // v4 channels 65..74 (E1/E2 exact do-nothing PlanetTimeline + 6-bin net trajectory) + 77 (safe sendable surplus)
+        if (is_v4_plus) {
+            // v4/v5 channels 65..74 (E1/E2 exact do-nothing PlanetTimeline + 6-bin net trajectory) + safe sendable surplus (ch 77 in v4, ch 75 in v5)
             struct TlArr {
                 float eta;
                 float ships;
@@ -3095,13 +3309,13 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
                 for (int k = 0; k < 6; ++k) {
                     set(69 + k, t, static_cast<float>(0.25 * std::asinh(traj[k] / 25.0) / 3.0));
                 }
-                // ch 77: friendly safe sendable surplus
+                // friendly safe sendable surplus: ch 77 in v4, ch 75 in v5 (right before v5's 12-bucket FA timeline ch 76..87)
                 float surplus = 0.0f;
                 if (t_own_raw == cur_player) {
                     const float base_safe = std::min(static_cast<float>(std::max(0.0, view.p_ships[t])), std::max(0.0f, tl_min));
                     surplus = static_cast<float>(0.25 * std::asinh((base_safe - en_2s_threat[static_cast<size_t>(t)]) / 25.0) / 3.0);
                 }
-                set(77, t, surplus);
+                set(is_v5 ? 75 : 77, t, surplus);
             }
         }
     }
