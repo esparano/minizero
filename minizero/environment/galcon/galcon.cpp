@@ -2551,7 +2551,8 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
     const float inv_all_prod = static_cast<float>(1.0 / std::max(total_all_prod, 1.0));
     const float my_ships_share = static_cast<float>(total_my_ships / std::max(total_my_ships + total_en_ships, 1.0));
     const float my_prod_share = static_cast<float>(total_my_prod / std::max(total_my_prod + total_en_prod, 1.0));
-    const float step_frac = static_cast<float>(step_count_) / static_cast<float>(std::max(1, episode_max_steps_));
+    // Channel 9 intentionally zeroed (step_frac permanently disabled to prevent end-of-game buzzer sniping
+    // and ensure train -> live g3 generalization without a countdown clock).
     const float num_planets_log = static_cast<float>(std::log(static_cast<double>(std::max(2, np))) / std::log(64.0));
 
     // Planet tokens: 0 .. np - 1
@@ -2572,7 +2573,7 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
         set(6, i, static_cast<float>(std::log1p(ships / 25.0) / 3.0));
         set(7, i, static_cast<float>(ships) * inv_all_ships);
         set(8, i, static_cast<float>(view.p_radius[i] / speed));
-        set(9, i, step_frac);
+        set(9, i, 0.0f);
         set(10, i, static_cast<float>(prod / 100.0));
         set(11, i, static_cast<float>(prod) * inv_all_prod);
         set(12, i, my_ships_share);
@@ -2620,7 +2621,7 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
             set(6, tok, static_cast<float>(std::log1p(ships / 25.0) / 3.0));
             set(7, tok, static_cast<float>(ships) * inv_all_ships);
             set(8, tok, static_cast<float>(f.radius / speed));
-            set(9, tok, step_frac);
+            set(9, tok, 0.0f);
             set(10, tok, vx);
             set(11, tok, vy);
             set(12, tok, static_cast<float>(std::log1p(eta) / 3.0));

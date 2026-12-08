@@ -520,3 +520,82 @@ def test_ms_pcr_ps0_masking_and_e2e(tmp_path: Path):
     m_rate = re.findall(r"pcr_full_search_rate:\s*([0-9.]+)", op_log)
     assert m_rate and 0.05 < float(m_rate[-1]) < 0.85, f"Unexpected pcr_full_search_rate: {m_rate}"
     assert "NaN-Guard" not in op_log
+
+
+def test_step_frac_disabled_and_simultaneous_resign_e2e(tmp_path):
+    """Verify channel 9 (step_frac) is permanently zero and simultaneous resign works cleanly without 0-move SGFs."""
+    import re
+    from build.galcon import minizero_py as mz_py
+
+    assert mz_py.load_config_string(_load_ms_cfg_str(num_planets=8, max_steps=60))
+    env = mz_py.Environment()
+    env.reset_seed(91)
+    planets = env.get_planets()
+    p_id = [int(p["id"]) for p in planets]
+    p_owner = [1, 1, 2, 2, 0, 0, 0, 0]
+    p_ships = [50.0, 40.0, 50.0, 40.0, 10.0, 10.0, 10.0, 10.0]
+    p_x = [float(p["x"]) for p in planets]
+    p_y = [float(p["y"]) for p in planets]
+    p_prod = [float(p["production"]) for p in planets]
+    p_radius = [float(p["radius"]) for p in planets]
+    env.reset_with_planets(p_id, p_owner, p_ships, p_x, p_y, p_prod, p_radius, 91)
+    for _ in range(5):
+        assert env.step_simultaneous(["MS4_20_1_0"], ["MS5_20_4_0"])
+    feat = np.array(env.features(0), dtype=np.float32)
+    assert feat.shape[0] > 9
+    assert float(np.max(np.abs(feat[9]))) == 0.0, f"Channel 9 (step_frac) must be permanently 0.0, got max={np.max(np.abs(feat[9]))}"
+
+    # Force resignation (threshold=1.5 > max possible win rate 1.0) with disable_ratio=0.0:
+    # tick-0 guard must ensure >= 2 actions (1 full tick) before resigning, valid RE, and clean OP.
+    cfg_path = tmp_path / "ms_resign_smoke.cfg"
+    cfg_path.write_text(
+        (ROOT / "cfg" / "galcon_20p_etf_4l80_sim025_aux_ms_explore_pcr.cfg").read_text()
+        + "\n"
+        + "\n".join([
+            "nn_num_blocks=2",
+            "nn_num_hidden_channels=32",
+            "nn_num_value_hidden_channels=32",
+            "nn_policy_head_embed_dim=32",
+            "nn_pct_head_hidden_dim=32",
+            "nn_multiselect_hidden_dim=32",
+            "nn_use_bf16=false",
+            "learner_torch_compile=",
+            "actor_use_playout_cap_randomization=false",
+            "actor_num_simulation=8",
+            "actor_gumbel_sample_size=4",
+            "actor_sampled_action_size=4",
+            "actor_sampled_root_action_size=8",
+            "actor_resign_threshold=1.5",
+            "zero_disable_resign_ratio=0.0",
+            "zero_num_games_per_iteration=4",
+            "zero_num_parallel_games=4",
+            "zero_num_threads=2",
+            "learner_training_step=2",
+            "learner_batch_size=8",
+            "learner_num_thread=2",
+            "env_galcon_num_planets=8",
+            "env_galcon_max_episode_steps=40",
+        ])
+        + "\n"
+    )
+    run_dir = tmp_path / f"pytest_ms_resign_{os.getpid()}"
+    env_vars = os.environ.copy()
+    env_vars["SP_BATCH"] = "4"
+    env_vars["SP_THREADS"] = "2"
+    env_vars["ENABLE_ELO"] = "0"
+    res = subprocess.run(
+        ["bash", str(ROOT / "scripts" / "train-galcon.sh"), str(run_dir), "1", str(cfg_path), "cpu", "19876"],
+        cwd=str(ROOT),
+        env=env_vars,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert res.returncode == 0, f"train-galcon.sh resign smoke failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    games = [l for l in (run_dir / "sgf" / "1.sgf").read_text().splitlines() if l.strip()]
+    assert len(games) == 4
+    for g in games:
+        moves = re.findall(r";[BW]\[", g)
+        assert len(moves) == 2, f"Expected immediate resign after tick 0 (2 half-plies), got {len(moves)}: {g[:120]}"
+        assert ("RE[1]" in g) or ("RE[-1]" in g), f"Expected decisive resign RE tag in {g[:120]}"
+    assert "NaN-Guard" not in (run_dir / "op.log").read_text()

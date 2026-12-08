@@ -39,7 +39,7 @@ public:
     void afterNNEvaluation(const std::shared_ptr<network::NetworkOutput>& network_output, bool defer_search_done_handling = false) override;
     bool isSearchDone() const override { return getMCTS()->reachMaximumSimulation(); }
     Action getSearchAction() const override { return mcts_search_data_.selected_node_->getAction(); }
-    bool isResign() const override { return enable_resign_ && getMCTS()->isResign(mcts_search_data_.selected_node_); }
+    bool isResign() const override { return enable_resign_ && !env_.getActionHistory().empty() && getMCTS()->isResign(mcts_search_data_.selected_node_); }
     std::string getSearchInfo() const override { return mcts_search_data_.search_info_; }
     void setNetwork(const std::shared_ptr<network::Network>& network) override;
     std::shared_ptr<Search> createSearch() override { return std::make_shared<MCTS>(tree_node_size_); }
