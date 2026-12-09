@@ -25,6 +25,7 @@ PLAYER_2 = 2
 
 _SD_RE = re.compile(r"SD\[(\d+)\]")
 _MOVE_RE = re.compile(r";([BW])\[([^\]]+)\]")
+_MOVE_VAL_RE = re.compile(r";([BW])\[[^\]]*\](?:P\[[^\]]*\])?V\[([^\]]+)\]")
 
 
 @dataclass(frozen=True)
@@ -720,6 +721,59 @@ def _record_ms_token_in_tracker(tracker: GalconBehaviorTracker, env, player: int
             return
 
 
+def _extract_value_symmetry_from_lines(lines: Sequence[str]) -> Dict[str, float]:
+    """Compute B-vs-W value anti-symmetry metrics across simultaneous (B, W) tick pairs.
+
+    In MiniZero simultaneous SGFs, both ``B`` and ``W`` record MCTS root ``V[...]`` in
+    P1 (``B``) perspective on the exact same pre-tick board state, so ``B_own = +V_B``
+    and ``W_own = -V_W``, giving ``B_own + W_own = V_B - V_W``.
+    """
+    abs_sum = 0.0
+    signed_sum = 0.0
+    n_pairs = 0
+    mid_abs_sum = 0.0
+    n_mid = 0
+    for ln in lines:
+        mvals = _MOVE_VAL_RE.findall(ln)
+        for i in range(0, len(mvals) - 1, 2):
+            c1, v1s = mvals[i]
+            c2, v2s = mvals[i + 1]
+            if c1 != "B" or c2 != "W":
+                continue
+            try:
+                vb = float(v1s)
+                vw = float(v2s)
+            except ValueError:
+                continue
+            if not (math.isfinite(vb) and math.isfinite(vw)):
+                continue
+            diff = vb - vw
+            ad = abs(diff)
+            abs_sum += ad
+            signed_sum += diff
+            n_pairs += 1
+            if max(abs(vb), abs(vw)) <= 0.85:
+                mid_abs_sum += ad
+                n_mid += 1
+    out: Dict[str, float] = {}
+    if n_pairs > 0:
+        out["value_antisym_mae"] = float(abs_sum / n_pairs)
+        out["value_antisym_bias"] = float(signed_sum / n_pairs)
+    if n_mid > 0:
+        out["value_antisym_midgame_mae"] = float(mid_abs_sum / n_mid)
+    return out
+
+
+def compute_sgf_value_symmetry(sgf_path: Path) -> Dict[str, float]:
+    """Compute cross-perspective MCTS value anti-symmetry metrics directly from an SGF file."""
+    if not sgf_path.is_file():
+        return {}
+    lines = [ln.strip() for ln in sgf_path.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+    if not lines:
+        return {}
+    return _extract_value_symmetry_from_lines(lines)
+
+
 def analyze_sgf_file(
     sgf_path: Path,
     env,
@@ -751,9 +805,10 @@ def analyze_sgf_file(
             replayable.append((int(sd_m.group(1)), moves))
 
     action0_rate = float(action0_moves / total_moves) if total_moves > 0 else None
+    val_sym_metrics = _extract_value_symmetry_from_lines(lines)
 
     if not replayable or env is None:
-        return action0_rate, {}
+        return action0_rate, val_sym_metrics
 
     # Evenly-strided sample if more games than max_replay_games
     if max_replay_games > 0 and len(replayable) > max_replay_games:
@@ -788,4 +843,5 @@ def analyze_sgf_file(
                 pools.setdefault(k, []).append(float(v))
 
     behavior_means = {k: float(sum(vs) / len(vs)) for k, vs in sorted(pools.items()) if vs}
+    behavior_means.update(val_sym_metrics)
     return action0_rate, behavior_means

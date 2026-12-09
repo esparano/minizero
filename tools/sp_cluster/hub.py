@@ -38,6 +38,8 @@ PINNED_TENSORBOARD_URL = (
     '%7B%22plugin%22%3A%22scalars%22%2C%22tag%22%3A%22learner_iter/value_loss_avg%22%7D%2C'
     '%7B%22plugin%22%3A%22scalars%22%2C%22tag%22%3A%22learner_iter/policy_loss_avg%22%7D%2C'
     '%7B%22plugin%22%3A%22scalars%22%2C%22tag%22%3A%22learner_iter/policy_entropy_avg%22%7D%2C'
+    '%7B%22plugin%22%3A%22scalars%22%2C%22tag%22%3A%22async_learner/behavior_value_antisym_mae%22%7D%2C'
+    '%7B%22plugin%22%3A%22scalars%22%2C%22tag%22%3A%22async_learner/behavior_value_antisym_bias%22%7D%2C'
     '%7B%22plugin%22%3A%22scalars%22%2C%22tag%22%3A%22async_learner/actor_learner_balance%22%7D'
     '%5D#timeseries'
 )

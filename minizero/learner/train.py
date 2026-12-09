@@ -1265,10 +1265,19 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
 
     model.save_model(training_dir)
     tb_writer.log_selfplay_metrics(end_iter)
-    sgf_action0_rate = compute_sgf_action0_rate(Path(training_dir) / "sgf" / f"{end_iter}.sgf")
+    sgf_path = Path(training_dir) / "sgf" / f"{end_iter}.sgf"
+    sgf_action0_rate = compute_sgf_action0_rate(sgf_path)
     if sgf_action0_rate is not None:
         tb_writer.writer.add_scalar("selfplay/action0_taken_rate", sgf_action0_rate, end_iter)
         tb_writer.writer.add_scalar("train/action0_taken_rate", sgf_action0_rate, model.training_step)
+    try:
+        from tools.galcon_behavior_metrics import compute_sgf_value_symmetry
+
+        for vk, vv in compute_sgf_value_symmetry(sgf_path).items():
+            tb_writer.writer.add_scalar(f"selfplay/{vk}", vv, end_iter)
+            tb_writer.writer.add_scalar(f"train/{vk}", vv, model.training_step)
+    except Exception:
+        pass
     tb_writer.flush()
     print("Optimization_Done", model.training_step, flush=True)
     eprint("Optimization_Done", model.training_step)
