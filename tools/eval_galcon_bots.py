@@ -550,6 +550,9 @@ class MiniZeroConsolePlayer:
             bufsize=1,
         )
 
+        self._has_last_value: Optional[bool] = None
+        self._has_eval_value: Optional[bool] = None
+
     def _cmd(self, line: str) -> str:
         assert self.proc.stdin is not None and self.proc.stdout is not None
         self.proc.stdin.write(line + "\n")
@@ -605,6 +608,37 @@ class MiniZeroConsolePlayer:
                 pct_int = int(round(self.sim_spec.send_ratio * 100.0))
                 return f"{tok}@{pct_int}"
         return tok
+
+    def last_value(self) -> Optional[Tuple[float, float]]:
+        """Return ``(root_mover_value, selected_action_value)`` in [-1, 1] from the last MCTS think."""
+        if self._has_last_value is False:
+            return None
+        try:
+            resp = self._cmd("last_value")
+            parts = resp.split()
+            if len(parts) >= 2:
+                self._has_last_value = True
+                return (float(parts[0]), float(parts[1]))
+            if len(parts) == 1:
+                self._has_last_value = True
+                v = float(parts[0])
+                return (v, v)
+        except Exception:
+            self._has_last_value = False
+        return None
+
+    def eval_value(self, player: int) -> Optional[float]:
+        """Return single-pass NN value in [-1, 1] from ``player``'s own perspective."""
+        if self._has_eval_value is False:
+            return None
+        color = "B" if player == 1 else "W"
+        try:
+            resp = self._cmd(f"eval_value {color}")
+            self._has_eval_value = True
+            return float(resp.split()[0])
+        except Exception:
+            self._has_eval_value = False
+        return None
 
     def step_simultaneous(self, p1_tokens: Sequence[str], p2_tokens: Sequence[str]) -> None:
         s1 = ";".join(t for t in p1_tokens if t and t.upper() != "PASS" and t != "0") or "PASS"

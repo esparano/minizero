@@ -102,6 +102,13 @@ public:
 
     void reset() override;
     virtual bool isResign(const MCTSNode* selected_node) const;
+    inline std::pair<float, float> getResignValues(const MCTSNode* selected_node) const
+    {
+        const MCTSNode* root = getRootNode();
+        float root_mover_val = (root && root->getCount() > 0) ? -root->getNormalizedMean(tree_value_bound_, reward_discount_) : 0.0f;
+        float action_val = (selected_node && selected_node->getCount() > 0) ? selected_node->getNormalizedMean(tree_value_bound_, reward_discount_) : root_mover_val;
+        return {root_mover_val, action_val};
+    }
     virtual MCTSNode* selectChildByMaxCount(const MCTSNode* node) const;
     virtual MCTSNode* selectChildBySoftmaxCount(const MCTSNode* node, float temperature = 1.0f, float value_threshold = 0.1f) const;
     virtual std::string getSearchDistributionString() const;

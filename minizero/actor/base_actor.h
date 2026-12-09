@@ -39,6 +39,7 @@ public:
     virtual bool isSearchDone() const = 0;
     virtual Action getSearchAction() const = 0;
     virtual bool isResign() const = 0;
+    virtual std::pair<float, float> getLastResignValues() const { return {0.0f, 0.0f}; }
     virtual std::string getSearchInfo() const = 0;
     virtual void setNetwork(const std::shared_ptr<network::Network>& network) = 0;
     virtual std::shared_ptr<Search> createSearch() = 0;

@@ -40,6 +40,7 @@ public:
     bool isSearchDone() const override { return getMCTS()->reachMaximumSimulation(); }
     Action getSearchAction() const override { return mcts_search_data_.selected_node_->getAction(); }
     bool isResign() const override { return enable_resign_ && !env_.getActionHistory().empty() && getMCTS()->isResign(mcts_search_data_.selected_node_); }
+    std::pair<float, float> getLastResignValues() const override { return getMCTS()->getResignValues(mcts_search_data_.selected_node_); }
     std::string getSearchInfo() const override { return mcts_search_data_.search_info_; }
     void setNetwork(const std::shared_ptr<network::Network>& network) override;
     std::shared_ptr<Search> createSearch() override { return std::make_shared<MCTS>(tree_node_size_); }

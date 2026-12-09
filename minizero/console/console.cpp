@@ -35,6 +35,8 @@ Console::Console()
     RegisterFunction("final_score", this, &Console::cmdFinalScore);
     RegisterFunction("pv", this, &Console::cmdPV);
     RegisterFunction("pv_string", this, &Console::cmdPVString);
+    RegisterFunction("last_value", this, &Console::cmdLastValue);
+    RegisterFunction("eval_value", this, &Console::cmdEvalValue);
     RegisterFunction("game_string", this, &Console::cmdGameString);
     RegisterFunction("load_model", this, &Console::cmdLoadModel);
     RegisterFunction("get_conf_str", this, &Console::cmdGetConfigString);
@@ -261,6 +263,36 @@ void Console::cmdPVString(const std::vector<std::string>& args)
         if (!env_transition.isLegalAction(action)) { continue; }
         oss << action.toConsoleString() << " " << std::to_string(policy[action_id] * 100).substr(0, 4) << " ";
     }
+    reply(ConsoleResponse::kSuccess, oss.str());
+}
+
+void Console::cmdLastValue(const std::vector<std::string>& args)
+{
+    if (!checkArgument(args, 1, 1)) { return; }
+    const auto vals = actor_->getLastResignValues();
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(5) << vals.first << " " << vals.second;
+    reply(ConsoleResponse::kSuccess, oss.str());
+}
+
+void Console::cmdEvalValue(const std::vector<std::string>& args)
+{
+    if (!checkArgument(args, 1, 2)) { return; }
+    Environment& env = actor_->getEnvironment();
+    const env::Player saved_turn = env.getTurn();
+    env::Player target_turn = saved_turn;
+    if (args.size() == 2) {
+        target_turn = env::charToPlayer(args[1].c_str()[0]);
+        env.setTurn(target_turn);
+    }
+    float raw_value = 0.0f;
+    std::vector<float> policy;
+    calculatePolicyValue(policy, raw_value, utils::Rotation::kRotationNone);
+    env.setTurn(saved_turn);
+
+    const float own_value = (target_turn == env::charToPlayer(config::actor_mcts_value_flipping_player)) ? -raw_value : raw_value;
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(5) << own_value;
     reply(ConsoleResponse::kSuccess, oss.str());
 }
 
