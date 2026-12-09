@@ -17,6 +17,7 @@ if str(ROOT) not in sys.path:
 def _load_ms_cfg_str(num_planets: int = 8, max_steps: int = 60) -> str:
     return (
         "env_galcon_obs_mode=entity:"
+        "env_galcon_feature_version=1:"
         "env_galcon_max_planets=64:"
         "env_galcon_max_fleets_per_side=50:"
         f"env_galcon_num_planets={num_planets}:"
