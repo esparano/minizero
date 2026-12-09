@@ -473,3 +473,37 @@ def test_self_play_mode_locks_canonical_arena_bot_elos():
             assert abs(daemon.ladder.estimates["bot:random"].elo - 0.0) < 1e-6
         finally:
             daemon.close()
+
+
+def test_allocate_fisher_pairs_concentrates_on_close_rungs():
+    """Verify Fisher-weighted allocation focuses games on close rungs while honoring floor & exact budget."""
+    from tools.benchmark_pool import allocate_fisher_pairs
+
+    rungs = [
+        BenchmarkRung(rung_id="bot:waffleopt", kind="bot", elo=1374.4, bot_type="waffleopt"),
+        BenchmarkRung(rung_id="bot:hivemind", kind="bot", elo=1487.1, bot_type="hivemind"),
+        BenchmarkRung(rung_id="bot:wafflenn", kind="bot", elo=1788.5, bot_type="wafflenn"),
+        BenchmarkRung(rung_id="bot:wafflenn_im5", kind="bot", elo=2009.7, bot_type="wafflenn_im5"),
+    ]
+
+    # Case 1: target_elo=1925 with 96 games (48 pairs), floor 4 games (2 pairs)
+    alloc = allocate_fisher_pairs(rungs, target_elo=1925.0, total_pairs=48, min_pairs=2)
+    assert sum(alloc.values()) == 48
+    assert all(v >= 2 for v in alloc.values())
+    assert alloc["bot:waffleopt"] == 2  # distant -550 Elo rung clamped to floor (4 games)
+    assert alloc["bot:wafflenn_im5"] > alloc["bot:wafflenn"] > alloc["bot:hivemind"]
+    assert (alloc["bot:wafflenn"] + alloc["bot:wafflenn_im5"]) >= 40  # >= 80 of 96 games on top 2 close rungs
+
+    # Case 2: target_elo=1800 right on top of wafflenn -> wafflenn gets the largest share
+    alloc_mid = allocate_fisher_pairs(rungs, target_elo=1800.0, total_pairs=48, min_pairs=2)
+    assert sum(alloc_mid.values()) == 48
+    assert alloc_mid["bot:wafflenn"] > alloc_mid["bot:wafflenn_im5"] > alloc_mid["bot:hivemind"] >= alloc_mid["bot:waffleopt"]
+
+    # Case 3: initial eval (target_elo=None) -> uniform fallback
+    alloc_init = allocate_fisher_pairs(rungs, target_elo=None, total_pairs=48, min_pairs=2)
+    assert alloc_init == {r.rung_id: 12 for r in rungs}
+
+    # Case 4: tiny unit-test budget (4 pairs across 4 rungs -> 1 pair each)
+    alloc_tiny = allocate_fisher_pairs(rungs, target_elo=1925.0, total_pairs=4, min_pairs=2)
+    assert alloc_tiny == {r.rung_id: 1 for r in rungs}
+

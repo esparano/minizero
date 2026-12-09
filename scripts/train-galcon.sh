@@ -75,7 +75,7 @@ if [[ "${ENABLE_ELO:-0}" == "1" ]]; then
     ELO_GPU="${ELO_GPU:--1}"
     ELO_SIMS="${ELO_SIMS:-50}"
     ELO_MIN_STEP_GAP="${ELO_MIN_STEP_GAP:-3000}"
-    ELO_GAMES="${ELO_GAMES:-16}"
+    ELO_GAMES="${ELO_GAMES:-24}"
     ELO_OPPS="${ELO_OPPS:-4}"
     ELO_POLL="${ELO_POLL:-15}"
     ELO_BENCHMARK_POOL="${ELO_BENCHMARK_POOL:-auto}"

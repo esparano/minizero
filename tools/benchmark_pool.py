@@ -510,6 +510,81 @@ class FrozenBenchmarkPool:
         )
 
 
+def allocate_fisher_pairs(
+    rungs: Sequence[BenchmarkRung],
+    target_elo: Optional[float],
+    total_pairs: int,
+    min_pairs: int = 2,
+    power: float = 2.0,
+) -> Dict[str, int]:
+    """Allocate a fixed pair budget across rungs weighted by Bradley-Terry Fisher info.
+
+    Each rung receives weight ``(p_i * (1 - p_i)) ** power``, where ``p_i`` is the
+    expected win probability of ``target_elo`` against ``rung.elo``. Water-filling
+    enforces a floor of ``min_pairs`` per rung (capped at ``total_pairs // len(rungs)``)
+    so distant rungs still provide regression coverage while the bulk of games concentrate
+    on the closest, highest-information opponents.
+
+    Falls back to uniform allocation when ``target_elo`` is None/non-finite (e.g. iter 0).
+    """
+    k = len(rungs)
+    if k == 0:
+        return {}
+    budget = max(k, int(total_pairs))
+    if k == 1:
+        return {rungs[0].rung_id: budget}
+
+    eff_min = max(1, min(int(min_pairs), budget // k))
+
+    if target_elo is None or not math.isfinite(target_elo):
+        base = budget // k
+        rem = budget - base * k
+        return {r.rung_id: base + (1 if idx < rem else 0) for idx, r in enumerate(rungs)}
+
+    weights: List[float] = []
+    for r in rungs:
+        diff = float(r.elo) - float(target_elo)
+        p = 1.0 / (1.0 + math.pow(10.0, max(-60.0, min(60.0, diff / 400.0))))
+        fisher = max(p * (1.0 - p), 1e-9)
+        weights.append(math.pow(fisher, float(power)))
+
+    alloc = [0] * k
+    active = list(range(k))
+    rem_pairs = budget
+
+    while active:
+        w_sum = sum(weights[i] for i in active)
+        if w_sum <= 0.0:
+            break
+        clamped = [i for i in active if (rem_pairs * weights[i] / w_sum) < eff_min]
+        if not clamped:
+            break
+        for i in clamped:
+            alloc[i] = eff_min
+            rem_pairs -= eff_min
+        clamped_set = set(clamped)
+        active = [i for i in active if i not in clamped_set]
+
+    if active and rem_pairs > 0:
+        w_sum = sum(weights[i] for i in active)
+        if w_sum <= 0.0:
+            base = rem_pairs // len(active)
+            leftover = rem_pairs - base * len(active)
+            for pos, i in enumerate(active):
+                alloc[i] = base + (1 if pos < leftover else 0)
+        else:
+            raw = [(i, rem_pairs * weights[i] / w_sum) for i in active]
+            floors = {i: int(math.floor(val)) for i, val in raw}
+            for i, fl in floors.items():
+                alloc[i] = fl
+            leftover = rem_pairs - sum(floors.values())
+            order = sorted(raw, key=lambda kv: (kv[1] - floors[kv[0]], weights[kv[0]]), reverse=True)
+            for idx in range(leftover):
+                alloc[order[idx % len(order)][0]] += 1
+
+    return {rungs[i].rung_id: alloc[i] for i in range(k)}
+
+
 def build_default_pool(
     tournament_json: Path = DEFAULT_TOURNAMENT_JSON,
     pool_root: Path = DEFAULT_BENCHMARK_POOL_DIR,

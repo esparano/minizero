@@ -45,6 +45,7 @@ from tools.benchmark_pool import (
     DEFAULT_BENCHMARK_POOL_PATH,
     FrozenBenchmarkPool,
     _parse_cfg_kv,
+    allocate_fisher_pairs,
     default_canonical_6p_ladder_path,
     default_pool_path_for_cfg,
     env_signature_from_cfg,
@@ -585,8 +586,10 @@ class MiniZeroEloDaemon:
         simulations: int = 50,
         gpu_id: int = -1,
         anchor_bots: Optional[Sequence[str]] = None,
-        games_per_opponent: int = 8,
+        games_per_opponent: int = 24,
         opponents_per_eval: int = 4,
+        allocation_mode: str = "fisher",
+        min_games_per_opponent: int = 4,
         max_ladder_size: int = 10,
         promotion_win_rate: float = 0.55,
         promotion_elo_margin: float = 50.0,
@@ -624,6 +627,10 @@ class MiniZeroEloDaemon:
         self.gpu_id = int(gpu_id)
         self.games_per_opponent = max(2, int(games_per_opponent))
         self.opponents_per_eval = max(1, int(opponents_per_eval))
+        self.allocation_mode = str(allocation_mode or "fisher").strip().lower()
+        if self.allocation_mode not in ("fisher", "uniform"):
+            raise ValueError(f"Unsupported allocation_mode: {allocation_mode!r}")
+        self.min_games_per_opponent = max(2, int(min_games_per_opponent))
         self.eval_random_games = max(2, int(eval_random_games))
         self.min_step_gap = max(0, int(min_step_gap))
         self.poll_interval = float(poll_interval)
@@ -1089,6 +1096,17 @@ class MiniZeroEloDaemon:
         t0 = time.perf_counter()
         num_pairs = max(1, self.games_per_opponent // 2)
         initial_rungs = self.benchmark_pool.select_opponents(self.benchmark_last_elo, k=self.opponents_per_eval)
+        total_pairs = num_pairs * len(initial_rungs)
+        if self.allocation_mode == "fisher":
+            pairs_by_rung = allocate_fisher_pairs(
+                initial_rungs,
+                self.benchmark_last_elo,
+                total_pairs=total_pairs,
+                min_pairs=max(1, self.min_games_per_opponent // 2),
+            )
+        else:
+            pairs_by_rung = {r.rung_id: num_pairs for r in initial_rungs}
+        expand_pairs = max(1, min(num_pairs, 8))
 
         played_ids: set = set()
         bt_inputs: List[Tuple[float, int, int, int]] = []
@@ -1147,7 +1165,8 @@ class MiniZeroEloDaemon:
                 score_vs_anchor = wr
 
         for rung in initial_rungs:
-            _record_rung_result(rung, self._play_benchmark_rung(step, rung, num_pairs, cand_kind, cand_obj, candidate_id))
+            rung_pairs = pairs_by_rung.get(rung.rung_id, num_pairs)
+            _record_rung_result(rung, self._play_benchmark_rung(step, rung, rung_pairs, cand_kind, cand_obj, candidate_id))
 
         # Smart bracket expansion: if candidate crushed (>=90%) or got crushed (<=10%) by its
         # initial bracket (e.g., rapid early jump from iter 0 -> iter 3000), step up/down immediately.
@@ -1156,11 +1175,11 @@ class MiniZeroEloDaemon:
         if init_wr >= 0.90:
             extra_rungs = self.benchmark_pool.select_expansion_opponents(played_ids, direction=+1, max_extra=2)
             for rung in extra_rungs:
-                _record_rung_result(rung, self._play_benchmark_rung(step, rung, num_pairs, cand_kind, cand_obj, candidate_id))
+                _record_rung_result(rung, self._play_benchmark_rung(step, rung, expand_pairs, cand_kind, cand_obj, candidate_id))
         elif init_wr <= 0.10:
             extra_rungs = self.benchmark_pool.select_expansion_opponents(played_ids, direction=-1, max_extra=2)
             for rung in extra_rungs:
-                _record_rung_result(rung, self._play_benchmark_rung(step, rung, num_pairs, cand_kind, cand_obj, candidate_id))
+                _record_rung_result(rung, self._play_benchmark_rung(step, rung, expand_pairs, cand_kind, cand_obj, candidate_id))
 
         cand_elo, cand_std = fit_1d_elo_against_fixed_rungs(bt_inputs)
         self.benchmark_last_elo = cand_elo
@@ -1559,8 +1578,8 @@ class MiniZeroEloDaemon:
             mode_parts.append("self_play=OFF")
         print(
             f"[EloLadder] Watching {self.run_dir} (cfg={self.cfg_path.name}, sims={self.simulations}, "
-            f"gpu={self.gpu_id}, min_step_gap={self.min_step_gap}, games={self.games_per_opponent}, "
-            f"{', '.join(mode_parts)})",
+            f"gpu={self.gpu_id}, min_step_gap={self.min_step_gap}, games={self.games_per_opponent}x{self.opponents_per_eval} "
+            f"[{self.allocation_mode}], {', '.join(mode_parts)})",
             flush=True,
         )
         try:
@@ -1603,8 +1622,21 @@ def main() -> None:
         default="all",
         help="Comma-separated bot names or 'all' (default: all from galcon-bot-arena)",
     )
-    parser.add_argument("--games-per-opponent", type=int, default=16)
+    parser.add_argument("--games-per-opponent", type=int, default=24)
     parser.add_argument("--opponents-per-eval", type=int, default=4)
+    parser.add_argument(
+        "--allocation-mode",
+        type=str,
+        choices=("fisher", "uniform"),
+        default="fisher",
+        help="How to split the total game budget (games_per_opponent * opponents_per_eval) across rungs (default: fisher)",
+    )
+    parser.add_argument(
+        "--min-games-per-opponent",
+        type=int,
+        default=4,
+        help="Minimum games per selected rung under Fisher-weighted allocation (default: 4)",
+    )
     parser.add_argument("--max-ladder-size", type=int, default=10)
     parser.add_argument("--promotion-win-rate", type=float, default=0.55)
     parser.add_argument("--promotion-elo-margin", type=float, default=50.0)
@@ -1653,6 +1685,8 @@ def main() -> None:
         anchor_bots=anchors,
         games_per_opponent=args.games_per_opponent,
         opponents_per_eval=args.opponents_per_eval,
+        allocation_mode=args.allocation_mode,
+        min_games_per_opponent=args.min_games_per_opponent,
         max_ladder_size=args.max_ladder_size,
         promotion_win_rate=args.promotion_win_rate,
         promotion_elo_margin=args.promotion_elo_margin,
