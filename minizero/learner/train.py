@@ -726,9 +726,9 @@ class Model:
 
 
 def calculate_loss(network_output, label_policy, label_value, label_reward, loss_scale):
-    # policy (mask out PCR fast-search plies whose label_policy is all zeros; normalize by valid count)
+    # policy (mask out PCR fast-search plies whose label_policy is all zeros; average over full batch B
+    # per KataGo PCR so masked plies contribute 0 without 1/p gradient amplification)
     policy_mask = (label_policy.sum(dim=1) > 1e-6).to(dtype=loss_scale.dtype)
-    valid_policy_count = policy_mask.sum().clamp_min(1.0)
     if py.use_gumbel():
         per_sample_policy = nn.functional.kl_div(
             nn.functional.log_softmax(network_output["policy_logit"], dim=1),
@@ -737,7 +737,7 @@ def calculate_loss(network_output, label_policy, label_value, label_reward, loss
         ).sum(dim=1)
     else:
         per_sample_policy = -(label_policy * nn.functional.log_softmax(network_output["policy_logit"], dim=1)).sum(dim=1)
-    loss_policy = (per_sample_policy * loss_scale * policy_mask).sum() / valid_policy_count
+    loss_policy = (per_sample_policy * loss_scale * policy_mask).mean()
 
     # value (trains on 100% of plies, both full-search and fast-search)
     if py.get_nn_discrete_value_size() == 1:
@@ -835,7 +835,7 @@ def calculate_pct_loss_and_diagnostics(base_net, pct_feat, pct_batch, loss_scale
         loss_pct = ((per_pair * pct_pair_weight).sum(dim=-1) * loss_scale).mean()
     else:
         pm = policy_mask.to(dtype=loss_scale.dtype)
-        loss_pct = ((per_pair * pct_pair_weight).sum(dim=-1) * loss_scale * pm).sum() / pm.sum().clamp_min(1.0)
+        loss_pct = ((per_pair * pct_pair_weight).sum(dim=-1) * loss_scale * pm).mean()
 
     with torch.no_grad():
         w = pct_pair_weight.detach()
@@ -897,9 +897,8 @@ def calculate_ms_loss_and_diagnostics(base_net, ms_feat, ms_batch, loss_scale, p
         loss_ms_pct = ((ce_pct * pct_w).sum(dim=-1) * loss_scale).mean()
     else:
         pm = policy_mask.to(dtype=loss_scale.dtype)
-        pm_denom = pm.sum().clamp_min(1.0)
-        loss_ms_sel = ((per_cand_sel * ms_cand_weight).sum(dim=-1) * loss_scale * pm).sum() / pm_denom
-        loss_ms_pct = ((ce_pct * pct_w).sum(dim=-1) * loss_scale * pm).sum() / pm_denom
+        loss_ms_sel = ((per_cand_sel * ms_cand_weight).sum(dim=-1) * loss_scale * pm).mean()
+        loss_ms_pct = ((ce_pct * pct_w).sum(dim=-1) * loss_scale * pm).mean()
 
     with torch.no_grad():
         w = ms_cand_weight.detach()

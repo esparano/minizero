@@ -135,8 +135,8 @@ def test_pcr_dataloader_masks_ps0_policy_but_keeps_value_and_aux():
         assert 0.05 < ratio < 0.55, f"Unexpected full-search ratio {ratio:.3f}"
 
 
-def test_pcr_masked_loss_normalization_invariance_and_all_masked_safety():
-    """Policy & pct loss normalization must be invariant to p_full and NaN-free on 0-valid batches."""
+def test_pcr_masked_loss_katago_full_batch_norm_and_all_masked_safety():
+    """KataGo PCR loss normalization averages over full batch B (no 1/p grad amplification) and is NaN-free on 0-valid batches."""
     import minizero.learner.train as train_mod
     from minizero.network.py.create_network import create_network
 
@@ -154,14 +154,14 @@ def test_pcr_masked_loss_normalization_invariance_and_all_masked_safety():
         lbl_val = torch.tensor([[1.0], [-1.0], [1.0], [-1.0]])
         loss_scale = torch.ones(4)
 
-        # 1. Single full-search row + 3 masked rows must match exact 1-row policy loss
+        # 1. Single full-search row + 3 masked rows must equal 1/4 of 1-row policy loss (KataGo 1/B norm)
         lp_4, lv_4, _ = train_mod.calculate_loss(
             {"policy_logit": logits, "value": vals}, lbl_pol, lbl_val, None, loss_scale
         )
         lp_1, _, _ = train_mod.calculate_loss(
             {"policy_logit": logits[:1], "value": vals[:1]}, lbl_pol[:1], lbl_val[:1], None, loss_scale[:1]
         )
-        torch.testing.assert_close(lp_4, lp_1, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(lp_4, 0.25 * lp_1, atol=1e-6, rtol=1e-6)
         assert torch.isfinite(lv_4)
 
         # 2. All-masked batch (0 full-search rows): policy loss == 0, value loss still finite & has grads
@@ -184,7 +184,7 @@ def test_pcr_masked_loss_normalization_invariance_and_all_masked_safety():
         )
         assert abs(float(diag["pcr_full_search_rate"]) - 0.25) < 1e-6
 
-        # 4. Conditional send-pct loss normalized by policy_mask matches 1-row loss
+        # 4. Conditional send-pct loss uses full-batch 1/B normalization (0.25x for 1/4 valid rows)
         net = create_network(
             game_name="galcon_entity_20p_p64_f50",
             num_input_channels=38,
@@ -230,7 +230,70 @@ def test_pcr_masked_loss_normalization_invariance_and_all_masked_safety():
         lpct_1, _ = train_mod.calculate_pct_loss_and_diagnostics(
             net, out["pct_feat"][:1], (pct_idx[:1], pct_w[:1], pct_t[:1]), loss_scale[:1], 64, policy_mask=pm[:1]
         )
-        torch.testing.assert_close(lpct_4, lpct_1, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(lpct_4, 0.25 * lpct_1, atol=1e-5, rtol=1e-5)
+
+        # 5. Multiselect sel & pct losses also use full-batch 1/B normalization and 0 on all-masked
+        ms_net = create_network(
+            game_name="galcon_entity_20p_p64_f50",
+            num_input_channels=38,
+            input_channel_height=164,
+            input_channel_width=1,
+            num_hidden_channels=32,
+            hidden_channel_height=164,
+            hidden_channel_width=1,
+            num_action_feature_channels=4,
+            num_blocks=1,
+            action_size=65,
+            num_value_hidden_channels=32,
+            discrete_value_size=1,
+            network_type_name="alphazero",
+            norm_type="LN",
+            policy_head_type="factored_spatial",
+            policy_head_embed_dim=32,
+            block_type="entity_transformer_fast",
+            num_send_pcts=20,
+            pair_action_size=65,
+            pct_head_hidden_dim=32,
+            max_planets=64,
+            max_fleets_per_side=50,
+            use_aux_heads=True,
+            enable_multiselect=True,
+            multiselect_hidden_dim=32,
+        ).eval()
+        ms_out = ms_net.forward_with_counts(x, 6, 0, 0)
+        ms_cand_tgt = torch.zeros((4, 2), dtype=torch.long)
+        ms_cand_tgt[:, 0] = 3
+        ms_cand_pct = torch.zeros((4, 2), dtype=torch.long)
+        ms_cand_pct[:, 0] = 9
+        ms_cand_weight = torch.zeros((4, 2), dtype=torch.float32)
+        ms_cand_weight[:, 0] = 0.8
+        pmask_bits = torch.zeros((4, 2, 64), dtype=torch.float32)
+        pmask_bits[:, 0, 0] = 1.0
+        sel_target = torch.zeros((4, 2, 6), dtype=torch.float32)
+        sel_target[:, 0, 0] = 1.0
+        sel_legal = torch.zeros((4, 2, 6), dtype=torch.float32)
+        sel_legal[:, 0, :2] = 1.0
+        has_planet_send = torch.zeros((4, 2), dtype=torch.float32)
+        has_planet_send[:, 0] = 1.0
+        sel_n_planets = torch.ones((4, 2), dtype=torch.float32)
+        sel_n_fleets = torch.zeros((4, 2), dtype=torch.float32)
+        ms_batch_4 = (
+            ms_cand_tgt, ms_cand_pct, ms_cand_weight, pmask_bits,
+            sel_target, sel_legal, has_planet_send, sel_n_planets, sel_n_fleets, 6, 0,
+        )
+        ms_batch_1 = tuple(t[:1] if isinstance(t, torch.Tensor) else t for t in ms_batch_4)
+        lms_sel_4, lms_pct_4, _ = train_mod.calculate_ms_loss_and_diagnostics(
+            ms_net, ms_out["ms_feat"], ms_batch_4, loss_scale, policy_mask=pm
+        )
+        lms_sel_1, lms_pct_1, _ = train_mod.calculate_ms_loss_and_diagnostics(
+            ms_net, ms_out["ms_feat"][:1], ms_batch_1, loss_scale[:1], policy_mask=pm[:1]
+        )
+        torch.testing.assert_close(lms_sel_4, 0.25 * lms_sel_1, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(lms_pct_4, 0.25 * lms_pct_1, atol=1e-5, rtol=1e-5)
+        lms_sel_0, lms_pct_0, _ = train_mod.calculate_ms_loss_and_diagnostics(
+            ms_net, ms_out["ms_feat"], ms_batch_4, loss_scale, policy_mask=torch.zeros(4)
+        )
+        assert lms_sel_0.item() == 0.0 and lms_pct_0.item() == 0.0
     finally:
         if old_py is not None:
             train_mod.py = old_py
