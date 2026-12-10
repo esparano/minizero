@@ -476,6 +476,8 @@ void GalconEnv::initConfig()
             obs_channels_ = 78;
         } else if (feature_version_ == 5) {
             obs_channels_ = 88;
+        } else if (feature_version_ == 6) {
+            obs_channels_ = 74;
         } else {
             obs_channels_ = std::max(20, 16 + 2 * static_cast<int>(bucket_lowers_.size()));
         }
@@ -2654,9 +2656,10 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
         }
     }
 
-    const bool is_v2_plus = (feature_version_ >= 2 && feature_version_ <= 5);
-    const bool is_v4_plus = (feature_version_ >= 4 && feature_version_ <= 5);
+    const bool is_v2_plus = (feature_version_ >= 2 && feature_version_ <= 6);
+    const bool is_v4_plus = (feature_version_ >= 4 && feature_version_ <= 6);
     const bool is_v5 = (feature_version_ == 5);
+    const bool is_v6 = (feature_version_ == 6);
     const int n_buckets = is_v2_plus ? 0 : static_cast<int>(bucket_lowers_.size());
     std::vector<double> inc_fr(static_cast<size_t>(np) * static_cast<size_t>(n_buckets), 0.0);
     std::vector<double> inc_en(static_cast<size_t>(np) * static_cast<size_t>(n_buckets), 0.0);
@@ -2773,37 +2776,48 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
             return 5;
         };
 
-        std::vector<double> inc4_fr(static_cast<size_t>(np) * 7, 0.0);
-        std::vector<double> inc4_en(static_cast<size_t>(np) * 7, 0.0);
-        std::vector<double> near_f_fr(static_cast<size_t>(np) * 7, 0.0);
-        std::vector<double> near_f_en(static_cast<size_t>(np) * 7, 0.0);
-        std::vector<double> near_p_fr(static_cast<size_t>(np) * 6, 0.0);
-        std::vector<double> near_p_en(static_cast<size_t>(np) * 6, 0.0);
+        double inc4_fr[64 * 7];
+        double inc4_en[64 * 7];
+        double near_f_fr[64 * 7];
+        double near_f_en[64 * 7];
+        double near_p_fr[64 * 6];
+        double near_p_en[64 * 6];
+        double en_2s_threat[64];
+        std::memset(inc4_fr, 0, static_cast<size_t>(np) * 7 * sizeof(double));
+        std::memset(inc4_en, 0, static_cast<size_t>(np) * 7 * sizeof(double));
+        std::memset(near_f_fr, 0, static_cast<size_t>(np) * 7 * sizeof(double));
+        std::memset(near_f_en, 0, static_cast<size_t>(np) * 7 * sizeof(double));
+        std::memset(near_p_fr, 0, static_cast<size_t>(np) * 6 * sizeof(double));
+        std::memset(near_p_en, 0, static_cast<size_t>(np) * 6 * sizeof(double));
+        std::memset(en_2s_threat, 0, static_cast<size_t>(np) * sizeof(double));
 
         const bool has_cache = (cached_dist_np_ == np && cached_raw_dist_.size() == static_cast<size_t>(np) * static_cast<size_t>(np));
         auto get_raw_d = [&](int32_t i, int32_t j) -> float {
             if (has_cache) { return cached_raw_dist_[static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(j)]; }
-            const double d = std::hypot(view.p_x[j] - view.p_x[i], view.p_y[j] - view.p_y[i]);
+            const double dx = view.p_x[j] - view.p_x[i];
+            const double dy = view.p_y[j] - view.p_y[i];
+            const double d = std::sqrt(dx * dx + dy * dy);
             return static_cast<float>(std::max(0.0, d - view.p_radius[i] - view.p_radius[j]));
         };
 
+        const double inv_speed = 1.0 / speed;
         for (int32_t i = 0; i < np; ++i) {
             const int32_t own = view.p_owner[i];
             if (own != cur_player && own != opp_player) { continue; }
             const double sh = std::max(0.0, view.p_ships[i]);
             if (sh <= 0.0) { continue; }
-            auto& dst = (own == cur_player) ? near_p_fr : near_p_en;
+            double* dst = (own == cur_player) ? near_p_fr : near_p_en;
             for (int32_t j = 0; j < np; ++j) {
                 if (i == j) { continue; }
-                const int b = find_pb6(static_cast<double>(get_raw_d(i, j)) / speed);
+                const int b = find_pb6(static_cast<double>(get_raw_d(i, j)) * inv_speed);
                 dst[static_cast<size_t>(j) * 6 + static_cast<size_t>(b)] += sh;
             }
         }
 
-        std::vector<double> en_2s_threat(static_cast<size_t>(np), 0.0);
+        const double inv_turn_rate = 1.0 / kShipTurnRate;
         auto accum_v2_fleets = [&](const std::vector<FleetSnapshot>& fls, bool is_fr) {
-            auto& near_arr = is_fr ? near_f_fr : near_f_en;
-            auto& inc_arr = is_fr ? inc4_fr : inc4_en;
+            double* near_arr = is_fr ? near_f_fr : near_f_en;
+            double* inc_arr = is_fr ? inc4_fr : inc4_en;
             for (const auto& f : fls) {
                 if (f.ships <= 0.0) { continue; }
                 double hx = 0.0, hy = 0.0;
@@ -2811,34 +2825,38 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
                 if (f.tgt_idx >= 0 && f.tgt_idx < np) {
                     const double tdx = view.p_x[f.tgt_idx] - f.cx;
                     const double tdy = view.p_y[f.tgt_idx] - f.cy;
-                    const double td = std::hypot(tdx, tdy);
-                    if (td > 1e-6) {
-                        hx = tdx / td;
-                        hy = tdy / td;
+                    const double td2 = tdx * tdx + tdy * tdy;
+                    if (td2 > 1e-12) {
+                        const double inv_td = 1.0 / std::sqrt(td2);
+                        hx = tdx * inv_td;
+                        hy = tdy * inv_td;
                         has_heading = true;
                     }
                 }
-                const double r_t = std::max(0.0, f.radius) / speed;
+                const double r_t = std::max(0.0, f.radius) * inv_speed;
                 const bool multi = (f.ships >= 3.0 && f.radius > 1.5);
                 for (int32_t j = 0; j < np; ++j) {
                     const double dx = view.p_x[j] - f.cx;
                     const double dy = view.p_y[j] - f.cy;
-                    const double d = std::hypot(dx, dy);
+                    const double d = std::sqrt(dx * dx + dy * dy);
                     double turn_dt = 0.0;
                     if (has_heading && j != f.tgt_idx && d > 1e-6) {
                         const double cos_a = std::max(-1.0, std::min(1.0, (hx * dx + hy * dy) / d));
-                        const double theta = std::acos(cos_a);
-                        // Exact constant-speed circular-arc net delay: (theta - sin(theta)) / omega
-                        turn_dt = std::max(0.0, theta - std::sin(theta)) / kShipTurnRate;
+                        if (cos_a < 0.999999) {
+                            const double theta = std::acos(cos_a);
+                            const double sin_a = std::sqrt(std::max(0.0, 1.0 - cos_a * cos_a));
+                            // Exact constant-speed circular-arc net delay: (theta - sin(theta)) / omega
+                            turn_dt = std::max(0.0, theta - sin_a) * inv_turn_rate;
+                        }
                     }
-                    const double raw_eta_mid = std::max(0.0, d - view.p_radius[j] - kShipRadius) / speed;
-                    const double eff_mid_eta = raw_eta_mid + turn_dt * std::min(1.0, raw_eta_mid / 0.5);
+                    const double raw_eta_mid = std::max(0.0, d - view.p_radius[j] - kShipRadius) * inv_speed;
+                    const double eff_mid_eta = raw_eta_mid + turn_dt * std::min(1.0, raw_eta_mid * 2.0);
                     if (!is_fr && eff_mid_eta < 2.0) { en_2s_threat[static_cast<size_t>(j)] += f.ships; }
                     if (multi) {
                         for (int s = 0; s < 4; ++s) {
                             const double raw_e = std::max(0.0, raw_eta_mid + kSliceOff[s] * r_t);
                             // Taper turn_dt linearly to 0 as raw_e -> 0 so touching/surrounding ships snap instantaneously (<0.25s).
-                            const double e_near = raw_e + turn_dt * std::min(1.0, raw_e / 0.5);
+                            const double e_near = raw_e + turn_dt * std::min(1.0, raw_e * 2.0);
                             const double w = f.ships * kSliceWt[s];
                             near_arr[static_cast<size_t>(j) * 7 + static_cast<size_t>(find_fb7(e_near))] += w;
                             if (j == f.tgt_idx) { inc_arr[static_cast<size_t>(j) * 7 + static_cast<size_t>(find_fb7(raw_e))] += w; }
@@ -2854,15 +2872,23 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
         accum_v2_fleets(en_fleets, false);
 
         for (int32_t i = 0; i < np; ++i) {
+            const size_t base7 = static_cast<size_t>(i) * 7;
             for (int b = 0; b < 7; ++b) {
-                set(23 + b, i, static_cast<float>(std::log1p(inc4_fr[static_cast<size_t>(i) * 7 + static_cast<size_t>(b)] / 25.0) / 3.0));
-                set(30 + b, i, static_cast<float>(std::log1p(inc4_en[static_cast<size_t>(i) * 7 + static_cast<size_t>(b)] / 25.0) / 3.0));
-                set(37 + b, i, static_cast<float>(std::log1p(near_f_fr[static_cast<size_t>(i) * 7 + static_cast<size_t>(b)] / 25.0) / 3.0));
-                set(44 + b, i, static_cast<float>(std::log1p(near_f_en[static_cast<size_t>(i) * 7 + static_cast<size_t>(b)] / 25.0) / 3.0));
+                const double v0 = inc4_fr[base7 + static_cast<size_t>(b)];
+                const double v1 = inc4_en[base7 + static_cast<size_t>(b)];
+                const double v2 = near_f_fr[base7 + static_cast<size_t>(b)];
+                const double v3 = near_f_en[base7 + static_cast<size_t>(b)];
+                if (v0 > 0.0) { set(23 + b, i, static_cast<float>(std::log1p(v0 * 0.04) / 3.0)); }
+                if (v1 > 0.0) { set(30 + b, i, static_cast<float>(std::log1p(v1 * 0.04) / 3.0)); }
+                if (v2 > 0.0) { set(37 + b, i, static_cast<float>(std::log1p(v2 * 0.04) / 3.0)); }
+                if (v3 > 0.0) { set(44 + b, i, static_cast<float>(std::log1p(v3 * 0.04) / 3.0)); }
             }
+            const size_t base6 = static_cast<size_t>(i) * 6;
             for (int b = 0; b < 6; ++b) {
-                set(51 + b, i, static_cast<float>(std::log1p(near_p_fr[static_cast<size_t>(i) * 6 + static_cast<size_t>(b)] / 25.0) / 3.0));
-                set(57 + b, i, static_cast<float>(std::log1p(near_p_en[static_cast<size_t>(i) * 6 + static_cast<size_t>(b)] / 25.0) / 3.0));
+                const double p0 = near_p_fr[base6 + static_cast<size_t>(b)];
+                const double p1 = near_p_en[base6 + static_cast<size_t>(b)];
+                if (p0 > 0.0) { set(51 + b, i, static_cast<float>(std::log1p(p0 * 0.04) / 3.0)); }
+                if (p1 > 0.0) { set(57 + b, i, static_cast<float>(std::log1p(p1 * 0.04) / 3.0)); }
             }
         }
 
@@ -3302,20 +3328,22 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
                         ++next_k;
                     }
                 }
-                set(65, t, static_cast<float>(0.25 * std::asinh(tl_min / 25.0) / 3.0));
-                set(66, t, static_cast<float>(0.25 * std::asinh(end_net / 25.0) / 3.0));
-                set(67, t, static_cast<float>(0.25 * std::log1p(neu_rem / 25.0) / 3.0));
-                set(68, t, (first_en < 1e8f) ? static_cast<float>(0.25 * std::exp(-first_en / 4.0)) : 0.0f);
+                const int tl_base = is_v6 ? 63 : 65;
+                set(tl_base + 0, t, static_cast<float>(0.25 * std::asinh(tl_min / 25.0) / 3.0));
+                set(tl_base + 1, t, static_cast<float>(0.25 * std::asinh(end_net / 25.0) / 3.0));
+                set(tl_base + 2, t, static_cast<float>(0.25 * std::log1p(neu_rem / 25.0) / 3.0));
+                set(tl_base + 3, t, (first_en < 1e8f) ? static_cast<float>(0.25 * std::exp(-first_en / 4.0)) : 0.0f);
                 for (int k = 0; k < 6; ++k) {
-                    set(69 + k, t, static_cast<float>(0.25 * std::asinh(traj[k] / 25.0) / 3.0));
+                    set(tl_base + 4 + k, t, static_cast<float>(0.25 * std::asinh(traj[k] / 25.0) / 3.0));
                 }
-                // friendly safe sendable surplus: ch 77 in v4, ch 75 in v5 (right before v5's 12-bucket FA timeline ch 76..87)
+                // friendly safe sendable surplus: ch 77 in v4, ch 75 in v5, ch 73 in v6
                 float surplus = 0.0f;
                 if (t_own_raw == cur_player) {
                     const float base_safe = std::min(static_cast<float>(std::max(0.0, view.p_ships[t])), std::max(0.0f, tl_min));
                     surplus = static_cast<float>(0.25 * std::asinh((base_safe - en_2s_threat[static_cast<size_t>(t)]) / 25.0) / 3.0);
                 }
-                set(is_v5 ? 75 : 77, t, surplus);
+                const int surplus_ch = is_v6 ? 73 : (is_v5 ? 75 : 77);
+                set(surplus_ch, t, surplus);
             }
         }
     }

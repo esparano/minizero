@@ -707,8 +707,8 @@ def test_v4_schema_torchscript_and_e2e(tmp_path):
     from build.galcon import minizero_py as mz_py
     from minizero.network.py.create_network import create_network
 
-    # 1. Verify v1/v2/v3 keep use_obs_edge=False (8 pp edge dims) and v4/v5 auto-enable use_obs_edge=True (9 pp edge dims)
-    for ver, exp_ch, exp_obs in [(1, 38, False), (2, 65, False), (3, 67, False), (4, 80, True), (5, 90, True)]:
+    # 1. Verify v1/v2/v3 keep use_obs_edge=False (8 pp edge dims) and v4/v5/v6 auto-enable use_obs_edge=True (9 pp edge dims)
+    for ver, exp_ch, exp_obs in [(1, 38, False), (2, 65, False), (3, 67, False), (4, 80, True), (5, 90, True), (6, 76, True)]:
         assert mz_py.load_config_string(_load_ms_cfg_str(num_planets=8, max_steps=60) + f":env_galcon_feature_version={ver}")
         assert mz_py.get_nn_num_input_channels() == exp_ch, f"v{ver}: expected {exp_ch} ch, got {mz_py.get_nn_num_input_channels()}"
         net = create_network(
@@ -1127,3 +1127,81 @@ def test_ms_pct_exploration_temperature(tmp_path: Path):
     # 4. Eval mode (gumbel_noise=false) MUST ignore both pct_temp and greedy_first_pct=false
     pcts_eval = sample_pcts(8.0, gumbel_noise=False, greedy_first_pct=False, k_root=1)
     assert all(p == 70 for p in pcts_eval), f"Eval mode leaked pct_temp/greedy_first_pct! got {pcts_eval}"
+
+
+def test_v6_schema_parity_and_torchscript(tmp_path: Path):
+    """Verify v6 (76ch: v2_core + E1/E2 PlanetTimeline + safe_surplus + K obs edge, NO FullAttack) matches v2/v5 channels and exports cleanly."""
+    from build.galcon import minizero_py as mz_py
+    from minizero.network.py.create_network import create_network
+
+    def _build_env(ver: int):
+        assert mz_py.load_config_string(_load_ms_cfg_str(num_planets=8, max_steps=60) + f":env_galcon_feature_version={ver}")
+        e = mz_py.Environment()
+        e.reset_seed(42)
+        p_id = [0, 1, 2, 3]
+        p_owner = [1, 2, 1, 0]
+        p_ships = [25.0, 40.0, 80.0, 20.0]
+        p_x = [0.0, 120.0, -180.0, 60.0]
+        p_y = [0.0, 0.0, -120.0, 0.0]
+        p_prod = [50.0, 50.0, 50.0, 50.0]
+        p_radius = [15.0, 15.0, 20.0, 20.0]
+        e.reset_with_planets(p_id, p_owner, p_ships, p_x, p_y, p_prod, p_radius, 42)
+        assert e.step_simultaneous(["PASS"], ["MS0_100_2_0"])
+        e.set_turn(1)
+        c, h, w = e.input_shape()
+        return e, np.array(e.features(0), dtype=np.float32).reshape(c, h, w)
+
+    _, f2 = _build_env(2)
+    _, f5 = _build_env(5)
+    e6, f6 = _build_env(6)
+    assert f6.shape[0] == 76
+
+    # v6 ch 0..62 == v2 ch 0..62 (v2_core exact parity)
+    np.testing.assert_allclose(f6[:63], f2[:63], atol=1e-6)
+    # v6 ch 63..72 (PlanetTimeline E1/E2) == v5 ch 65..74
+    np.testing.assert_allclose(f6[63:73], f5[65:75], atol=1e-6)
+    # v6 ch 73 (safe_surplus) == v5 ch 75
+    np.testing.assert_allclose(f6[73], f5[75], atol=1e-6)
+    # Turn indicator planes (ch 74..75)
+    np.testing.assert_allclose(f6[74:], f2[63:], atol=1e-6)
+
+    # Verify EntityTransformerNetwork enables K obs edge (pp_edge_enc in=9) and exports via TorchScript
+    assert mz_py.load_config_file(str(ROOT / "cfg" / "galcon_20p_v6_pct.cfg"))
+    assert mz_py.get_nn_num_input_channels() == 76
+    net = create_network(
+        game_name="galcon",
+        num_input_channels=76,
+        input_channel_height=mz_py.get_nn_input_channel_height(),
+        input_channel_width=mz_py.get_nn_input_channel_width(),
+        num_hidden_channels=80,
+        hidden_channel_height=mz_py.get_nn_hidden_channel_height(),
+        hidden_channel_width=mz_py.get_nn_hidden_channel_width(),
+        num_action_feature_channels=mz_py.get_nn_num_action_feature_channels(),
+        num_blocks=2,
+        action_size=mz_py.get_nn_action_size(),
+        num_value_hidden_channels=64,
+        discrete_value_size=mz_py.get_nn_discrete_value_size(),
+        network_type_name="alphazero",
+        norm_type="LN",
+        policy_head_type="factored_spatial",
+        policy_head_embed_dim=64,
+        block_type="entity_transformer_fast",
+        num_send_pcts=20,
+        pair_action_size=mz_py.get_nn_pair_action_size(),
+        pct_head_hidden_dim=64,
+        max_planets=64,
+        max_fleets_per_side=50,
+        use_aux_heads=True,
+        enable_multiselect=True,
+        multiselect_hidden_dim=80,
+    )
+    assert net.use_obs_edge is True
+    assert net.pp_edge_enc[0].in_features == 9
+    assert net.planet_in[0].in_features == 71  # 74 - 3 < d=80 (no bottleneck compression)
+    pt_path = tmp_path / "v6_test.pt"
+    net.eval()
+    torch.jit.script(net).save(str(pt_path))
+    loaded = torch.jit.load(str(pt_path), map_location="cpu")
+    out = loaded(torch.from_numpy(f6[None]))
+    assert torch.isfinite(out["value"]).all() and torch.isfinite(out["policy_logit"]).all()
+

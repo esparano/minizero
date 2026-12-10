@@ -810,9 +810,9 @@ class GalconEntityTransformerNetwork(nn.Module):
         )
 
         # Shared pairwise edge encoders (computed once per forward pass for speed).
-        # v4+ schema (ent_channels >= 78) adds a 9th planet-planet edge feature:
-        # corridor obstacle detour estimate (K) in seconds, scaled to match v2/v4 feature scale.
-        self.use_obs_edge = self.ent_channels >= 78
+        # v4/v5/v6 schemas (ent_channels >= 74) add a 9th planet-planet edge feature:
+        # corridor obstacle detour estimate (K) in seconds, scaled to match v2/v4/v6 feature scale.
+        self.use_obs_edge = self.ent_channels >= 74
         pp_edge_dim = 9 if self.use_obs_edge else 8
         self.pp_edge_enc = nn.Sequential(nn.Linear(pp_edge_dim, edge_hidden), nn.SiLU())
         self.fp_edge_enc = nn.Sequential(nn.Linear(9, edge_hidden), nn.SiLU())
