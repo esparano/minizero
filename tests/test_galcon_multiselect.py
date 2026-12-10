@@ -1160,8 +1160,11 @@ def test_v6_schema_parity_and_torchscript(tmp_path: Path):
     np.testing.assert_allclose(f6[:63], f2[:63], atol=1e-6)
     # v6 ch 63..72 (PlanetTimeline E1/E2) == v5 ch 65..74
     np.testing.assert_allclose(f6[63:73], f5[65:75], atol=1e-6)
-    # v6 ch 73 (safe_surplus) == v5 ch 75
-    np.testing.assert_allclose(f6[73], f5[75], atol=1e-6)
+    # v6 ch 73 (safe_surplus): avoids double-counting direct <2s enemy fleet targeting planet 0
+    # (planet 0 has direct incoming 40-ship enemy fleet -> v6 surplus > v5 double-counted surplus;
+    #  planet 2 has no direct incoming fleet -> v6 matches v5 exactly)
+    assert f6[73, 0, 0] > f5[75, 0, 0] + 1e-4, f"Expected v6 to avoid direct-attack double-count: v6={f6[73,0,0]}, v5={f5[75,0,0]}"
+    np.testing.assert_allclose(f6[73, 2, 0], f5[75, 2, 0], atol=1e-6)
     # Turn indicator planes (ch 74..75)
     np.testing.assert_allclose(f6[74:], f2[63:], atol=1e-6)
 
@@ -1196,6 +1199,7 @@ def test_v6_schema_parity_and_torchscript(tmp_path: Path):
         multiselect_hidden_dim=80,
     )
     assert net.use_obs_edge is True
+    assert net.obs_edge_scale == 1.0
     assert net.pp_edge_enc[0].in_features == 9
     assert net.planet_in[0].in_features == 71  # 74 - 3 < d=80 (no bottleneck compression)
     pt_path = tmp_path / "v6_test.pt"

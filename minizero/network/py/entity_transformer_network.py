@@ -811,8 +811,11 @@ class GalconEntityTransformerNetwork(nn.Module):
 
         # Shared pairwise edge encoders (computed once per forward pass for speed).
         # v4/v5/v6 schemas (ent_channels >= 74) add a 9th planet-planet edge feature:
-        # corridor obstacle detour estimate (K) in seconds, scaled to match v2/v4/v6 feature scale.
+        # corridor obstacle detour estimate (K) in seconds.
+        # v6 (ent_channels == 74) uses log1p(detour_sec) (std ~ 0.20, matching log_eta_pp);
+        # v4/v5 retain legacy (0.25 / 3.0) scaling for checkpoint compatibility.
         self.use_obs_edge = self.ent_channels >= 74
+        self.obs_edge_scale: float = 1.0 if self.ent_channels == 74 else (0.25 / 3.0)
         pp_edge_dim = 9 if self.use_obs_edge else 8
         self.pp_edge_enc = nn.Sequential(nn.Linear(pp_edge_dim, edge_hidden), nn.SiLU())
         self.fp_edge_enc = nn.Sequential(nn.Linear(9, edge_hidden), nn.SiLU())
@@ -1138,7 +1141,7 @@ class GalconEntityTransformerNetwork(nn.Module):
             )
             k_val = p_valid.view(bsz, 1, 1, p_act) & in_seg & not_ij
             detour_sec = (0.6 * torch.clamp(clearance_sec - perp_sec, min=0.0) * k_val.to(dtype)).sum(dim=-1)
-            obs_feat = (0.25 * torch.log1p(detour_sec) / 3.0) * pp_valid_f
+            obs_feat = (self.obs_edge_scale * torch.log1p(detour_sec)) * pp_valid_f
             e_pp = torch.stack(
                 [dx_pp, dy_pp, dist_pp, log_eta_pp, inv_eta_pp, dist_rel_pp, eye_p, pp_valid_f, obs_feat],
                 dim=-1,

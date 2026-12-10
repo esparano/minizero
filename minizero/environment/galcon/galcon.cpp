@@ -2851,7 +2851,7 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
                     }
                     const double raw_eta_mid = std::max(0.0, d - view.p_radius[j] - kShipRadius) * inv_speed;
                     const double eff_mid_eta = raw_eta_mid + turn_dt * std::min(1.0, raw_eta_mid * 2.0);
-                    if (!is_fr && eff_mid_eta < 2.0) { en_2s_threat[static_cast<size_t>(j)] += f.ships; }
+                    if (!is_fr && eff_mid_eta < 2.0 && (!is_v6 || f.tgt_idx != j)) { en_2s_threat[static_cast<size_t>(j)] += f.ships; }
                     if (multi) {
                         for (int s = 0; s < 4; ++s) {
                             const double raw_e = std::max(0.0, raw_eta_mid + kSliceOff[s] * r_t);
