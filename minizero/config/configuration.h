@@ -51,6 +51,8 @@ extern int actor_pcr_fast_simulations;
 extern int actor_pcr_full_simulations;
 extern int actor_pcr_full_sampled_action_size;
 extern int actor_pcr_full_gumbel_sample_size;
+extern int actor_pcr_fast_sampled_action_size;
+extern int actor_pcr_fast_gumbel_sample_size;
 extern bool actor_pcr_fast_root_noise;
 extern float actor_resign_threshold;
 

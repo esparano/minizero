@@ -85,12 +85,12 @@ void ZeroActor::resetSearch()
         const int full_sims = (config::actor_pcr_full_simulations > 0) ? config::actor_pcr_full_simulations : config::actor_num_simulation;
         const int fast_sims = std::max(1, config::actor_pcr_fast_simulations);
         current_num_simulation_ = is_full_search_ ? full_sims : fast_sims;
-        current_sampled_action_size_ = (is_full_search_ && config::actor_pcr_full_sampled_action_size > 0)
-                                           ? config::actor_pcr_full_sampled_action_size
-                                           : config::actor_sampled_action_size;
-        current_gumbel_sample_size_ = (is_full_search_ && config::actor_pcr_full_gumbel_sample_size > 0)
-                                          ? config::actor_pcr_full_gumbel_sample_size
-                                          : config::actor_gumbel_sample_size;
+        current_sampled_action_size_ = is_full_search_
+                                           ? (config::actor_pcr_full_sampled_action_size > 0 ? config::actor_pcr_full_sampled_action_size : config::actor_sampled_action_size)
+                                           : (config::actor_pcr_fast_sampled_action_size > 0 ? config::actor_pcr_fast_sampled_action_size : config::actor_sampled_action_size);
+        current_gumbel_sample_size_ = is_full_search_
+                                          ? (config::actor_pcr_full_gumbel_sample_size > 0 ? config::actor_pcr_full_gumbel_sample_size : config::actor_gumbel_sample_size)
+                                          : (config::actor_pcr_fast_gumbel_sample_size > 0 ? config::actor_pcr_fast_gumbel_sample_size : config::actor_gumbel_sample_size);
         current_use_root_noise_ = is_full_search_ || config::actor_pcr_fast_root_noise;
     } else {
         is_full_search_ = true;

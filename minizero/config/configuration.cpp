@@ -49,6 +49,8 @@ int actor_pcr_fast_simulations = 24;
 int actor_pcr_full_simulations = 128;
 int actor_pcr_full_sampled_action_size = 0;
 int actor_pcr_full_gumbel_sample_size = 0;
+int actor_pcr_fast_sampled_action_size = 0;
+int actor_pcr_fast_gumbel_sample_size = 0;
 bool actor_pcr_fast_root_noise = false;
 float actor_resign_threshold = -0.9f;
 
@@ -207,6 +209,8 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("actor_pcr_full_simulations", actor_pcr_full_simulations, "MCTS simulation count on full-search plies under playout cap randomization (0 uses actor_num_simulation)", "Actor");
     cl.addParameter("actor_pcr_full_sampled_action_size", actor_pcr_full_sampled_action_size, "optional override for sampled action count K on full-search plies (0 uses actor_sampled_action_size)", "Actor");
     cl.addParameter("actor_pcr_full_gumbel_sample_size", actor_pcr_full_gumbel_sample_size, "optional override for Gumbel sample size m on full-search plies (0 uses actor_gumbel_sample_size)", "Actor");
+    cl.addParameter("actor_pcr_fast_sampled_action_size", actor_pcr_fast_sampled_action_size, "optional override for sampled action count K on fast plies (0 uses actor_sampled_action_size)", "Actor");
+    cl.addParameter("actor_pcr_fast_gumbel_sample_size", actor_pcr_fast_gumbel_sample_size, "optional override for Gumbel sample size m on fast plies (0 uses actor_gumbel_sample_size)", "Actor");
     cl.addParameter("actor_pcr_fast_root_noise", actor_pcr_fast_root_noise, "true to keep root exploration noise and root proposal temp on fast plies (false = KataGo default, cleaner value rollouts)", "Actor");
     cl.addParameter("actor_resign_threshold", actor_resign_threshold, "the threshold determining when to resign in the actor", "Actor");                                       // ref: AG, Sec. Methods
 

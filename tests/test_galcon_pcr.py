@@ -37,6 +37,20 @@ def test_pcr_config_loading_and_defaults():
     assert abs(mz_py.get_pcr_full_search_prob() - 0.25) < 1e-6
     assert mz_py.get_pcr_fast_simulations() == 24
     assert mz_py.get_pcr_full_simulations() == 128
+    assert mz_py.get_pcr_fast_sampled_action_size() == 0
+    assert mz_py.get_pcr_fast_gumbel_sample_size() == 0
+    assert mz_py.load_config_string(
+        "actor_pcr_fast_sampled_action_size=4:actor_pcr_fast_gumbel_sample_size=4:"
+        "actor_pcr_full_sampled_action_size=8:actor_pcr_full_gumbel_sample_size=16"
+    )
+    assert mz_py.get_pcr_fast_sampled_action_size() == 4
+    assert mz_py.get_pcr_fast_gumbel_sample_size() == 4
+    assert mz_py.get_pcr_full_sampled_action_size() == 8
+    assert mz_py.get_pcr_full_gumbel_sample_size() == 16
+    assert mz_py.load_config_string(
+        "actor_pcr_fast_sampled_action_size=0:actor_pcr_fast_gumbel_sample_size=0:"
+        "actor_pcr_full_sampled_action_size=0:actor_pcr_full_gumbel_sample_size=0"
+    )
 
 
 def test_pcr_dataloader_masks_ps0_policy_but_keeps_value_and_aux():
@@ -251,6 +265,8 @@ def test_pcr_e2e_cpu_selfplay_and_learner():
             "actor_pcr_full_simulations": "10",
             "actor_pcr_full_sampled_action_size": "12",
             "actor_pcr_full_gumbel_sample_size": "8",
+            "actor_pcr_fast_sampled_action_size": "4",
+            "actor_pcr_fast_gumbel_sample_size": "4",
         }
         lines = []
         seen = set()

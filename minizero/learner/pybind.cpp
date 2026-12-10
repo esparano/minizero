@@ -108,6 +108,10 @@ PYBIND11_MODULE(minizero_py, m)
     m.def("get_pcr_full_search_prob", []() { return config::actor_pcr_full_search_prob; });
     m.def("get_pcr_fast_simulations", []() { return config::actor_pcr_fast_simulations; });
     m.def("get_pcr_full_simulations", []() { return config::actor_pcr_full_simulations; });
+    m.def("get_pcr_full_sampled_action_size", []() { return config::actor_pcr_full_sampled_action_size; });
+    m.def("get_pcr_full_gumbel_sample_size", []() { return config::actor_pcr_full_gumbel_sample_size; });
+    m.def("get_pcr_fast_sampled_action_size", []() { return config::actor_pcr_fast_sampled_action_size; });
+    m.def("get_pcr_fast_gumbel_sample_size", []() { return config::actor_pcr_fast_gumbel_sample_size; });
     m.def("get_zero_replay_buffer", []() { return config::zero_replay_buffer; });
     m.def("use_per", []() { return config::learner_use_per; });
     m.def("get_training_step", []() { return config::learner_training_step; });

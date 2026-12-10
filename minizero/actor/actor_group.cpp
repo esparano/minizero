@@ -215,6 +215,9 @@ void ActorGroup::createActors()
         if (config::actor_pcr_full_sampled_action_size > 0) {
             effective_max_k = std::max(effective_max_k, config::actor_pcr_full_sampled_action_size);
         }
+        if (config::actor_pcr_fast_sampled_action_size > 0) {
+            effective_max_k = std::max(effective_max_k, config::actor_pcr_fast_sampled_action_size);
+        }
     }
     uint64_t max_branch = (config::actor_use_sampled_actions && effective_max_k > 0)
                               ? std::min<uint64_t>(network->getActionSize(), static_cast<uint64_t>(effective_max_k))
