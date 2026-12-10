@@ -3329,18 +3329,20 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
                     }
                 }
                 const int tl_base = is_v6 ? 63 : 65;
-                set(tl_base + 0, t, static_cast<float>(0.25 * std::asinh(tl_min / 25.0) / 3.0));
-                set(tl_base + 1, t, static_cast<float>(0.25 * std::asinh(end_net / 25.0) / 3.0));
-                set(tl_base + 2, t, static_cast<float>(0.25 * std::log1p(neu_rem / 25.0) / 3.0));
-                set(tl_base + 3, t, (first_en < 1e8f) ? static_cast<float>(0.25 * std::exp(-first_en / 4.0)) : 0.0f);
+                // v6 matches ships_log / v2_core scale (1.0x); v4/v5 retain legacy 0.25x damping for checkpoint compatibility
+                const double tl_scale = is_v6 ? 1.0 : 0.25;
+                set(tl_base + 0, t, static_cast<float>(tl_scale * std::asinh(tl_min / 25.0) / 3.0));
+                set(tl_base + 1, t, static_cast<float>(tl_scale * std::asinh(end_net / 25.0) / 3.0));
+                set(tl_base + 2, t, static_cast<float>(tl_scale * std::log1p(neu_rem / 25.0) / 3.0));
+                set(tl_base + 3, t, (first_en < 1e8f) ? static_cast<float>(tl_scale * std::exp(-first_en / 4.0)) : 0.0f);
                 for (int k = 0; k < 6; ++k) {
-                    set(tl_base + 4 + k, t, static_cast<float>(0.25 * std::asinh(traj[k] / 25.0) / 3.0));
+                    set(tl_base + 4 + k, t, static_cast<float>(tl_scale * std::asinh(traj[k] / 25.0) / 3.0));
                 }
                 // friendly safe sendable surplus: ch 77 in v4, ch 75 in v5, ch 73 in v6
                 float surplus = 0.0f;
                 if (t_own_raw == cur_player) {
                     const float base_safe = std::min(static_cast<float>(std::max(0.0, view.p_ships[t])), std::max(0.0f, tl_min));
-                    surplus = static_cast<float>(0.25 * std::asinh((base_safe - en_2s_threat[static_cast<size_t>(t)]) / 25.0) / 3.0);
+                    surplus = static_cast<float>(tl_scale * std::asinh((base_safe - en_2s_threat[static_cast<size_t>(t)]) / 25.0) / 3.0);
                 }
                 const int surplus_ch = is_v6 ? 73 : (is_v5 ? 75 : 77);
                 set(surplus_ch, t, surplus);

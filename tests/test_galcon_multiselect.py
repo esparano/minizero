@@ -1158,13 +1158,13 @@ def test_v6_schema_parity_and_torchscript(tmp_path: Path):
 
     # v6 ch 0..62 == v2 ch 0..62 (v2_core exact parity)
     np.testing.assert_allclose(f6[:63], f2[:63], atol=1e-6)
-    # v6 ch 63..72 (PlanetTimeline E1/E2) == v5 ch 65..74
-    np.testing.assert_allclose(f6[63:73], f5[65:75], atol=1e-6)
-    # v6 ch 73 (safe_surplus): avoids double-counting direct <2s enemy fleet targeting planet 0
-    # (planet 0 has direct incoming 40-ship enemy fleet -> v6 surplus > v5 double-counted surplus;
-    #  planet 2 has no direct incoming fleet -> v6 matches v5 exactly)
-    assert f6[73, 0, 0] > f5[75, 0, 0] + 1e-4, f"Expected v6 to avoid direct-attack double-count: v6={f6[73,0,0]}, v5={f5[75,0,0]}"
-    np.testing.assert_allclose(f6[73, 2, 0], f5[75, 2, 0], atol=1e-6)
+    # v6 ch 63..72 (PlanetTimeline E1/E2) uses 1.0x scale (4x v5's legacy 0.25x damping)
+    np.testing.assert_allclose(f6[63:73], 4.0 * f5[65:75], atol=1e-6)
+    # v6 ch 73 (safe_surplus): 1.0x scale AND avoids double-counting direct <2s enemy fleet targeting planet 0
+    # (planet 0 has direct incoming 40-ship enemy fleet -> v6 surplus > 4x v5 double-counted surplus;
+    #  planet 2 has no direct incoming fleet -> v6 == 4x v5 exactly)
+    assert f6[73, 0, 0] > 4.0 * f5[75, 0, 0] + 1e-4, f"Expected v6 to avoid direct-attack double-count: v6={f6[73,0,0]}, 4*v5={4*f5[75,0,0]}"
+    np.testing.assert_allclose(f6[73, 2, 0], 4.0 * f5[75, 2, 0], atol=1e-6)
     # Turn indicator planes (ch 74..75)
     np.testing.assert_allclose(f6[74:], f2[63:], atol=1e-6)
 
