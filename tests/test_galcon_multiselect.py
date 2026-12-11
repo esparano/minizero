@@ -1209,3 +1209,76 @@ def test_v6_schema_parity_and_torchscript(tmp_path: Path):
     out = loaded(torch.from_numpy(f6[None]))
     assert torch.isfinite(out["value"]).all() and torch.isfinite(out["policy_logit"]).all()
 
+
+def test_ms_behavior_pass_rate_when_ahead(tmp_path: Path):
+    """Regression: multiselect MS tokens must increment _ahead_turns so pass_rate_when_ahead != 1.0."""
+    from build.galcon import minizero_py as mz_py
+    from tools.galcon_behavior_metrics import (
+        GalconBehaviorTracker,
+        GalconMetricsConfig,
+        _record_ms_token_in_tracker,
+        analyze_sgf_file,
+    )
+
+    assert mz_py.load_config_string(_load_ms_cfg_str(num_planets=4, max_steps=20))
+    env = mz_py.Environment()
+    env.reset_seed(42)
+    # P1 clearly ahead: 2 planets (100 prod, 140 ships) vs P2's 1 planet (50 prod, 40 ships)
+    p_id = [0, 1, 2, 3]
+    p_owner = [1, 1, 2, 0]
+    p_ships = [80.0, 60.0, 40.0, 20.0]
+    p_x = [-100.0, -40.0, 100.0, 20.0]
+    p_y = [0.0, 20.0, 0.0, -20.0]
+    p_prod = [50.0, 50.0, 50.0, 50.0]
+    p_radius = [15.0, 15.0, 15.0, 15.0]
+    env.reset_with_planets(p_id, p_owner, p_ships, p_x, p_y, p_prod, p_radius, 42)
+
+    cfg = GalconMetricsConfig(max_episode_steps=20, obs_mode="entity", enable_fleet_redirection=True)
+    tracker = GalconBehaviorTracker(cfg)
+    tracker.reset(env)
+
+    # Mirror elo_ladder_galcon.py: 3 MS sends + 1 PASS while P1 is ahead => 0.25
+    p1_moves = ["MS3_25_1_0", "PASS", "MS3_25_2_0", "MS2_25_1_0"]
+    for tok in p1_moves:
+        if tok == "PASS":
+            tracker.before_action(env, 1, 0)
+            p1_toks = []
+        else:
+            _record_ms_token_in_tracker(tracker, env, 1, tok)
+            p1_toks = [tok]
+        tracker.before_action(env, 2, 0)
+        assert env.step_simultaneous(p1_toks, [])
+        tracker.after_step(env)
+
+    by_player, _ = tracker.finalize(env)
+    assert by_player[1]["pass_rate_when_ahead"] == pytest.approx(0.25)
+
+    # Also verify analyze_sgf_file on a multiselect SGF where P1 gets ahead and mixes MS + PASS
+    env.reset_seed(42)
+    planets = env.get_planets()
+    p1_idx = next(i for i, p in enumerate(planets) if int(p["owner"]) == 1)
+    p2_idx = next(i for i, p in enumerate(planets) if int(p["owner"]) == 2)
+    # Build a valid SGF where P1 captures a cheap neutral or sends repeatedly; use tracker directly on SGF replay
+    # Pick a neutral closest to P1 so P1 becomes ahead on prod/ships
+    neutrals = [
+        (i, (float(p["x"]) - float(planets[p1_idx]["x"])) ** 2 + (float(p["y"]) - float(planets[p1_idx]["y"])) ** 2)
+        for i, p in enumerate(planets)
+        if int(p["owner"]) == 0
+    ]
+    n_idx = min(neutrals, key=lambda kv: kv[1])[0]
+    p1_mask = f"{1 << p1_idx:x}"
+    # Step 1: P1 attacks neutral with 80%, P2 passes; then wait until P1 captures it, then alternate MS and PASS
+    sgf_moves = [f";B[MS{n_idx}_80_{p1_mask}_0];W[PASS]"]
+    for t in range(15):
+        if t in (11, 13):
+            sgf_moves.append(f";B[MS{p2_idx}_10_{p1_mask}_0];W[PASS]")
+        else:
+            sgf_moves.append(";B[PASS];W[PASS]")
+    sgf_path = tmp_path / "ms_ahead.sgf"
+    sgf_path.write_text(f"(;GM[Galcon]SD[42]{''.join(sgf_moves)})\n", encoding="utf-8")
+
+    _, beh = analyze_sgf_file(sgf_path, env, cfg=cfg, max_replay_games=4)
+    assert "pass_rate_when_ahead" in beh
+    assert 0.0 <= beh["pass_rate_when_ahead"] < 1.0
+
+

@@ -220,12 +220,9 @@ class GalconBehaviorTracker:
         self._prev_prod = {PLAYER_1: p1_prod, PLAYER_2: p2_prod}
         self._prev_ships = {PLAYER_1: p1_ships, PLAYER_2: p2_ships}
 
-    def before_action(self, env, player: int, action_id: int) -> None:
-        """Record turn & applied-action metrics right before env.act(action_id)."""
+    def _record_turn(self, player: int, is_pass: int) -> None:
         if player not in (PLAYER_1, PLAYER_2):
             return
-        act = int(action_id)
-        is_pass = 1 if act == 0 else 0
         self._pass_history[player].append(is_pass)
 
         opp = PLAYER_2 if player == PLAYER_1 else PLAYER_1
@@ -241,6 +238,13 @@ class GalconBehaviorTracker:
             self._ahead_turns[player] += 1
             if is_pass:
                 self._ahead_pass_turns[player] += 1
+
+    def before_action(self, env, player: int, action_id: int) -> None:
+        """Record turn & applied-action metrics right before env.act(action_id)."""
+        if player not in (PLAYER_1, PLAYER_2):
+            return
+        act = int(action_id)
+        self._record_turn(player, 1 if act == 0 else 0)
 
         if act <= 0 or act >= self.cfg.total_num_actions:
             return
@@ -678,7 +682,7 @@ def _record_ms_token_in_tracker(tracker: GalconBehaviorTracker, env, player: int
                 fmask = int(parts[3], 16)
             except ValueError:
                 return
-            tracker._pass_history[player].append(0)
+            tracker._record_turn(player, 0)
             planets = env.get_planets()
             fleets = env.get_fleets()
             if 0 <= tgt < len(planets):
