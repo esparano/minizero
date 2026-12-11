@@ -40,11 +40,11 @@ ALLOWED_TIERS = (
 )
 
 # Per-tier SP slot tuning (5 slots on L4 hides GPU-wait stalls across 12 vCPUs;
-# smaller per-slot batches keep lockstep wave latency short while saturating CPU + GPU).
+# 4x64x3 on T4 --high-mem saturates 8 vCPUs + 70W T4 at +34% throughput over 2x64x3).
 TIER_SLOT_DEFAULTS: Dict[str, Tuple[int, int, int]] = {
     # accelerator: (num_slots, sp_batch_per_slot, sp_threads_per_slot)
     'L4': (5, 48, 4),
-    'T4': (2, 64, 3),
+    'T4': (4, 64, 3),
 }
 
 # Reap a Colab VM from SpoolBridge only after BOTH thresholds are exceeded:

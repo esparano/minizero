@@ -663,7 +663,7 @@ def test_colab_bridge_reap_requires_100_errors_and_30m_silence():
 
 def test_colab_tier_slot_defaults_lowered_batches():
     assert TIER_SLOT_DEFAULTS['L4'] == (5, 48, 4)
-    assert TIER_SLOT_DEFAULTS['T4'] == (2, 64, 3)
+    assert TIER_SLOT_DEFAULTS['T4'] == (4, 64, 3)
 
 
 def test_scheduler_wave_30pct_commit_protection_estimated_and_measured():
