@@ -70,17 +70,19 @@ public:
         release();
     }
 
-    void release()
+    bool release()
     {
 #if defined(__linux__)
         if (!acquired_ || !entry_) {
-            return;
+            return false;
         }
         acquired_ = false;
         const bool is_outermost = (entry_->depth == 1);
+        bool synced = false;
         if (is_outermost && sync_cuda_ && device_.is_cuda()) {
             try {
                 torch::cuda::synchronize(device_.index());
+                synced = true;
             } catch (...) {
             }
         }
@@ -94,6 +96,9 @@ public:
         }
         entry_->mtx.unlock();
         entry_ = nullptr;
+        return synced;
+#else
+        return false;
 #endif
     }
 

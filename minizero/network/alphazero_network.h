@@ -5,7 +5,9 @@
 #include "network.h"
 #include "utils.h"
 #include <ATen/autocast_mode.h>
+#include <torch/cuda.h>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -21,8 +23,15 @@ namespace minizero::network {
 struct AlphaZeroBatchBuffers {
     torch::Tensor policy;
     torch::Tensor policy_logits;
+    torch::Tensor value;
     torch::Tensor pct_feat;
     torch::Tensor ms_feat;
+    // Persistent 1D pinned host capacities for non-blocking CUDA D2H reuse
+    torch::Tensor policy_cap;
+    torch::Tensor policy_logits_cap;
+    torch::Tensor value_cap;
+    torch::Tensor pct_feat_cap;
+    torch::Tensor ms_feat_cap;
 };
 
 class AlphaZeroNetworkOutput : public NetworkOutput {
@@ -115,10 +124,29 @@ public:
         return f_side;
     }
 
+    static bool pinnedTransferEnabled()
+    {
+        static const bool enabled = []() -> bool {
+            if (const char* v = std::getenv("MINIZERO_PINNED_TRANSFER")) {
+                std::string s(v);
+                std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (s == "0" || s == "false" || s == "off" || s == "no") {
+                    return false;
+                }
+                if (s == "1" || s == "true" || s == "on" || s == "yes") {
+                    return true;
+                }
+            }
+            return true;
+        }();
+        return enabled;
+    }
+
     AlphaZeroNetwork()
     {
         feature_size_ = 0;
         input_capacity_ = 0;
+        input_data_ptr_ = nullptr;
         num_send_pcts_ = 1;
         pair_action_size_ = 0;
         pct_feat_channels_ = 0;
@@ -140,7 +168,26 @@ public:
         Network::loadModel(nn_file_name, gpu_id);
         feature_size_ = getNumInputChannels() * getInputChannelHeight() * getInputChannelWidth();
         input_capacity_ = std::max(64, std::min(kReserved_batch_size, config::zero_num_parallel_games + 16));
-        input_buffer_.resize(static_cast<size_t>(input_capacity_) * static_cast<size_t>(feature_size_));
+        const bool use_pinned = getDevice().is_cuda() && pinnedTransferEnabled();
+        if (use_pinned) {
+            const std::vector<int64_t> target_sizes = {
+                input_capacity_, getNumInputChannels(), getInputChannelHeight(), getInputChannelWidth()};
+            if (!pinned_input_.defined() || !pinned_input_.is_pinned() ||
+                pinned_input_.sizes() != c10::IntArrayRef(target_sizes)) {
+                ScopedGpuProcessLock gpu_lock(getDevice());
+                pinned_input_ = torch::empty(
+                    target_sizes,
+                    torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU).pinned_memory(true));
+            }
+            input_buffer_.clear();
+            input_buffer_.shrink_to_fit();
+            input_data_ptr_ = pinned_input_.data_ptr<float>();
+        } else {
+            pinned_input_ = torch::Tensor();
+            output_buffer_pool_.clear();
+            input_buffer_.resize(static_cast<size_t>(input_capacity_) * static_cast<size_t>(feature_size_));
+            input_data_ptr_ = input_buffer_.data();
+        }
 
         num_send_pcts_ = 1;
         pair_action_size_ = getActionSize();
@@ -639,7 +686,7 @@ public:
             }
         }
         if (index < input_capacity_) {
-            std::memcpy(input_buffer_.data() + static_cast<size_t>(index) * static_cast<size_t>(feature_size_),
+            std::memcpy(input_data_ptr_ + static_cast<size_t>(index) * static_cast<size_t>(feature_size_),
                         features.data(),
                         static_cast<size_t>(feature_size_) * sizeof(float));
         } else {
@@ -654,6 +701,8 @@ public:
     {
         assert(batch_size_ > 0);
         c10::InferenceMode guard;
+        const bool is_cuda = getDevice().is_cuda();
+        const bool use_pinned = is_cuda && pinnedTransferEnabled();
         const bool use_zero_sync = has_forward_with_counts_ &&
                                    (config::nn_entity_slice_mode == "exact" || config::nn_entity_slice_mode == "bucket");
         int p_act = 1;
@@ -662,7 +711,7 @@ public:
         if (use_zero_sync) {
             for (int b = 0; b < batch_size_; ++b) {
                 const float* ch0 = (b < input_capacity_)
-                                       ? (input_buffer_.data() + static_cast<size_t>(b) * static_cast<size_t>(feature_size_))
+                                       ? (input_data_ptr_ + static_cast<size_t>(b) * static_cast<size_t>(feature_size_))
                                        : overflow_inputs_[b - input_capacity_].data_ptr<float>();
                 for (int i = entity_max_planets_ - 1; i >= p_act; --i) {
                     if (ch0[i] > 0.5f) {
@@ -692,20 +741,63 @@ public:
             }
         }
 
-        // Acquire cross-process GPU execution lock strictly around H2D + forward + D2H + sync
+        // Acquire reusable pinned host output container outside the GPU lock (no CUDA calls here)
+        auto buffers = acquireOutputBuffers(use_pinned);
+        const int policy_size = getPairActionSize();
+        const int discrete_value_size = getDiscreteValueSize();
+        const size_t pct_feat_stride = hasPctHead()
+                                           ? (static_cast<size_t>(pct_is_entity_ ? (pct_feat_channels_ + 4) : pct_feat_channels_) *
+                                              static_cast<size_t>(getHiddenChannelHeight()) *
+                                              static_cast<size_t>(getHiddenChannelWidth()))
+                                           : 0;
+        const size_t ms_feat_stride = isMultiselect()
+                                          ? (static_cast<size_t>(1 + entity_max_planets_ + entity_max_fleets_per_side_) *
+                                             static_cast<size_t>(ms_d_model_ + 4))
+                                          : 0;
+
+        auto copy_to_host = [&](const torch::Tensor& src_tensor,
+                                torch::Tensor& dst_view,
+                                torch::Tensor& dst_cap,
+                                int64_t per_sample_numel) {
+            if (!use_pinned) {
+                dst_view = src_tensor.to(torch::kFloat32).to(at::kCPU).contiguous();
+                return;
+            }
+            torch::Tensor src = (src_tensor.scalar_type() == torch::kFloat32) ? src_tensor : src_tensor.to(torch::kFloat32);
+            if (!src.is_contiguous()) {
+                src = src.contiguous();
+            }
+            const int64_t need = src.numel();
+            if (!dst_cap.defined() || dst_cap.numel() < need || !dst_cap.is_pinned()) {
+                const int64_t cap = std::max<int64_t>(need, per_sample_numel * static_cast<int64_t>(input_capacity_));
+                dst_cap = torch::empty(
+                    {cap},
+                    torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU).pinned_memory(true));
+            }
+            dst_view = dst_cap.narrow(0, 0, need).view(src.sizes());
+            dst_view.copy_(src, /*non_blocking=*/true);
+        };
+
+        // Acquire cross-process GPU execution lock strictly around H2D + forward + D2H + single sync
         ScopedGpuProcessLock gpu_lock(getDevice());
         torch::Tensor batch_input;
         if (overflow_inputs_.empty()) {
-            batch_input = torch::from_blob(
-                              input_buffer_.data(),
-                              {batch_size_, getNumInputChannels(), getInputChannelHeight(), getInputChannelWidth()},
-                              torch::kFloat32)
-                              .to(getDevice());
+            if (use_pinned && pinned_input_.defined()) {
+                batch_input = pinned_input_.narrow(0, 0, batch_size_).to(getDevice(), /*non_blocking=*/true);
+            } else {
+                batch_input = torch::from_blob(
+                                  input_data_ptr_,
+                                  {batch_size_, getNumInputChannels(), getInputChannelHeight(), getInputChannelWidth()},
+                                  torch::kFloat32)
+                                  .to(getDevice());
+            }
         } else {
-            torch::Tensor base = torch::from_blob(
-                input_buffer_.data(),
-                {input_capacity_, getNumInputChannels(), getInputChannelHeight(), getInputChannelWidth()},
-                torch::kFloat32);
+            torch::Tensor base = (use_pinned && pinned_input_.defined())
+                                     ? pinned_input_.narrow(0, 0, input_capacity_)
+                                     : torch::from_blob(
+                                           input_data_ptr_,
+                                           {input_capacity_, getNumInputChannels(), getInputChannelHeight(), getInputChannelWidth()},
+                                           torch::kFloat32);
             std::vector<torch::Tensor> parts;
             parts.reserve(1 + overflow_inputs_.size());
             parts.push_back(base);
@@ -718,7 +810,7 @@ public:
             return v && (std::string(v) == "1" || std::string(v) == "true");
         }();
         c10::Dict<torch::jit::IValue, torch::jit::IValue> forward_result = [&]() {
-            CudaBf16AutocastGuard bf16_guard(sp_bf16_env && config::nn_use_bf16 && getDevice().is_cuda());
+            CudaBf16AutocastGuard bf16_guard(sp_bf16_env && config::nn_use_bf16 && is_cuda);
             if (use_zero_sync) {
                 return network_.get_method("forward_with_counts")(
                                    std::vector<torch::jit::IValue>{batch_input, p_act, f_own_act, f_ene_act})
@@ -727,42 +819,36 @@ public:
             return network_.forward(std::vector<torch::jit::IValue>{batch_input}).toGenericDict();
         }();
 
-        auto buffers = std::make_shared<AlphaZeroBatchBuffers>();
-        const int policy_size = getPairActionSize();
         if (need_policy) {
-            buffers->policy = forward_result.at("policy").toTensor().to(torch::kFloat32).to(at::kCPU).contiguous();
+            copy_to_host(forward_result.at("policy").toTensor(), buffers->policy, buffers->policy_cap, policy_size);
             assert(buffers->policy.numel() == batch_size_ * policy_size);
         }
-        buffers->policy_logits = forward_result.at("policy_logit").toTensor().to(torch::kFloat32).to(at::kCPU).contiguous();
-        auto value_output = forward_result.at("value").toTensor().to(torch::kFloat32).to(at::kCPU).contiguous();
+        copy_to_host(forward_result.at("policy_logit").toTensor(), buffers->policy_logits, buffers->policy_logits_cap, policy_size);
+        copy_to_host(forward_result.at("value").toTensor(), buffers->value, buffers->value_cap, discrete_value_size);
         assert(buffers->policy_logits.numel() == batch_size_ * policy_size);
-        assert(value_output.numel() == batch_size_ * getDiscreteValueSize());
+        assert(buffers->value.numel() == batch_size_ * discrete_value_size);
 
         const float* pct_feat_ptr = nullptr;
-        size_t pct_feat_stride = 0;
         if (hasPctHead()) {
-            buffers->pct_feat = forward_result.at("pct_feat").toTensor().to(torch::kFloat32).to(at::kCPU).contiguous();
-            const int pct_tensor_ch = pct_is_entity_ ? (pct_feat_channels_ + 4) : pct_feat_channels_;
-            pct_feat_stride = static_cast<size_t>(pct_tensor_ch) * static_cast<size_t>(getHiddenChannelHeight()) * static_cast<size_t>(getHiddenChannelWidth());
+            copy_to_host(forward_result.at("pct_feat").toTensor(), buffers->pct_feat, buffers->pct_feat_cap, static_cast<int64_t>(pct_feat_stride));
             assert(buffers->pct_feat.numel() == static_cast<int64_t>(batch_size_) * static_cast<int64_t>(pct_feat_stride));
             pct_feat_ptr = buffers->pct_feat.data_ptr<float>();
         }
 
         const float* ms_feat_ptr = nullptr;
-        size_t ms_feat_stride = 0;
         if (isMultiselect()) {
-            buffers->ms_feat = forward_result.at("ms_feat").toTensor().to(torch::kFloat32).to(at::kCPU).contiguous();
-            const int ms_tokens = 1 + entity_max_planets_ + entity_max_fleets_per_side_;
-            ms_feat_stride = static_cast<size_t>(ms_tokens) * static_cast<size_t>(ms_d_model_ + 4);
+            copy_to_host(forward_result.at("ms_feat").toTensor(), buffers->ms_feat, buffers->ms_feat_cap, static_cast<int64_t>(ms_feat_stride));
             assert(buffers->ms_feat.numel() == static_cast<int64_t>(batch_size_) * static_cast<int64_t>(ms_feat_stride));
             ms_feat_ptr = buffers->ms_feat.data_ptr<float>();
         }
-        gpu_lock.release();
+        const bool synced = gpu_lock.release();
+        if (use_pinned && !synced) {
+            torch::cuda::synchronize(getDevice().index());
+        }
 
-        const int discrete_value_size = getDiscreteValueSize();
         const float* policy_ptr = need_policy ? buffers->policy.data_ptr<float>() : nullptr;
         const float* logits_ptr = buffers->policy_logits.data_ptr<float>();
-        const float* value_ptr = value_output.data_ptr<float>();
+        const float* value_ptr = buffers->value.data_ptr<float>();
         std::vector<std::shared_ptr<NetworkOutput>> network_outputs;
         network_outputs.reserve(batch_size_);
         for (int i = 0; i < batch_size_; ++i) {
@@ -797,6 +883,24 @@ public:
     inline int getBatchSize() const { return batch_size_; }
 
 protected:
+    std::shared_ptr<AlphaZeroBatchBuffers> acquireOutputBuffers(bool use_pool)
+    {
+        if (!use_pool) {
+            return std::make_shared<AlphaZeroBatchBuffers>();
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto& buf : output_buffer_pool_) {
+            if (buf.use_count() == 1) {
+                return buf;
+            }
+        }
+        auto fresh = std::make_shared<AlphaZeroBatchBuffers>();
+        if (output_buffer_pool_.size() < 4) {
+            output_buffer_pool_.push_back(fresh);
+        }
+        return fresh;
+    }
+
     virtual void clear()
     {
         batch_size_ = 0;
@@ -806,6 +910,7 @@ protected:
     int batch_size_;
     int feature_size_;
     int input_capacity_;
+    float* input_data_ptr_;
     int num_send_pcts_;
     int pair_action_size_;
     int pct_feat_channels_;
@@ -841,6 +946,8 @@ protected:
     std::vector<float> ms_pct_out_b_;
     std::mutex mutex_;
     std::vector<float> input_buffer_;
+    torch::Tensor pinned_input_;
+    std::vector<std::shared_ptr<AlphaZeroBatchBuffers>> output_buffer_pool_;
     std::vector<torch::Tensor> overflow_inputs_;
 
     const int kReserved_batch_size = 4096;
