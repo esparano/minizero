@@ -402,6 +402,7 @@ void GalconEnv::initConfig()
     fleet_top_k_ = config::env_galcon_fleet_top_k;
     landing_bucket_mode_ = config::env_galcon_landing_buckets;
     feature_version_ = config::env_galcon_feature_version;
+    timeout_margin_base_ = config::env_galcon_timeout_margin_base;
     enable_fleet_redirection_ = config::env_galcon_enable_fleet_redirection;
     enable_multiselect_ = is_entity_mode_ && config::env_galcon_enable_multiselect;
     multiselect_allow_joint_ = config::env_galcon_multiselect_allow_joint;
@@ -505,6 +506,7 @@ GalconEnv::GalconEnv()
       next_fleet_id_(0),
       done_(false),
       winner_(Player::kPlayerNone),
+      terminal_score_(0.0f),
       has_pending_action_(false),
       pending_player_(Player::kPlayerNone),
       pending_action_id_(0),
@@ -537,6 +539,7 @@ GalconEnv::GalconEnv(const GalconEnv& other)
       fleet_top_k_(other.fleet_top_k_),
       landing_bucket_mode_(other.landing_bucket_mode_),
       feature_version_(other.feature_version_),
+      timeout_margin_base_(other.timeout_margin_base_),
       enable_fleet_redirection_(other.enable_fleet_redirection_),
       enable_multiselect_(other.enable_multiselect_),
       multiselect_allow_joint_(other.multiselect_allow_joint_),
@@ -582,6 +585,7 @@ GalconEnv::GalconEnv(const GalconEnv& other)
       next_fleet_id_(other.next_fleet_id_),
       done_(other.done_),
       winner_(other.winner_),
+      terminal_score_(other.terminal_score_),
       has_pending_action_(other.has_pending_action_),
       pending_player_(other.pending_player_),
       pending_action_id_(other.pending_action_id_),
@@ -617,6 +621,7 @@ GalconEnv& GalconEnv::operator=(const GalconEnv& other)
     fleet_top_k_ = other.fleet_top_k_;
     landing_bucket_mode_ = other.landing_bucket_mode_;
     feature_version_ = other.feature_version_;
+    timeout_margin_base_ = other.timeout_margin_base_;
     enable_fleet_redirection_ = other.enable_fleet_redirection_;
     enable_multiselect_ = other.enable_multiselect_;
     multiselect_allow_joint_ = other.multiselect_allow_joint_;
@@ -671,6 +676,7 @@ GalconEnv& GalconEnv::operator=(const GalconEnv& other)
     next_fleet_id_ = other.next_fleet_id_;
     done_ = other.done_;
     winner_ = other.winner_;
+    terminal_score_ = other.terminal_score_;
     has_pending_action_ = other.has_pending_action_;
     pending_player_ = other.pending_player_;
     pending_action_id_ = other.pending_action_id_;
@@ -704,6 +710,7 @@ GalconEnv::GalconEnv(GalconEnv&& other) noexcept
       fleet_top_k_(other.fleet_top_k_),
       landing_bucket_mode_(other.landing_bucket_mode_),
       feature_version_(other.feature_version_),
+      timeout_margin_base_(other.timeout_margin_base_),
       enable_fleet_redirection_(other.enable_fleet_redirection_),
       enable_multiselect_(other.enable_multiselect_),
       multiselect_allow_joint_(other.multiselect_allow_joint_),
@@ -749,6 +756,7 @@ GalconEnv::GalconEnv(GalconEnv&& other) noexcept
       next_fleet_id_(other.next_fleet_id_),
       done_(other.done_),
       winner_(other.winner_),
+      terminal_score_(other.terminal_score_),
       has_pending_action_(other.has_pending_action_),
       pending_player_(other.pending_player_),
       pending_action_id_(other.pending_action_id_),
@@ -786,6 +794,7 @@ GalconEnv& GalconEnv::operator=(GalconEnv&& other) noexcept
     fleet_top_k_ = other.fleet_top_k_;
     landing_bucket_mode_ = other.landing_bucket_mode_;
     feature_version_ = other.feature_version_;
+    timeout_margin_base_ = other.timeout_margin_base_;
     enable_fleet_redirection_ = other.enable_fleet_redirection_;
     enable_multiselect_ = other.enable_multiselect_;
     multiselect_allow_joint_ = other.multiselect_allow_joint_;
@@ -832,6 +841,7 @@ GalconEnv& GalconEnv::operator=(GalconEnv&& other) noexcept
     next_fleet_id_ = other.next_fleet_id_;
     done_ = other.done_;
     winner_ = other.winner_;
+    terminal_score_ = other.terminal_score_;
     has_pending_action_ = other.has_pending_action_;
     pending_player_ = other.pending_player_;
     pending_action_id_ = other.pending_action_id_;
@@ -1171,6 +1181,7 @@ void GalconEnv::resetWithPlanets(const std::vector<GalconPlanetInit>& planets, u
     next_fleet_id_ = np;
     done_ = false;
     winner_ = Player::kPlayerNone;
+    terminal_score_ = 0.0f;
     clearPendingAction();
 
     updateLegalMask();
@@ -1390,10 +1401,13 @@ void GalconEnv::updateTerminalState()
         done_ = true;
         if (view.winner == 1) {
             winner_ = Player::kPlayer1;
+            terminal_score_ = 1.0f;
         } else if (view.winner == 2) {
             winner_ = Player::kPlayer2;
+            terminal_score_ = -1.0f;
         } else {
             winner_ = Player::kPlayerNone;
+            terminal_score_ = 0.0f;
         }
         return;
     }
@@ -1429,12 +1443,15 @@ void GalconEnv::updateTerminalState()
     if (p1_alive && !p2_alive) {
         done_ = true;
         winner_ = Player::kPlayer1;
+        terminal_score_ = 1.0f;
     } else if (p2_alive && !p1_alive) {
         done_ = true;
         winner_ = Player::kPlayer2;
+        terminal_score_ = -1.0f;
     } else if (!p1_alive && !p2_alive) {
         done_ = true;
         winner_ = Player::kPlayerNone;
+        terminal_score_ = 0.0f;
     } else if (step_count_ >= episode_max_steps_) {
         done_ = true;
         const double p1_prod_r = round2(p1_prod);
@@ -1452,9 +1469,26 @@ void GalconEnv::updateTerminalState()
         } else {
             winner_ = Player::kPlayerNone;
         }
+        if (winner_ == Player::kPlayerNone) {
+            terminal_score_ = 0.0f;
+        } else if (timeout_margin_base_ < 0.0f) {
+            terminal_score_ = (winner_ == Player::kPlayer1) ? 1.0f : -1.0f;
+        } else {
+            const double base = std::max(0.0, std::min(1.0, static_cast<double>(timeout_margin_base_)));
+            double margin = 0.0;
+            const double tot_prod = p1_prod_r + p2_prod_r;
+            if (p1_prod_r != p2_prod_r && tot_prod > 0.0) {
+                margin = std::abs(p1_prod_r - p2_prod_r) / tot_prod;
+            } else if (p1_ships_r != p2_ships_r && (p1_ships_r + p2_ships_r) > 0.0 && base == 0.0) {
+                margin = std::abs(p1_ships_r - p2_ships_r) / (p1_ships_r + p2_ships_r);
+            }
+            const double mag = std::max(0.0, std::min(1.0, base + (1.0 - base) * margin));
+            terminal_score_ = static_cast<float>((winner_ == Player::kPlayer1 ? 1.0 : -1.0) * mag);
+        }
     } else {
         done_ = false;
         winner_ = Player::kPlayerNone;
+        terminal_score_ = 0.0f;
     }
 }
 
@@ -2463,12 +2497,15 @@ bool GalconEnv::isLegalAction(const GalconAction& action) const
 
 float GalconEnv::getEvalScore(bool is_resign) const
 {
-    Player result = is_resign ? getNextPlayer(turn_, kGalconNumPlayer) : winner_;
-    switch (result) {
-        case Player::kPlayer1: return 1.0f;
-        case Player::kPlayer2: return -1.0f;
-        default: return 0.0f;
+    if (is_resign) {
+        Player result = getNextPlayer(turn_, kGalconNumPlayer);
+        switch (result) {
+            case Player::kPlayer1: return 1.0f;
+            case Player::kPlayer2: return -1.0f;
+            default: return 0.0f;
+        }
     }
+    return done_ ? terminal_score_ : 0.0f;
 }
 
 utils::Rotation GalconEnv::effectiveRotation(utils::Rotation rotation) const

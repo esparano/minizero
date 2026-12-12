@@ -212,6 +212,7 @@ private:
     int fleet_top_k_;
     int landing_bucket_mode_;
     int feature_version_ = 1;
+    float timeout_margin_base_ = -1.0f;
     bool enable_fleet_redirection_;
     bool enable_multiselect_;
     bool multiselect_allow_joint_ = false;
@@ -274,6 +275,7 @@ private:
     int32_t next_fleet_id_;
     bool done_;
     Player winner_;
+    float terminal_score_;
     bool has_pending_action_;
     Player pending_player_;
     int pending_action_id_;
