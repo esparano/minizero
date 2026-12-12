@@ -40,6 +40,7 @@ class ClusterStore:
                     status TEXT NOT NULL DEFAULT 'queued',
                     enable_elo INTEGER NOT NULL DEFAULT 1,
                     elo_min_step_gap INTEGER NOT NULL DEFAULT 6000,
+                    elo_estimate_elo REAL DEFAULT NULL,
                     local_sp_slots INTEGER NOT NULL DEFAULT 0,
                     extra_conf TEXT NOT NULL DEFAULT '',
                     created_at REAL NOT NULL,
@@ -74,6 +75,14 @@ class ClusterStore:
                 );
                 """
             )
+            cols = {
+                row['name']
+                for row in self._conn.execute('PRAGMA table_info(experiments)').fetchall()
+            }
+            if 'elo_estimate_elo' not in cols:
+                self._conn.execute(
+                    'ALTER TABLE experiments ADD COLUMN elo_estimate_elo REAL DEFAULT NULL'
+                )
 
     def close(self) -> None:
         with self._lock:
@@ -116,14 +125,16 @@ class ClusterStore:
     def upsert_experiment(self, exp: Dict[str, Any]) -> None:
         now = time.time()
         created_at = float(exp.get('created_at') or now)
+        raw_est = exp.get('elo_estimate_elo')
+        elo_est = float(raw_est) if raw_est is not None else None
         with self._lock, self._conn:
             self._conn.execute(
                 """
                 INSERT INTO experiments (
                     exp_id, run_dir, cfg_path, repo_dir, port, end_iter,
                     priority, mode, status, enable_elo, elo_min_step_gap,
-                    local_sp_slots, extra_conf, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    elo_estimate_elo, local_sp_slots, extra_conf, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(exp_id) DO UPDATE SET
                     run_dir = excluded.run_dir,
                     cfg_path = excluded.cfg_path,
@@ -135,6 +146,7 @@ class ClusterStore:
                     status = excluded.status,
                     enable_elo = excluded.enable_elo,
                     elo_min_step_gap = excluded.elo_min_step_gap,
+                    elo_estimate_elo = excluded.elo_estimate_elo,
                     local_sp_slots = excluded.local_sp_slots,
                     extra_conf = excluded.extra_conf,
                     updated_at = excluded.updated_at
@@ -151,6 +163,7 @@ class ClusterStore:
                     str(exp.get('status', 'queued')),
                     1 if exp.get('enable_elo', True) else 0,
                     int(exp.get('elo_min_step_gap', 6000)),
+                    elo_est,
                     int(exp.get('local_sp_slots', 0)),
                     str(exp.get('extra_conf', '')),
                     created_at,
@@ -164,7 +177,7 @@ class ClusterStore:
         allowed = {
             'run_dir', 'cfg_path', 'repo_dir', 'port', 'end_iter', 'priority',
             'mode', 'status', 'enable_elo', 'elo_min_step_gap',
-            'local_sp_slots', 'extra_conf',
+            'elo_estimate_elo', 'local_sp_slots', 'extra_conf',
         }
         filtered = {k: v for k, v in fields.items() if k in allowed}
         if not filtered:

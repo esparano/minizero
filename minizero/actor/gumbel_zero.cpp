@@ -121,7 +121,8 @@ std::vector<MCTSNode*> GumbelZero::selection(const std::shared_ptr<MCTS>& mcts)
     } else {
         assert(candidates_.size() > 0);
         sort(candidates_.begin(), candidates_.end(), [](const MCTSNode* lhs, const MCTSNode* rhs) {
-            return (lhs->getCount() < rhs->getCount() || (lhs->getCount() == rhs->getCount() && lhs->getPolicyLogit() > rhs->getPolicyLogit()));
+            return (lhs->getCountWithVirtualLoss() < rhs->getCountWithVirtualLoss() ||
+                    (lhs->getCountWithVirtualLoss() == rhs->getCountWithVirtualLoss() && lhs->getPolicyLogit() > rhs->getPolicyLogit()));
         });
         node_path = mcts->selectFromNode(candidates_[0], root);
         node_path.insert(node_path.begin(), root);
@@ -129,10 +130,23 @@ std::vector<MCTSNode*> GumbelZero::selection(const std::shared_ptr<MCTS>& mcts)
     return node_path;
 }
 
+namespace {
+int clampToPowerOfTwo(int v)
+{
+    if (v <= 1) { return 1; }
+    int p = 1;
+    while (p <= v / 2) { p <<= 1; }
+    return p;
+}
+} // namespace
+
 void GumbelZero::sequentialHalving(const std::shared_ptr<MCTS>& mcts)
 {
     const int max_sim = std::max(1, mcts->getMaxSimulation());
-    const int gumbel_m = std::max(1, mcts->getGumbelSampleSize());
+    // Sequential halving divides sample_size_ by 2 until 2 remain; clamping m to a
+    // power of 2 guarantees exact integer halving rounds (preventing e.g. 24->12->6->3->1
+    // from collapsing to a single locked candidate mid-search and wasting remaining sims).
+    const int gumbel_m = clampToPowerOfTwo(std::max(1, mcts->getGumbelSampleSize()));
     if (mcts->getNumSimulation() == 1) {
         // collect candidates
         candidates_.clear();
@@ -152,8 +166,7 @@ void GumbelZero::sequentialHalving(const std::shared_ptr<MCTS>& mcts)
         if (all_candidates_reach_budget) {
             int next_budget = std::floor(max_sim / (std::log2(std::max(2, gumbel_m)) * sample_size_ / 2));
             if (next_budget > 0 && sample_size_ > 2) {
-                sample_size_ /= 2;
-                assert(sample_size_ > 0);
+                sample_size_ = std::max(2, sample_size_ / 2);
                 sortCandidatesByScore(mcts);
                 if (static_cast<int>(candidates_.size()) > sample_size_) { candidates_.resize(sample_size_); }
                 simulation_budget_ = candidates_[0]->getCount() + next_budget;

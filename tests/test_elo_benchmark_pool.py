@@ -507,3 +507,96 @@ def test_allocate_fisher_pairs_concentrates_on_close_rungs():
     alloc_tiny = allocate_fisher_pairs(rungs, target_elo=1925.0, total_pairs=4, min_pairs=2)
     assert alloc_tiny == {r.rung_id: 1 for r in rungs}
 
+
+def test_estimate_elo_seeds_initial_bracket_and_skips_step0():
+    """Verify --estimate-elo seeds the initial benchmark target without polluting state, preserves resume last_elo, and skips step 0 when newer checkpoints exist."""
+    import json
+    from tools.benchmark_pool import default_pool_path_for_cfg
+    from tools.elo_ladder_galcon import MiniZeroEloDaemon
+
+    cfg_64ch = MINIZERO_ROOT / "cfg" / "galcon_sampled_gaz_64ch.cfg"
+    canon_path = default_pool_path_for_cfg(cfg_64ch)
+    assert canon_path is not None and canon_path.is_file()
+
+    with tempfile.TemporaryDirectory() as td:
+        run_dir = Path(td) / "boot_run"
+        model_dir = run_dir / "model"
+        model_dir.mkdir(parents=True)
+        (run_dir / "sgf").mkdir()
+        run_cfg = run_dir / "run.cfg"
+        run_cfg.write_text(cfg_64ch.read_text())
+        (model_dir / "weight_iter_0.pt").write_bytes(b"stub0")
+        (model_dir / "weight_iter_6000.pt").write_bytes(b"stub6000")
+
+        # 1. With estimate_elo=2200: target uses 2200, state.json keeps last_elo=None, step_once skips step 0 -> picks 6000
+        daemon = MiniZeroEloDaemon(
+            run_dir=run_dir,
+            cfg_path=run_cfg,
+            simulations=4,
+            gpu_id=-1,
+            benchmark_pool_path=canon_path,
+            enable_self_play_elo=False,
+            estimate_elo=2200.0,
+        )
+        try:
+            assert daemon.benchmark_last_elo is None
+            assert daemon._benchmark_target_elo() == 2200.0
+            saved = json.loads(daemon.state_path.read_text())
+            assert saved["benchmark"]["last_elo"] is None
+
+            evaluated = []
+            daemon.evaluate_checkpoint = lambda step, path, envsteps: evaluated.append((step, path.name)) or {"elo": 2150.0}
+            daemon.step_once()
+            assert evaluated == [(6000, "weight_iter_6000.pt")]
+        finally:
+            daemon.close()
+
+        # 2. Without estimate_elo: step_once still evaluates step 0 first (unchanged default behavior)
+        run_dir2 = Path(td) / "fresh_run"
+        (run_dir2 / "model").mkdir(parents=True)
+        (run_dir2 / "sgf").mkdir()
+        run_cfg2 = run_dir2 / "run.cfg"
+        run_cfg2.write_text(cfg_64ch.read_text())
+        (run_dir2 / "model" / "weight_iter_0.pt").write_bytes(b"stub0")
+        (run_dir2 / "model" / "weight_iter_6000.pt").write_bytes(b"stub6000")
+
+        daemon2 = MiniZeroEloDaemon(
+            run_dir=run_dir2,
+            cfg_path=run_cfg2,
+            simulations=4,
+            gpu_id=-1,
+            benchmark_pool_path=canon_path,
+            enable_self_play_elo=False,
+            estimate_elo=None,
+        )
+        try:
+            assert daemon2._benchmark_target_elo() is None
+            evaluated2 = []
+            daemon2.evaluate_checkpoint = lambda step, path, envsteps: evaluated2.append((step, path.name)) or {"elo": 10.0}
+            daemon2.step_once()
+            assert evaluated2 == [(0, "weight_iter_0.pt")]
+        finally:
+            daemon2.close()
+
+        # 3. Resume preserves measured benchmark.last_elo over estimate_elo
+        state = json.loads((run_dir / "elo_ladder" / "state.json").read_text())
+        state["last_eval_step"] = 6000
+        state["benchmark"]["last_elo"] = 1950.5
+        (run_dir / "elo_ladder" / "state.json").write_text(json.dumps(state))
+
+        daemon3 = MiniZeroEloDaemon(
+            run_dir=run_dir,
+            cfg_path=run_cfg,
+            simulations=4,
+            gpu_id=-1,
+            benchmark_pool_path=canon_path,
+            enable_self_play_elo=False,
+            estimate_elo=2200.0,
+        )
+        try:
+            assert daemon3.benchmark_last_elo == 1950.5
+            assert daemon3._benchmark_target_elo() == 1950.5
+        finally:
+            daemon3.close()
+
+

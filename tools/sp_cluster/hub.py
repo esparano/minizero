@@ -1114,6 +1114,11 @@ def create_app(hub: ClusterHub) -> Flask:
                     port=int(data['port']) if data.get('port') else None,
                     enable_elo=bool(data.get('enable_elo', True)),
                     elo_min_step_gap=int(data.get('elo_min_step_gap', 6000)),
+                    elo_estimate_elo=(
+                        float(data['elo_estimate_elo'])
+                        if data.get('elo_estimate_elo') is not None
+                        else None
+                    ),
                     extra_conf=str(data.get('extra_conf', '')),
                     auto_start=bool(data.get('auto_start', True)),
                 )

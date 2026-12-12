@@ -380,3 +380,16 @@ def test_pcr_e2e_cpu_selfplay_and_learner():
         assert "loss_aux_own:" in op_log
         assert "nan" not in op_log.lower(), f"NaN in op.log:\n{op_log[-800:]}"
         assert (run_dir / "model" / "weight_iter_2.pt").is_file()
+
+
+def test_actor_sampled_root_apply_without_noise_config_flag():
+    """Verify actor_sampled_root_apply_without_noise parses cleanly via C++ config loader."""
+    from build.galcon import minizero_py as mz_py
+
+    assert mz_py.load_config_string(
+        "actor_sampled_action_size=2:"
+        "actor_sampled_root_action_size=16:"
+        "actor_sampled_root_apply_without_noise=true"
+    )
+    assert mz_py.load_config_string("actor_sampled_root_apply_without_noise=false")
+

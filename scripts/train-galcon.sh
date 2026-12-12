@@ -84,6 +84,9 @@ if [[ "${ENABLE_ELO:-0}" == "1" ]]; then
     if [[ "${ELO_ENABLE_SELF_PLAY}" == "1" ]]; then
         ELO_EXTRA_ARGS+=(--enable-self-play-elo)
     fi
+    if [[ -n "${ELO_ESTIMATE_ELO:-}" ]]; then
+        ELO_EXTRA_ARGS+=(--estimate-elo "${ELO_ESTIMATE_ELO}")
+    fi
     PYTHONPATH="${REPO_ROOT}" "${PY}" "${REPO_ROOT}/tools/elo_ladder_galcon.py" \
         --run-dir "${RUN_NAME}" \
         --simulations "${ELO_SIMS}" \

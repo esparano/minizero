@@ -324,6 +324,7 @@ class ExperimentManager:
             'status': 'running',
             'enable_elo': False,
             'elo_min_step_gap': 6000,
+            'elo_estimate_elo': None,
             'local_sp_slots': 0,
             'extra_conf': '',
         }
@@ -346,6 +347,7 @@ class ExperimentManager:
         port: Optional[int] = None,
         enable_elo: bool = True,
         elo_min_step_gap: int = 6000,
+        elo_estimate_elo: Optional[float] = None,
         extra_conf: str = '',
         auto_start: bool = True,
     ) -> Dict[str, Any]:
@@ -370,6 +372,7 @@ class ExperimentManager:
             'status': 'queued',
             'enable_elo': bool(enable_elo),
             'elo_min_step_gap': int(elo_min_step_gap),
+            'elo_estimate_elo': float(elo_estimate_elo) if elo_estimate_elo is not None else None,
             'local_sp_slots': 0,
             'extra_conf': extra_conf.strip(),
         }
@@ -519,20 +522,23 @@ class ExperimentManager:
                     procs.log_handles.append(elo_log)
                     elo_env = env.copy()
                     elo_env['PYTHONPATH'] = str(repo_dir)
+                    elo_cmd = [
+                        self.python_bin,
+                        str(elo_script),
+                        '--run-dir', str(run_dir),
+                        '--simulations', '50',
+                        '--gpu', '-1',
+                        '--benchmark-pool', 'auto',
+                        '--min-step-gap', str(exp.get('elo_min_step_gap', 6000)),
+                        '--games-per-opponent', '24',
+                        '--opponents-per-eval', '4',
+                        '--allocation-mode', 'fisher',
+                        '--poll-interval', '15',
+                    ]
+                    if exp.get('elo_estimate_elo') is not None:
+                        elo_cmd.extend(['--estimate-elo', str(float(exp['elo_estimate_elo']))])
                     procs.elo_proc = subprocess.Popen(
-                        [
-                            self.python_bin,
-                            str(elo_script),
-                            '--run-dir', str(run_dir),
-                            '--simulations', '50',
-                            '--gpu', '-1',
-                            '--benchmark-pool', 'auto',
-                            '--min-step-gap', str(exp.get('elo_min_step_gap', 6000)),
-                            '--games-per-opponent', '24',
-                            '--opponents-per-eval', '4',
-                            '--allocation-mode', 'fisher',
-                            '--poll-interval', '15',
-                        ],
+                        elo_cmd,
                         cwd=str(repo_dir),
                         env=elo_env,
                         stdin=subprocess.DEVNULL,

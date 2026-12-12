@@ -1052,3 +1052,62 @@ def test_colab_hot_reattach_skips_agent_kill_and_pkill(tmp_path: Path):
     assert len(exec_calls) == 1  # Only the probe! No kill/pkill/launch exec!
     assert all('pkill' not in c for c in exec_calls)
     assert bridge_started == ['mz-sp-1']
+
+
+def test_store_elo_estimate_elo_roundtrip_and_legacy_migration(tmp_path: Path):
+    import sqlite3
+    from tools.sp_cluster.store import ClusterStore
+
+    # Create a legacy DB without elo_estimate_elo column
+    db_path = tmp_path / 'legacy.db'
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE experiments (
+            exp_id TEXT PRIMARY KEY,
+            run_dir TEXT NOT NULL,
+            cfg_path TEXT NOT NULL,
+            repo_dir TEXT NOT NULL,
+            port INTEGER NOT NULL,
+            end_iter INTEGER NOT NULL DEFAULT 500,
+            priority REAL NOT NULL DEFAULT 1.0,
+            mode TEXT NOT NULL DEFAULT 'managed',
+            status TEXT NOT NULL DEFAULT 'queued',
+            enable_elo INTEGER NOT NULL DEFAULT 1,
+            elo_min_step_gap INTEGER NOT NULL DEFAULT 6000,
+            local_sp_slots INTEGER NOT NULL DEFAULT 0,
+            extra_conf TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        );
+        INSERT INTO experiments VALUES (
+            'legacy_exp', '/tmp/r', '/tmp/c.cfg', '/tmp/repo', 9901, 500, 1.0,
+            'managed', 'paused', 1, 6000, 0, '', 1.0, 1.0
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = ClusterStore(db_path)
+    try:
+        legacy = store.get_experiment('legacy_exp')
+        assert legacy is not None
+        assert legacy['elo_estimate_elo'] is None
+
+        store.upsert_experiment({
+            'exp_id': 'boot_exp',
+            'run_dir': '/tmp/boot',
+            'cfg_path': '/tmp/boot.cfg',
+            'repo_dir': '/tmp/repo',
+            'port': 9902,
+            'elo_estimate_elo': 2250.0,
+        })
+        loaded = store.get_experiment('boot_exp')
+        assert loaded is not None
+        assert loaded['elo_estimate_elo'] == 2250.0
+
+        assert store.update_experiment_fields('boot_exp', elo_estimate_elo=2100.5) is True
+        assert store.get_experiment('boot_exp')['elo_estimate_elo'] == 2100.5
+    finally:
+        store.close()

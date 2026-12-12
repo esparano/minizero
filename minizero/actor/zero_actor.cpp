@@ -226,7 +226,7 @@ void ZeroActor::step()
     int num_simulation = getMCTS()->getNumSimulation();
     int num_simulation_left = std::max(1, getMCTS()->getMaxSimulation() + 1 - num_simulation);
     int batch_size = std::min(config::actor_mcts_think_batch_size,
-                              (alphazero_network_ || num_simulation > 0) ? num_simulation_left : 1 /* initial inference for root node */);
+                              (num_simulation > 0) ? num_simulation_left : 1 /* initial inference for root node */);
     assert(batch_size > 0);
 
     std::vector<std::tuple<int, utils::Rotation, decltype(mcts_search_data_.node_path_)>> batch_queries; // batch id, rotation, search path
@@ -333,7 +333,8 @@ std::vector<MCTS::ActionCandidate> ZeroActor::sampleActionCandidates(network::Fl
     const bool explore_root = is_root && current_use_root_noise_ && (config::actor_use_gumbel_noise || config::actor_use_dirichlet_noise);
     const bool use_root_temp = explore_root && config::actor_sampled_root_temperature > 0.0f && std::abs(config::actor_sampled_root_temperature - 1.0f) > 1e-6f;
     const int base_samples = (current_sampled_action_size_ > 0) ? current_sampled_action_size_ : config::actor_sampled_action_size;
-    const int num_samples = std::max(1, (explore_root && config::actor_sampled_root_action_size > 0) ? std::max(base_samples, config::actor_sampled_root_action_size) : base_samples);
+    const bool use_root_k = is_root && config::actor_sampled_root_action_size > 0 && (explore_root || (config::actor_sampled_root_apply_without_noise && current_sampled_action_size_ <= 0));
+    const int num_samples = std::max(1, use_root_k ? std::max(base_samples, config::actor_sampled_root_action_size) : base_samples);
     std::vector<MCTS::ActionCandidate> action_candidates;
 
     // Fast path for unmasked interior MuZero nodes with replacement: reuse precomputed softmax pi directly
@@ -748,7 +749,8 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
 
         const bool explore_root = is_root && current_use_root_noise_ && (config::actor_use_gumbel_noise || config::actor_use_dirichlet_noise);
         const int base_samples = (current_sampled_action_size_ > 0) ? current_sampled_action_size_ : config::actor_sampled_action_size;
-        const int num_samples = std::max(1, (explore_root && config::actor_sampled_root_action_size > 0) ? std::max(base_samples, config::actor_sampled_root_action_size) : base_samples);
+        const bool use_root_k = is_root && config::actor_sampled_root_action_size > 0 && (explore_root || (config::actor_sampled_root_apply_without_noise && current_sampled_action_size_ <= 0));
+        const int num_samples = std::max(1, use_root_k ? std::max(base_samples, config::actor_sampled_root_action_size) : base_samples);
         const double inv_mask_temp = explore_root ? inv_mask_temp_cfg : 1.0;
         const double inv_pct_temp = (explore_root && config::actor_multiselect_pct_temp > 0.0f)
                                         ? (1.0 / static_cast<double>(std::max(1e-3f, config::actor_multiselect_pct_temp)))
@@ -1069,7 +1071,8 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
         if (config::actor_use_sampled_actions && config::actor_sampled_with_replacement) {
             const bool explore_root = is_root && current_use_root_noise_ && (config::actor_use_gumbel_noise || config::actor_use_dirichlet_noise);
             const int base_samples = (current_sampled_action_size_ > 0) ? current_sampled_action_size_ : config::actor_sampled_action_size;
-            const int num_samples = std::max(1, (explore_root && config::actor_sampled_root_action_size > 0) ? std::max(base_samples, config::actor_sampled_root_action_size) : base_samples);
+            const bool use_root_k = is_root && config::actor_sampled_root_action_size > 0 && (explore_root || (config::actor_sampled_root_apply_without_noise && current_sampled_action_size_ <= 0));
+            const int num_samples = std::max(1, use_root_k ? std::max(base_samples, config::actor_sampled_root_action_size) : base_samples);
             std::discrete_distribution<size_t> pair_dist(beta_pair.begin(), beta_pair.end());
 
             struct DrawnAction {

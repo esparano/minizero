@@ -34,6 +34,7 @@ float actor_gumbel_sigma_scale_c = 1;
 bool actor_use_sampled_actions = false;
 int actor_sampled_action_size = 8;
 int actor_sampled_root_action_size = 0;
+bool actor_sampled_root_apply_without_noise = false;
 bool actor_sampled_with_replacement = true;
 float actor_sampled_root_temperature = 1.0f;
 float actor_multiselect_mask_temp = 1.0f;
@@ -194,6 +195,7 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("actor_use_sampled_actions", actor_use_sampled_actions, "true for enabling Sampled MCTS (Sampled AlphaZero / Sampled MuZero: expand at most K sampled actions per node)", "Actor");
     cl.addParameter("actor_sampled_action_size", actor_sampled_action_size, "number of action draws K per expanded node when actor_use_sampled_actions is true", "Actor");
     cl.addParameter("actor_sampled_root_action_size", actor_sampled_root_action_size, "optional root action draw count K_root when root exploration noise is enabled (0 = use actor_sampled_action_size)", "Actor");
+    cl.addParameter("actor_sampled_root_apply_without_noise", actor_sampled_root_apply_without_noise, "true to also apply actor_sampled_root_action_size at noise-free eval roots (decouples K_root from K_interior during eval; PCR fast plies with explicit K override still use K_fast)", "Actor");
     cl.addParameter("actor_sampled_with_replacement", actor_sampled_with_replacement, "true for Hubert et al. i.i.d. draws with replacement and empirical/IS prior; false for without-replacement Gumbel-Top-K", "Actor");
     cl.addParameter("actor_sampled_root_temperature", actor_sampled_root_temperature, "root proposal temperature for sampled actions when exploration noise is enabled (uses exact IS correction)", "Actor");
     cl.addParameter("actor_multiselect_mask_temp", actor_multiselect_mask_temp, "Bernoulli mask exploration temperature on stochastic target samples in multiselect mode", "Actor");

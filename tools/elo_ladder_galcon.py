@@ -601,6 +601,7 @@ class MiniZeroEloDaemon:
         benchmark_pool_path: Optional[Path] = None,
         enable_self_play_elo: Optional[bool] = None,
         eval_tick_dt: Optional[float] = None,
+        estimate_elo: Optional[float] = None,
     ) -> None:
         self.run_dir = run_dir.resolve()
         self.cfg_path = cfg_path.resolve()
@@ -706,6 +707,7 @@ class MiniZeroEloDaemon:
         self._sgf_metrics_cache: Dict[int, Tuple[Optional[float], Dict[str, float]]] = {}
 
         self.ladder: Optional[EloLadder] = None
+        self.estimate_elo: Optional[float] = float(estimate_elo) if estimate_elo is not None else None
         self.benchmark_last_elo: Optional[float] = None
         self.benchmark_best_elo: float = float("-inf")
         self.benchmark_best_step: Optional[int] = None
@@ -1081,6 +1083,10 @@ class MiniZeroEloDaemon:
         )
         return res
 
+    def _benchmark_target_elo(self) -> Optional[float]:
+        """Target Elo for bracket selection & Fisher allocation (measured last_elo, else --estimate-elo)."""
+        return self.benchmark_last_elo if self.benchmark_last_elo is not None else self.estimate_elo
+
     def _evaluate_benchmark_pool(
         self,
         step: int,
@@ -1095,12 +1101,13 @@ class MiniZeroEloDaemon:
         assert self.benchmark_pool is not None
         t0 = time.perf_counter()
         num_pairs = max(1, self.games_per_opponent // 2)
-        initial_rungs = self.benchmark_pool.select_opponents(self.benchmark_last_elo, k=self.opponents_per_eval)
+        target_elo = self._benchmark_target_elo()
+        initial_rungs = self.benchmark_pool.select_opponents(target_elo, k=self.opponents_per_eval)
         total_pairs = num_pairs * len(initial_rungs)
         if self.allocation_mode == "fisher":
             pairs_by_rung = allocate_fisher_pairs(
                 initial_rungs,
-                self.benchmark_last_elo,
+                target_elo,
                 total_pairs=total_pairs,
                 min_pairs=max(1, self.min_games_per_opponent // 2),
             )
@@ -1552,9 +1559,14 @@ class MiniZeroEloDaemon:
             return None
         latest_step, latest_path = ckpts[-1]
         if self.last_eval_step < 0:
-            # Evaluate step 0 first if available, else latest
+            # Evaluate step 0 first if available, unless --estimate-elo was explicitly set
+            # for a warm-started / bootstrapped run that already has checkpoints past step 0
+            # (otherwise evaluating untrained weight_iter_0.pt would overwrite last_elo with ~0).
             step0 = next(((s, p) for s, p in ckpts if s == 0), None)
-            target_step, target_path = step0 if step0 is not None else (latest_step, latest_path)
+            if step0 is not None and (self.estimate_elo is None or latest_step == 0):
+                target_step, target_path = step0
+            else:
+                target_step, target_path = (latest_step, latest_path)
             envsteps = estimate_envsteps_for_step(target_step, sp_iters, op_rows)
             return self.evaluate_checkpoint(target_step, target_path, envsteps)
 
@@ -1576,6 +1588,8 @@ class MiniZeroEloDaemon:
             mode_parts.append("self_play=ON")
         else:
             mode_parts.append("self_play=OFF")
+        if self.estimate_elo is not None:
+            mode_parts.append(f"estimate_elo={self.estimate_elo:+.1f}")
         print(
             f"[EloLadder] Watching {self.run_dir} (cfg={self.cfg_path.name}, sims={self.simulations}, "
             f"gpu={self.gpu_id}, min_step_gap={self.min_step_gap}, games={self.games_per_opponent}x{self.opponents_per_eval} "
@@ -1650,6 +1664,13 @@ def main() -> None:
         default=0.0,
         help="Optional finer tick_dt (e.g. 0.25) for evaluating slower-cadence simultaneous models (e.g. 0.50s) on the canonical 0.25s ladder",
     )
+    parser.add_argument(
+        "--estimate-elo",
+        type=float,
+        default=None,
+        help="Optional initial Elo estimate for the first benchmark bracket and Fisher allocation "
+             "(useful for bootstrapped/warm-started runs; skips untrained weight_iter_0.pt when newer checkpoints exist)",
+    )
     parser.add_argument("--once", action="store_true", help="Evaluate once and exit")
     parser.add_argument(
         "--mirror-only",
@@ -1697,6 +1718,7 @@ def main() -> None:
         benchmark_pool_path=pool_path,
         enable_self_play_elo=enable_self_play,
         eval_tick_dt=eval_tick_dt,
+        estimate_elo=args.estimate_elo,
     )
     if args.mirror_only:
         try:

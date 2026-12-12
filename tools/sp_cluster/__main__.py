@@ -105,7 +105,7 @@ def cmd_attach(args: argparse.Namespace) -> int:
 
 
 def cmd_add(args: argparse.Namespace) -> int:
-    res = _req(f'{args.hub_url.rstrip("/")}/api/experiments', {
+    payload = {
         'mode': 'managed',
         'exp_id': args.exp_id,
         'run_dir': args.run_dir,
@@ -115,7 +115,10 @@ def cmd_add(args: argparse.Namespace) -> int:
         'repo_dir': args.repo_dir,
         'enable_elo': not args.no_elo,
         'extra_conf': args.extra_conf,
-    })
+    }
+    if args.estimate_elo is not None:
+        payload['elo_estimate_elo'] = args.estimate_elo
+    res = _req(f'{args.hub_url.rstrip("/")}/api/experiments', payload)
     print(json.dumps(res, indent=2))
     return 0
 
@@ -214,6 +217,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_add.add_argument('--priority', type=float, default=1.0)
     p_add.add_argument('--repo-dir', default=DEFAULT_MINIZERO_DIR)
     p_add.add_argument('--extra-conf', default='')
+    p_add.add_argument('--estimate-elo', type=float, default=None, help='Initial Elo estimate for first benchmark bracket & Fisher allocation')
     p_add.add_argument('--no-elo', action='store_true')
     p_add.set_defaults(func=cmd_add)
 
