@@ -3566,6 +3566,116 @@ def test_expanding_replay_buffer_window():
         prev_start = start
 
 
+def test_galcon_timeout_margin_reward():
+    """Verify env_galcon_timeout_margin_base scales timeout return by prod share while paying +-1.0 on 0-planet floating/conquest."""
+    cfg_ent = MINIZERO_ROOT / "cfg" / "galcon_entity_transformer_64d_redir_pct5.cfg"
+    base_txt = cfg_ent.read_text(encoding="utf-8")
+
+    def make_cfg(td_path: Path, name: str, max_steps: int, margin_base: float) -> Path:
+        lines = []
+        for line in base_txt.splitlines():
+            if line.startswith("env_galcon_max_episode_steps="):
+                lines.append(f"env_galcon_max_episode_steps={max_steps}")
+            elif line.startswith("env_galcon_timeout_margin_base="):
+                continue
+            else:
+                lines.append(line)
+        lines.append(f"env_galcon_timeout_margin_base={margin_base}")
+        p = td_path / name
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return p
+
+    with tempfile.TemporaryDirectory(prefix="mz_timeout_margin_") as td:
+        td_p = Path(td)
+
+        # 1. Legacy default (-1.0): narrow 52 vs 48 prod lead still pays exact +1.0 on timeout
+        assert mz_py.load_config_file(str(make_cfg(td_p, "legacy.cfg", max_steps=2, margin_base=-1.0)))
+        env = mz_py.Environment()
+        env.reset_with_planets([0, 1], [1, 2], [50.0, 50.0], [-60.0, 60.0], [0.0, 0.0], [52.0, 48.0], [16.0, 16.0], seed=1)
+        assert env.step_simultaneous([], [])
+        assert env.step_simultaneous([], [])
+        assert env.is_terminal()
+        assert abs(float(env.eval_score(False)) - 1.0) < 1e-6
+
+        # 2. Margin-scaled (base=0.15): narrow lead, mirror lead, solid lead, prod tie, exact tie
+        assert mz_py.load_config_file(str(make_cfg(td_p, "margin.cfg", max_steps=2, margin_base=0.15)))
+        env = mz_py.Environment()
+        cases = [
+            # (p1_prod, p2_prod, p1_ships, p2_ships, expected_score)
+            (52.0, 48.0, 50.0, 50.0, 0.15 + 0.85 * (4.0 / 100.0)),      # +0.184
+            (48.0, 52.0, 50.0, 50.0, -(0.15 + 0.85 * (4.0 / 100.0))),   # -0.184 (exact zero-sum mirror)
+            (70.0, 30.0, 50.0, 50.0, 0.15 + 0.85 * (40.0 / 100.0)),     # +0.49
+            (50.0, 50.0, 80.0, 50.0, 0.15),                              # prod tie broken by ships -> +base
+            (50.0, 50.0, 50.0, 50.0, 0.0),                               # exact tie -> 0.0
+        ]
+        for p1p, p2p, p1s, p2s, exp_score in cases:
+            env.reset_with_planets([0, 1], [1, 2], [p1s, p2s], [-60.0, 60.0], [0.0, 0.0], [p1p, p2p], [16.0, 16.0], seed=2)
+            assert env.step_simultaneous([], [])
+            assert env.step_simultaneous([], [])
+            assert env.is_terminal()
+            got = float(env.eval_score(False))
+            assert abs(got - exp_score) < 1e-5, f"case {(p1p, p2p, p1s, p2s)}: got {got}, expected {exp_score}"
+            # Resign always remains +-1.0
+            assert abs(abs(float(env.eval_score(True))) - 1.0) < 1e-6
+
+        # 3. Floating blob (0 planets for P2) hitting timeout BEFORE 3.0s rule triggers -> exact +1.0 (zero discount!)
+        assert mz_py.load_config_file(str(make_cfg(td_p, "float_timeout.cfg", max_steps=8, margin_base=0.15)))
+        env = mz_py.Environment()
+        env.reset_with_planets(
+            [0, 1, 2], [1, 2, 0], [30.0, 60.0, 500.0],
+            [-60.0, 60.0, 0.0], [0.0, 0.0, 80.0], [50.0, 50.0, 50.0], [16.0, 16.0, 16.0], seed=3,
+        )
+        # P1 takes P2's planet; P2 evacuates all 60 ships into space toward neutral (2)
+        assert env.step_simultaneous(["PS0->1@80"], ["PS1->2@100"])
+        for _ in range(7):
+            if env.is_terminal():
+                break
+            assert env.step_simultaneous([], [])
+        assert env.is_terminal()
+        # P2 still has floating ships in space, 0 planets -> timeout score MUST be exact +1.0
+        assert len([f for f in env.get_fleets() if int(f["owner"]) == 2]) > 0
+        assert abs(float(env.eval_score(False)) - 1.0) < 1e-6
+
+        # 4. SGF RE[] + DataLoader round-trip preserves fractional margin score with discount
+        cfg_dl_p = make_cfg(td_p, "margin_dl.cfg", max_steps=10, margin_base=0.15)
+        cfg_dl_p.write_text(
+            cfg_dl_p.read_text(encoding="utf-8")
+            .replace("learner_batch_size=256", "learner_batch_size=4")
+            .replace("learner_num_thread=4", "learner_num_thread=1"),
+            encoding="utf-8",
+        )
+        assert mz_py.load_config_file(str(cfg_dl_p))
+        gamma = float(mz_py.Environment().reward_discount())
+        T = 6
+        moves = "".join(f";{'B' if i % 2 == 0 else 'W'}[0]P[0:1]V[0]" for i in range(T))
+        sgf_path = td_p / "1.sgf"
+        sgf_path.write_text(f"(;GM[galcon_entity_20p_p64_f50]SD[42]SZ[19]RE[0.49]DLEN[0-{T - 1}]{moves})\n", encoding="utf-8")
+        dl = mz_py.DataLoader(str(cfg_dl_p))
+        dl.initialize()
+        dl.load_data_from_file(str(sgf_path))
+        bs = 4
+        c_in = mz_py.get_nn_num_input_channels()
+        h_in = mz_py.get_nn_input_channel_height()
+        w_in = mz_py.get_nn_input_channel_width()
+        p_size = mz_py.get_nn_pair_action_size()
+        features = np.zeros(bs * c_in * h_in * w_in, dtype=np.float32)
+        action_features = np.empty(0, dtype=np.float32)
+        policy = np.zeros(bs * p_size, dtype=np.float32)
+        value = np.zeros(bs, dtype=np.float32)
+        reward = np.empty(0, dtype=np.float32)
+        loss_scale = np.zeros(bs, dtype=np.float32)
+        sampled_index = np.zeros(bs * 2, dtype=np.int32)
+        pct_idx = np.zeros(bs * 16, dtype=np.int32)
+        pct_w = np.zeros(bs * 16, dtype=np.float32)
+        pct_t = np.zeros(bs * 16 * 20, dtype=np.float32)
+        dl.sample_data_pct(
+            features, action_features, policy, value, reward, loss_scale, sampled_index,
+            pct_idx, pct_w, pct_t, 16,
+        )
+        for b in range(bs):
+            pos = int(sampled_index[2 * b + 1])
+            expected_v = 0.49 * (gamma ** ((T // 2) - (pos // 2)))
+            assert abs(float(value[b]) - expected_v) < 1e-4, f"pos={pos}: got {value[b]} vs {expected_v}"
 
 
 
