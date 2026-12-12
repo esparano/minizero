@@ -602,6 +602,7 @@ class MiniZeroEloDaemon:
         enable_self_play_elo: Optional[bool] = None,
         eval_tick_dt: Optional[float] = None,
         estimate_elo: Optional[float] = None,
+        refresh_benchmark_snapshot: bool = False,
     ) -> None:
         self.run_dir = run_dir.resolve()
         self.cfg_path = cfg_path.resolve()
@@ -637,29 +638,55 @@ class MiniZeroEloDaemon:
         self.poll_interval = float(poll_interval)
         self.base_seed = int(base_seed)
 
-        self.benchmark_pool: Optional[FrozenBenchmarkPool] = (
-            FrozenBenchmarkPool.load(benchmark_pool_path) if benchmark_pool_path is not None else None
-        )
-        if self.benchmark_pool is not None:
-            self.benchmark_pool.validate_compatible(self.cfg_path, eval_tick_dt=self.eval_tick_dt)
-            if self._sim_spec.simultaneous_moves:
-                # Filter out legacy alternating-turn neural rungs when evaluating a simultaneous-move
-                # model against a canonical arena ladder (arena bots are natively simultaneous).
-                compatible_rungs = []
-                for rung in self.benchmark_pool.rungs:
-                    if rung.kind == "bot":
-                        compatible_rungs.append(rung)
-                    else:
-                        rung_cfg = rung.resolved_cfg_path(self.benchmark_pool.pool_dir)
-                        if rung_cfg is not None and rung_cfg.is_file():
-                            # Require explicit env_galcon_simultaneous_moves=true on saved rung configs so
-                            # legacy pre-simultaneous neural rungs (which omit the key) are never misclassified.
-                            rung_kv = _parse_cfg_kv(rung_cfg)
-                            if rung_kv.get("env_galcon_simultaneous_moves", "false").lower() in ("1", "true", "yes", "on"):
-                                compatible_rungs.append(rung)
-                if compatible_rungs:
-                    self.benchmark_pool.rungs = sorted(compatible_rungs, key=lambda r: (r.elo, r.rung_id))
-                    self.benchmark_pool.rung_map = {r.rung_id: r for r in self.benchmark_pool.rungs}
+        self.elo_dir = self.run_dir / "elo_ladder"
+        self.rungs_dir = self.elo_dir / "rungs"
+        self.state_path = self.elo_dir / "state.json"
+        self.leaderboard_path = self.elo_dir / "leaderboard.txt"
+        self.benchmark_history_path = self.elo_dir / "benchmark_history.txt"
+        self.benchmark_snapshot_path = self.elo_dir / "benchmark_pool_snapshot.json"
+        self.best_ckpt_path = self.elo_dir / "elo_ckpt_best.pt"
+        self.self_best_ckpt_path = self.elo_dir / "elo_ckpt_self_best.pt"
+        self.elo_dir.mkdir(parents=True, exist_ok=True)
+
+        self.benchmark_pool: Optional[FrozenBenchmarkPool] = None
+        if benchmark_pool_path is not None:
+            if self.benchmark_snapshot_path.is_file() and not refresh_benchmark_snapshot:
+                self.benchmark_pool = FrozenBenchmarkPool.load(self.benchmark_snapshot_path)
+                self.benchmark_pool.validate_compatible(self.cfg_path, eval_tick_dt=self.eval_tick_dt)
+                print(
+                    f"[EloLadder] Loaded static run benchmark snapshot: {self.benchmark_snapshot_path} "
+                    f"({len(self.benchmark_pool.rungs)} rungs)",
+                    flush=True,
+                )
+            else:
+                src_pool = FrozenBenchmarkPool.load(benchmark_pool_path)
+                src_pool.validate_compatible(self.cfg_path, eval_tick_dt=self.eval_tick_dt)
+                if self._sim_spec.simultaneous_moves:
+                    # Filter out legacy alternating-turn neural rungs when evaluating a simultaneous-move
+                    # model against a canonical arena ladder (arena bots are natively simultaneous).
+                    compatible_rungs = []
+                    for rung in src_pool.rungs:
+                        if rung.kind == "bot":
+                            compatible_rungs.append(rung)
+                        else:
+                            rung_cfg = rung.resolved_cfg_path(src_pool.pool_dir)
+                            if rung_cfg is not None and rung_cfg.is_file():
+                                # Require explicit env_galcon_simultaneous_moves=true on saved rung configs so
+                                # legacy pre-simultaneous neural rungs (which omit the key) are never misclassified.
+                                rung_kv = _parse_cfg_kv(rung_cfg)
+                                if rung_kv.get("env_galcon_simultaneous_moves", "false").lower() in ("1", "true", "yes", "on"):
+                                    compatible_rungs.append(rung)
+                    if compatible_rungs:
+                        src_pool.rungs = sorted(compatible_rungs, key=lambda r: (r.elo, r.rung_id))
+                        src_pool.rung_map = {r.rung_id: r for r in src_pool.rungs}
+                # Copy a static, self-contained snapshot into <run_dir>/elo_ladder/ so future ladder
+                # updates or bot republishes in galcon-bot-arena never mutate this run's Elo benchmark.
+                self.benchmark_pool = src_pool.snapshot_to(self.benchmark_snapshot_path)
+                print(
+                    f"[EloLadder] Copied static benchmark snapshot -> {self.benchmark_snapshot_path} "
+                    f"({len(self.benchmark_pool.rungs)} rungs from {benchmark_pool_path.name})",
+                    flush=True,
+                )
         if enable_self_play_elo is None:
             # Default: frozen benchmark Elo ONLY when a pool is configured; legacy self-play otherwise.
             self.enable_self_play_elo: bool = self.benchmark_pool is None
@@ -667,15 +694,6 @@ class MiniZeroEloDaemon:
             self.enable_self_play_elo = bool(enable_self_play_elo)
         if self.benchmark_pool is None and not self.enable_self_play_elo:
             raise ValueError("At least one of benchmark_pool_path or enable_self_play_elo must be enabled.")
-
-        self.elo_dir = self.run_dir / "elo_ladder"
-        self.rungs_dir = self.elo_dir / "rungs"
-        self.state_path = self.elo_dir / "state.json"
-        self.leaderboard_path = self.elo_dir / "leaderboard.txt"
-        self.benchmark_history_path = self.elo_dir / "benchmark_history.txt"
-        self.best_ckpt_path = self.elo_dir / "elo_ckpt_best.pt"
-        self.self_best_ckpt_path = self.elo_dir / "elo_ckpt_self_best.pt"
-        self.elo_dir.mkdir(parents=True, exist_ok=True)
         if self.enable_self_play_elo:
             self.rungs_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1671,6 +1689,12 @@ def main() -> None:
         help="Optional initial Elo estimate for the first benchmark bracket and Fisher allocation "
              "(useful for bootstrapped/warm-started runs; skips untrained weight_iter_0.pt when newer checkpoints exist)",
     )
+    parser.add_argument(
+        "--refresh-benchmark-snapshot",
+        action="store_true",
+        default=False,
+        help="Overwrite an existing <run_dir>/elo_ladder/benchmark_pool_snapshot.json from --benchmark-pool",
+    )
     parser.add_argument("--once", action="store_true", help="Evaluate once and exit")
     parser.add_argument(
         "--mirror-only",
@@ -1719,6 +1743,7 @@ def main() -> None:
         enable_self_play_elo=enable_self_play,
         eval_tick_dt=eval_tick_dt,
         estimate_elo=args.estimate_elo,
+        refresh_benchmark_snapshot=args.refresh_benchmark_snapshot,
     )
     if args.mirror_only:
         try:

@@ -270,6 +270,7 @@ class FrozenBenchmarkPool:
         env_signature: Optional[Dict[str, object]] = None,
         arena_sim_config: Optional[Dict[str, object]] = None,
         is_canonical_arena_ladder: bool = False,
+        source_pool_path: Optional[str] = None,
     ) -> None:
         self.pool_path = pool_path.resolve()
         self.pool_dir = self.pool_path.parent
@@ -286,6 +287,7 @@ class FrozenBenchmarkPool:
             dict(arena_sim_config) if arena_sim_config is not None else None
         )
         self.is_canonical_arena_ladder: bool = bool(is_canonical_arena_ladder)
+        self.source_pool_path: Optional[str] = str(source_pool_path) if source_pool_path else None
 
     def validate_compatible(self, cfg_path: Path, eval_tick_dt: Optional[float] = None) -> None:
         """Verify that a run's .cfg matches this pool's Galcon ruleset (redirect, planets, grid, ticks)."""
@@ -432,7 +434,7 @@ class FrozenBenchmarkPool:
         return "\n".join(lines)
 
     def to_dict(self) -> Dict:
-        return {
+        out: Dict[str, object] = {
             "version": self.version,
             "env_slug": self.env_slug,
             "env_signature": self.env_signature,
@@ -442,6 +444,52 @@ class FrozenBenchmarkPool:
             "eval_seed_base": self.eval_seed_base,
             "rungs": [asdict(r) for r in self.rungs],
         }
+        if self.arena_sim_config is not None:
+            out["arena_sim_config"] = dict(self.arena_sim_config)
+        if self.source_pool_path is not None:
+            out["source_pool_path"] = self.source_pool_path
+        return out
+
+    def snapshot_to(self, target_path: Path) -> "FrozenBenchmarkPool":
+        """Write a self-contained static copy of this benchmark pool to ``target_path``.
+
+        Resolves any relative checkpoint model/config paths to absolute paths so that
+        future edits or republishes in ``galcon-bot-arena/ladders/`` never alter an
+        existing training run's Elo benchmark mid-run or across restarts.
+        """
+        target = target_path.resolve()
+        resolved_rungs: List[BenchmarkRung] = []
+        for r in self.rungs:
+            mp = r.resolved_model_path(self.pool_dir)
+            cp = r.resolved_cfg_path(self.pool_dir)
+            resolved_rungs.append(
+                BenchmarkRung(
+                    rung_id=r.rung_id,
+                    kind=r.kind,
+                    elo=float(r.elo),
+                    elo_std=float(r.elo_std),
+                    bot_type=r.bot_type,
+                    model_path=str(mp) if mp is not None else r.model_path,
+                    cfg_path=str(cp) if cp is not None else r.cfg_path,
+                    simulations=int(r.simulations),
+                    notes=r.notes,
+                )
+            )
+        snap = FrozenBenchmarkPool(
+            pool_path=target,
+            rungs=resolved_rungs,
+            anchor_id=self.anchor_id,
+            anchor_elo=self.anchor_elo,
+            eval_seed_base=self.eval_seed_base,
+            description=self.description,
+            version=self.version,
+            env_signature=self.env_signature,
+            arena_sim_config=self.arena_sim_config,
+            is_canonical_arena_ladder=False,
+            source_pool_path=self.source_pool_path or str(self.pool_path),
+        )
+        snap.save(target)
+        return snap
 
     def save(self, path: Optional[Path] = None) -> Path:
         if self.is_canonical_arena_ladder and (path is None or Path(path).resolve() == self.pool_path):
@@ -507,6 +555,8 @@ class FrozenBenchmarkPool:
             description=data.get("description", ""),
             version=int(data.get("version", 1)),
             env_signature=data.get("env_signature"),
+            arena_sim_config=data.get("arena_sim_config"),
+            source_pool_path=data.get("source_pool_path"),
         )
 
 

@@ -600,3 +600,80 @@ def test_estimate_elo_seeds_initial_bracket_and_skips_step0():
             daemon3.close()
 
 
+def test_elo_daemon_copies_static_benchmark_snapshot_immune_to_upstream_edits():
+    """Verify MiniZeroEloDaemon copies a static snapshot into <run_dir>/elo_ladder/ and ignores upstream mutations."""
+    import json
+
+    cfg_64ch = MINIZERO_ROOT / "cfg" / "galcon_sampled_gaz_64ch.cfg"
+    canon_path = default_pool_path_for_cfg(cfg_64ch)
+
+    with tempfile.TemporaryDirectory(prefix="mz_static_snap_") as td:
+        tmp = Path(td)
+        # Copy the canonical ladder to a mutable temp path to simulate an upstream ladder edit
+        mutable_pool = tmp / "mutable_ladder.json"
+        mutable_pool.write_text(canon_path.read_text(encoding="utf-8"), encoding="utf-8")
+
+        run_dir = tmp / "run"
+        (run_dir / "model").mkdir(parents=True)
+        (run_dir / "sgf").mkdir()
+        run_cfg = run_dir / "run.cfg"
+        run_cfg.write_text(cfg_64ch.read_text())
+
+        # 1. First launch snapshots the benchmark pool inside <run_dir>/elo_ladder/
+        daemon1 = MiniZeroEloDaemon(
+            run_dir=run_dir,
+            cfg_path=run_cfg,
+            simulations=4,
+            gpu_id=-1,
+            benchmark_pool_path=mutable_pool,
+            enable_self_play_elo=False,
+        )
+        try:
+            snap_path = run_dir / "elo_ladder" / "benchmark_pool_snapshot.json"
+            assert snap_path.is_file()
+            assert daemon1.benchmark_pool is not None
+            assert daemon1.benchmark_pool.pool_path == snap_path.resolve()
+            orig_elos = {r.rung_id: r.elo for r in daemon1.benchmark_pool.rungs}
+        finally:
+            daemon1.close()
+
+        # 2. Mutate the upstream ladder (shift bot:wafflenn by +50 Elo)
+        raw = json.loads(mutable_pool.read_text(encoding="utf-8"))
+        raw["ladder"]["estimates"]["bot:wafflenn"]["elo"] = float(raw["ladder"]["estimates"]["bot:wafflenn"]["elo"]) + 50.0
+        mutable_pool.write_text(json.dumps(raw), encoding="utf-8")
+
+        # 3. Resume without refresh: MUST still load the static snapshot (0.0 drift!)
+        daemon2 = MiniZeroEloDaemon(
+            run_dir=run_dir,
+            cfg_path=run_cfg,
+            simulations=4,
+            gpu_id=-1,
+            benchmark_pool_path=mutable_pool,
+            enable_self_play_elo=False,
+        )
+        try:
+            assert daemon2.benchmark_pool is not None
+            resumed_elos = {r.rung_id: r.elo for r in daemon2.benchmark_pool.rungs}
+            assert resumed_elos == orig_elos
+        finally:
+            daemon2.close()
+
+        # 4. Explicit refresh_benchmark_snapshot=True updates the snapshot from upstream
+        daemon3 = MiniZeroEloDaemon(
+            run_dir=run_dir,
+            cfg_path=run_cfg,
+            simulations=4,
+            gpu_id=-1,
+            benchmark_pool_path=mutable_pool,
+            enable_self_play_elo=False,
+            refresh_benchmark_snapshot=True,
+        )
+        try:
+            assert daemon3.benchmark_pool is not None
+            refreshed_elos = {r.rung_id: r.elo for r in daemon3.benchmark_pool.rungs}
+            assert abs(refreshed_elos["bot:wafflenn"] - (orig_elos["bot:wafflenn"] + 50.0)) < 0.05
+        finally:
+            daemon3.close()
+
+
+
