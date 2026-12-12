@@ -185,6 +185,27 @@ class BenchmarkRung:
         return p if p.is_absolute() else (pool_dir / p).resolve()
 
 
+def rung_family(rung: BenchmarkRung) -> str:
+    """Classify a benchmark rung into its coarse bot family for family-stratified selection & Fisher weighting."""
+    rid = str(rung.rung_id).strip().lower()
+    raw = str(rung.bot_type or rid.removeprefix("bot:")).strip().lower()
+    if rung.kind in ("minizero", "lightzero") or raw.startswith(("gz_", "galconzero_", "minizero_")) or rid.startswith("ref:"):
+        return "galconzero"
+    if raw.startswith("wafflenn"):
+        return "wafflenn"
+    if raw.startswith(("gen8", "aclaybrook")):
+        return "aclaybrook"
+    if raw.startswith("hivemind"):
+        return "hivemind"
+    if raw in ("waffle", "waffleopt", "counter"):
+        return "waffle_classic"
+    if raw in ("sparky", "sparkyn"):
+        return "sparky"
+    if raw == "mcts" or raw.startswith("mcts:"):
+        return "mcts"
+    return raw or "other"
+
+
 def _sigmoid(x: float) -> float:
     if x >= 0.0:
         z = math.exp(-x)
@@ -339,8 +360,19 @@ class FrozenBenchmarkPool:
         target_elo: Optional[float],
         k: int = 4,
         exclude_ids: Optional[Set[str]] = None,
+        *,
+        max_per_family: int = 2,
+        family_window: float = 350.0,
     ) -> List[BenchmarkRung]:
-        """Select up to k frozen rungs closest to target_elo (bracketing above & below)."""
+        """Select up to k frozen rungs closest to target_elo with family-stratified coverage.
+
+        1. Always brackets ``target_elo`` with the closest rung below and closest rung above.
+        2. Guarantees at least 1 representative from every distinct bot family (e.g. WaffleNN,
+           AClaybrook Gen 8, GalconZero, HiveMind) that has a rung within ``family_window`` Elo
+           of ``target_elo``, prioritizing closer and more tightly calibrated rungs.
+        3. Fills any remaining slots by proximity to ``target_elo`` (preferring ``<= max_per_family``
+           rungs per family before relaxing if the pool is small).
+        """
         excluded = exclude_ids or set()
         candidates = [r for r in self.rungs if r.rung_id not in excluded]
         if not candidates:
@@ -359,20 +391,71 @@ class FrozenBenchmarkPool:
             indices = sorted({int(round(i * (len(span) - 1) / (k - 1))) for i in range(k)})
             return [span[i] for i in indices]
 
+        def _prox_key(r: BenchmarkRung) -> Tuple[float, float, float, str]:
+            se = float(r.elo_std) if (math.isfinite(r.elo_std) and r.elo_std > 0.0) else 0.0
+            return (abs(r.elo - target_elo), se, r.elo, r.rung_id)
+
         below = [r for r in candidates if r.elo <= target_elo]
         above = [r for r in candidates if r.elo > target_elo]
         chosen: List[BenchmarkRung] = []
+        fam_counts: Dict[str, int] = {}
 
-        # Bracket target_elo: take closest below and closest above first, then fill by proximity
+        def _add(r: BenchmarkRung) -> None:
+            chosen.append(r)
+            fam = rung_family(r)
+            fam_counts[fam] = fam_counts.get(fam, 0) + 1
+
+        # 1. Bracket target_elo: closest below and closest above first
         if below:
-            chosen.append(below[-1])
+            _add(below[-1])
         if above and len(chosen) < k:
-            chosen.append(above[0])
+            _add(above[0])
 
         chosen_ids = {r.rung_id for r in chosen}
-        remaining = [r for r in candidates if r.rung_id not in chosen_ids]
-        remaining.sort(key=lambda r: (abs(r.elo - target_elo), r.elo))
-        chosen.extend(remaining[: max(0, k - len(chosen))])
+
+        # 2. Guarantee >= 1 rung per distinct family within family_window Elo of target_elo
+        if len(chosen) < k and family_window > 0.0:
+            best_by_missing_fam: Dict[str, BenchmarkRung] = {}
+            for r in candidates:
+                if r.rung_id in chosen_ids:
+                    continue
+                if abs(r.elo - target_elo) > family_window:
+                    continue
+                fam = rung_family(r)
+                if fam_counts.get(fam, 0) > 0:
+                    continue
+                prev = best_by_missing_fam.get(fam)
+                if prev is None or _prox_key(r) < _prox_key(prev):
+                    best_by_missing_fam[fam] = r
+            for r in sorted(best_by_missing_fam.values(), key=_prox_key):
+                if len(chosen) >= k:
+                    break
+                _add(r)
+                chosen_ids.add(r.rung_id)
+
+        # 3. Fill remaining slots by proximity, respecting max_per_family first
+        if len(chosen) < k:
+            remaining = [r for r in candidates if r.rung_id not in chosen_ids]
+            remaining.sort(key=_prox_key)
+            for r in remaining:
+                if len(chosen) >= k:
+                    break
+                fam = rung_family(r)
+                if max_per_family > 0 and fam_counts.get(fam, 0) >= max_per_family:
+                    continue
+                _add(r)
+                chosen_ids.add(r.rung_id)
+
+        # 4. Relax max_per_family if still under k (e.g. tiny or single-family pool)
+        if len(chosen) < k:
+            remaining = [r for r in candidates if r.rung_id not in chosen_ids]
+            remaining.sort(key=_prox_key)
+            for r in remaining:
+                if len(chosen) >= k:
+                    break
+                _add(r)
+                chosen_ids.add(r.rung_id)
+
         chosen.sort(key=lambda r: (r.elo, r.rung_id))
         return chosen
 
@@ -566,16 +649,23 @@ def allocate_fisher_pairs(
     total_pairs: int,
     min_pairs: int = 2,
     power: float = 2.0,
+    *,
+    balance_families: bool = True,
 ) -> Dict[str, int]:
-    """Allocate a fixed pair budget across rungs weighted by Bradley-Terry Fisher info.
+    """Allocate a fixed pair budget across rungs weighted by family-balanced Bradley-Terry Fisher info.
 
-    Each rung receives weight ``(p_i * (1 - p_i)) ** power``, where ``p_i`` is the
-    expected win probability of ``target_elo`` against ``rung.elo``. Water-filling
-    enforces a floor of ``min_pairs`` per rung (capped at ``total_pairs // len(rungs)``)
-    so distant rungs still provide regression coverage while the bulk of games concentrate
-    on the closest, highest-information opponents.
+    Each rung receives raw weight ``(p_i * (1 - p_i) / (1 + (c * elo_std_i)^2)) ** power``,
+    where ``p_i`` is the expected win probability of ``target_elo`` against ``rung.elo`` and the
+    denominator gently discounts noisily calibrated anchors.
 
-    Falls back to uniform allocation when ``target_elo`` is None/non-finite (e.g. iter 0).
+    When ``balance_families=True`` (default), rungs sharing a bot family (via :func:`rung_family`)
+    are normalized so the family's combined weight equals its highest-information rung (``max_w``)
+    rather than scaling linearly with the number of sibling checkpoints — preventing multi-checkpoint
+    families from dominating the Elo estimate while still allocating more games to closer siblings.
+
+    Water-filling enforces a floor of ``min_pairs`` per rung (capped at ``total_pairs // len(rungs)``)
+    so distant rungs still provide regression coverage. Falls back to uniform allocation when
+    ``target_elo`` is None/non-finite (e.g. iter 0).
     """
     k = len(rungs)
     if k == 0:
@@ -591,12 +681,31 @@ def allocate_fisher_pairs(
         rem = budget - base * k
         return {r.rung_id: base + (1 if idx < rem else 0) for idx, r in enumerate(rungs)}
 
-    weights: List[float] = []
+    raw_weights: List[float] = []
     for r in rungs:
         diff = float(r.elo) - float(target_elo)
         p = 1.0 / (1.0 + math.pow(10.0, max(-60.0, min(60.0, diff / 400.0))))
-        fisher = max(p * (1.0 - p), 1e-9)
-        weights.append(math.pow(fisher, float(power)))
+        se = float(r.elo_std) if (math.isfinite(r.elo_std) and r.elo_std > 0.0) else 0.0
+        se_discount = 1.0 / (1.0 + (_LN10_OVER_400 * se) ** 2)
+        fisher = max(p * (1.0 - p) * se_discount, 1e-9)
+        raw_weights.append(math.pow(fisher, float(power)))
+
+    if balance_families:
+        fam_indices: Dict[str, List[int]] = {}
+        for idx, r in enumerate(rungs):
+            fam_indices.setdefault(rung_family(r), []).append(idx)
+        weights = list(raw_weights)
+        for idxs in fam_indices.values():
+            if len(idxs) <= 1:
+                continue
+            fam_sum = sum(raw_weights[i] for i in idxs)
+            fam_max = max(raw_weights[i] for i in idxs)
+            if fam_sum > 0.0:
+                scale = fam_max / fam_sum
+                for i in idxs:
+                    weights[i] = raw_weights[i] * scale
+    else:
+        weights = raw_weights
 
     alloc = [0] * k
     active = list(range(k))

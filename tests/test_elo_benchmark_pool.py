@@ -676,4 +676,54 @@ def test_elo_daemon_copies_static_benchmark_snapshot_immune_to_upstream_edits():
             daemon3.close()
 
 
+def test_family_stratified_select_opponents_and_fisher_balancing():
+    """Verify select_opponents guarantees >=1 rung per in-window family and Fisher balances across families & anchor SE."""
+    from tools.benchmark_pool import allocate_fisher_pairs, rung_family
+
+    rungs = [
+        BenchmarkRung(rung_id="bot:random", kind="bot", elo=0.0, elo_std=0.0, bot_type="random"),
+        BenchmarkRung(rung_id="bot:wafflenn", kind="bot", elo=1785.0, elo_std=53.0, bot_type="wafflenn"),
+        BenchmarkRung(rung_id="bot:wafflenn_im5", kind="bot", elo=2008.0, elo_std=60.0, bot_type="wafflenn_im5"),
+        BenchmarkRung(rung_id="bot:wafflenn_im7", kind="bot", elo=2023.0, elo_std=21.0, bot_type="wafflenn_im7"),
+        BenchmarkRung(rung_id="bot:wafflenn_av1_s5", kind="bot", elo=2125.0, elo_std=24.0, bot_type="wafflenn_av1_s5"),
+        BenchmarkRung(rung_id="bot:gen8_5_search", kind="bot", elo=1977.0, elo_std=27.0, bot_type="gen8_5_search"),
+        BenchmarkRung(rung_id="bot:gen8_6_mcts", kind="bot", elo=2198.0, elo_std=25.0, bot_type="gen8_6_mcts"),
+        BenchmarkRung(rung_id="gz_0.7.4_pure", kind="minizero", elo=2214.0, elo_std=30.0, simulations=1),
+        BenchmarkRung(rung_id="gz_0.7.4_mcts50", kind="minizero", elo=2386.0, elo_std=35.0, simulations=50),
+    ]
+    pool = FrozenBenchmarkPool(Path("/tmp/fake_family_pool.json"), rungs)
+
+    # At target_elo=2050 with k=4: must include WaffleNN, AClaybrook, AND GalconZero (not 3 WaffleNNs!)
+    picked = pool.select_opponents(2050.0, k=4)
+    fams = {rung_family(r) for r in picked}
+    assert fams == {"wafflenn", "aclaybrook", "galconzero"}
+    # Still allows 2 WaffleNN rungs (im7 + av1_s5) for style diversity while covering all 3 families
+    waffle_picked = [r.rung_id for r in picked if rung_family(r) == "wafflenn"]
+    assert len(waffle_picked) == 2
+
+    # Family-balanced Fisher: 3 WaffleNNs + 1 Austin + 1 GZ all at identical Elo 2100 -> ~1/3 per family!
+    equal_rungs = [
+        BenchmarkRung(rung_id="bot:wafflenn_im5", kind="bot", elo=2100.0, elo_std=20.0, bot_type="wafflenn_im5"),
+        BenchmarkRung(rung_id="bot:wafflenn_im7", kind="bot", elo=2100.0, elo_std=20.0, bot_type="wafflenn_im7"),
+        BenchmarkRung(rung_id="bot:wafflenn_av1_s5", kind="bot", elo=2100.0, elo_std=20.0, bot_type="wafflenn_av1_s5"),
+        BenchmarkRung(rung_id="bot:gen8_6_mcts", kind="bot", elo=2100.0, elo_std=20.0, bot_type="gen8_6_mcts"),
+        BenchmarkRung(rung_id="gz_0.7.4_pure", kind="minizero", elo=2100.0, elo_std=20.0, simulations=1),
+    ]
+    alloc = allocate_fisher_pairs(equal_rungs, target_elo=2100.0, total_pairs=60, min_pairs=2)
+    assert sum(alloc.values()) == 60
+    waffle_pairs = alloc["bot:wafflenn_im5"] + alloc["bot:wafflenn_im7"] + alloc["bot:wafflenn_av1_s5"]
+    assert waffle_pairs == 20
+    assert alloc["bot:gen8_6_mcts"] == 20
+    assert alloc["gz_0.7.4_pure"] == 20
+
+    # Anchor-SE attenuation: tighter anchor (±20) gets strictly more pairs than noisy anchor (±120) at same Elo
+    se_rungs = [
+        BenchmarkRung(rung_id="bot:wafflenn_im7", kind="bot", elo=2020.0, elo_std=20.0, bot_type="wafflenn_im7"),
+        BenchmarkRung(rung_id="bot:gen8_5_search", kind="bot", elo=2020.0, elo_std=120.0, bot_type="gen8_5_search"),
+    ]
+    se_alloc = allocate_fisher_pairs(se_rungs, target_elo=2020.0, total_pairs=40, min_pairs=2)
+    assert se_alloc["bot:wafflenn_im7"] > se_alloc["bot:gen8_5_search"]
+
+
+
 
