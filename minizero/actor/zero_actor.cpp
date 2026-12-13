@@ -1244,6 +1244,9 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateMuZeroActionPolicy(MCTSNo
 Environment ZeroActor::getEnvironmentTransition(const std::vector<MCTSNode*>& node_path)
 {
     Environment env = env_;
+#if GALCON
+    if (config::actor_mcts_ignore_timeout) { env.setIgnoreTimeout(true); }
+#endif
     for (size_t i = 1; i < node_path.size(); ++i) { env.act(node_path[i]->getAction()); }
     return env;
 }

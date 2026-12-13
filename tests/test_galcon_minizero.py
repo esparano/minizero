@@ -3678,6 +3678,193 @@ def test_galcon_timeout_margin_reward():
             assert abs(float(value[b]) - expected_v) < 1e-4, f"pos={pos}: got {value[b]} vs {expected_v}"
 
 
+def test_galcon_mcts_ignore_timeout():
+    """Verify actor_mcts_ignore_timeout hides max-step timeout inside MCTS rollouts while outer game still truncates."""
+    cfg_ent = MINIZERO_ROOT / "cfg" / "galcon_entity_transformer_64d_redir_pct5.cfg"
+    base_txt = cfg_ent.read_text(encoding="utf-8")
+
+    with tempfile.TemporaryDirectory(prefix="mz_ignore_timeout_") as td:
+        td_p = Path(td)
+        cfg_lines = [
+            "env_galcon_max_episode_steps=3" if line.startswith("env_galcon_max_episode_steps=") else line
+            for line in base_txt.splitlines()
+        ]
+        cfg_p = td_p / "ignore_to.cfg"
+        cfg_p.write_text("\n".join(cfg_lines) + "\n", encoding="utf-8")
+        assert mz_py.load_config_file(str(cfg_p))
+
+        # 1. Direct GalconEnv: ignore_timeout=True steps past max_steps=3 without terminating
+        env = mz_py.Environment()
+        assert not env.get_ignore_timeout()
+        env.reset_with_planets([0, 1], [1, 2], [50.0, 50.0], [-60.0, 60.0], [0.0, 0.0], [70.0, 30.0], [16.0, 16.0], seed=1)
+        env.set_ignore_timeout(True)
+        assert env.get_ignore_timeout()
+        for _ in range(6):
+            assert env.step_simultaneous([], [])
+            assert not env.is_terminal()
+
+        # 2. Direct GalconEnv: real conquest/elimination STILL terminates even when ignore_timeout=True
+        env.reset_with_planets([0, 1], [1, 2], [100.0, 1.0], [-15.0, 15.0], [0.0, 0.0], [50.0, 50.0], [10.0, 10.0], seed=2)
+        env.set_ignore_timeout(True)
+        assert env.step_simultaneous(["PS0->1@100"], [])
+        for _ in range(10):
+            if env.is_terminal():
+                break
+            assert env.step_simultaneous([], [])
+        assert env.is_terminal()
+        assert abs(float(env.eval_score(False)) - 1.0) < 1e-6
+
+        # 3. Direct GalconEnv: reset() clears ignore_timeout back to False so outer game truncates at max_steps
+        env.reset_with_planets([0, 1], [1, 2], [50.0, 50.0], [-60.0, 60.0], [0.0, 0.0], [70.0, 30.0], [16.0, 16.0], seed=3)
+        assert not env.get_ignore_timeout()
+        for _ in range(3):
+            assert env.step_simultaneous([], [])
+        assert env.is_terminal()
+
+        # 4. End-to-end C++ console MCTS test (CPU-only):
+        #    Wrap a tiny AlphaZeroNetwork so it predicts constant -0.90 (P1 POV) on every
+        #    non-terminal state regardless of turn, then run 24-sim MCTS at tick 1 of a 2-tick
+        #    symmetric game (where PASS/PASS timeout at tick 2 pays 0.0 tie).
+        #    - actor_mcts_ignore_timeout=false: MCTS hits tick-2 terminal (0.0) -> root value pulled near 0.0
+        #    - actor_mcts_ignore_timeout=true:  MCTS ignores tick-2 timeout -> every leaf is -0.90 -> root value ~= -0.90
+        exe = MINIZERO_ROOT / "build" / "galcon" / "minizero_galcon"
+        base_net = AlphaZeroNetwork(
+            game_name="galcon_6p_8x8",
+            num_input_channels=58,
+            input_channel_height=8,
+            input_channel_width=8,
+            num_hidden_channels=16,
+            hidden_channel_height=8,
+            hidden_channel_width=8,
+            num_blocks=2,
+            action_size=4097,
+            num_value_hidden_channels=32,
+            discrete_value_size=1,
+            norm_type="LN",
+            policy_head_type="factored_spatial",
+            policy_head_embed_dim=16,
+        ).eval()
+
+        class _ConstP1ValueNet(torch.nn.Module):
+            def __init__(self, inner: AlphaZeroNetwork):
+                super().__init__()
+                self.inner = inner
+
+            @torch.jit.export
+            def get_type_name(self) -> str:
+                return self.inner.get_type_name()
+
+            @torch.jit.export
+            def get_game_name(self) -> str:
+                return self.inner.get_game_name()
+
+            @torch.jit.export
+            def get_num_input_channels(self) -> int:
+                return self.inner.get_num_input_channels()
+
+            @torch.jit.export
+            def get_input_channel_height(self) -> int:
+                return self.inner.get_input_channel_height()
+
+            @torch.jit.export
+            def get_input_channel_width(self) -> int:
+                return self.inner.get_input_channel_width()
+
+            @torch.jit.export
+            def get_num_hidden_channels(self) -> int:
+                return self.inner.get_num_hidden_channels()
+
+            @torch.jit.export
+            def get_hidden_channel_height(self) -> int:
+                return self.inner.get_hidden_channel_height()
+
+            @torch.jit.export
+            def get_hidden_channel_width(self) -> int:
+                return self.inner.get_hidden_channel_width()
+
+            @torch.jit.export
+            def get_num_blocks(self) -> int:
+                return self.inner.get_num_blocks()
+
+            @torch.jit.export
+            def get_action_size(self) -> int:
+                return self.inner.get_action_size()
+
+            @torch.jit.export
+            def get_num_value_hidden_channels(self) -> int:
+                return self.inner.get_num_value_hidden_channels()
+
+            @torch.jit.export
+            def get_discrete_value_size(self) -> int:
+                return self.inner.get_discrete_value_size()
+
+            @torch.jit.export
+            def get_num_send_pcts(self) -> int:
+                return self.inner.get_num_send_pcts()
+
+            @torch.jit.export
+            def get_pair_action_size(self) -> int:
+                return self.inner.get_pair_action_size()
+
+            def forward(self, state: torch.Tensor) -> dict[str, torch.Tensor]:
+                out = self.inner(state)
+                # Force PASS logit highest so MCTS samples PASS/PASS -> exact 0.0 timeout tie at tick 2
+                pl = torch.full_like(out["policy_logit"], -10.0)
+                pl[:, 0] = 10.0
+                return {
+                    "policy_logit": pl,
+                    "policy": torch.softmax(pl, dim=1),
+                    "value": torch.full_like(out["value"], -0.9),
+                }
+
+        pt_neg = td_p / "neg_val.pt"
+        torch.jit.script(_ConstP1ValueNet(base_net).eval()).save(str(pt_neg))
+
+        env_vars = os.environ.copy()
+        env_vars["CUDA_VISIBLE_DEVICES"] = ""
+        env_vars["OMP_NUM_THREADS"] = "1"
+        env_vars["MKL_NUM_THREADS"] = "1"
+
+        def run_console_last_value(ignore_timeout: bool) -> float:
+            conf_str = (
+                f"nn_file_name={pt_neg}:"
+                "nn_num_blocks=2:nn_num_hidden_channels=16:nn_num_value_hidden_channels=32:"
+                "env_galcon_max_episode_steps=2:"
+                "actor_num_simulation=24:actor_gumbel_sample_size=2:actor_sampled_action_size=2:"
+                "actor_use_gumbel_noise=false:actor_use_dirichlet_noise=false:"
+                "actor_resign_threshold=-1.0:program_quiet=true:"
+                f"actor_mcts_ignore_timeout={'true' if ignore_timeout else 'false'}"
+            )
+            res = subprocess.run(
+                [
+                    str(exe),
+                    "-mode",
+                    "console",
+                    "-conf_file",
+                    str(MINIZERO_ROOT / "cfg" / "galcon_gaz_matched.cfg"),
+                    "-conf_str",
+                    conf_str,
+                ],
+                input="set_seed 42\nstep_sim PASS PASS\nreg_genmove B\nlast_value\nquit\n",
+                text=True,
+                capture_output=True,
+                env=env_vars,
+                check=True,
+                timeout=30,
+            )
+            eq_lines = [ln.lstrip("= ").strip() for ln in res.stdout.splitlines() if ln.startswith("= ")]
+            assert len(eq_lines) >= 4, f"Unexpected console output:\n{res.stdout}\n{res.stderr}"
+            return float(eq_lines[-1].split()[0])
+
+        val_with_timeout = run_console_last_value(ignore_timeout=False)
+        val_ignore_timeout = run_console_last_value(ignore_timeout=True)
+        assert val_with_timeout > -0.30, f"Expected MCTS to see tick-2 timeout (0.0), got {val_with_timeout}"
+        assert abs(val_ignore_timeout - (-0.9)) < 0.05, (
+            f"Expected MCTS to ignore tick-2 timeout (-0.90), got {val_ignore_timeout}"
+        )
+
+
+
 
 
 
