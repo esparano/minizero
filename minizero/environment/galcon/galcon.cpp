@@ -507,6 +507,7 @@ GalconEnv::GalconEnv()
       done_(false),
       winner_(Player::kPlayerNone),
       terminal_score_(0.0f),
+      ignore_timeout_(false),
       has_pending_action_(false),
       pending_player_(Player::kPlayerNone),
       pending_action_id_(0),
@@ -586,6 +587,7 @@ GalconEnv::GalconEnv(const GalconEnv& other)
       done_(other.done_),
       winner_(other.winner_),
       terminal_score_(other.terminal_score_),
+      ignore_timeout_(other.ignore_timeout_),
       has_pending_action_(other.has_pending_action_),
       pending_player_(other.pending_player_),
       pending_action_id_(other.pending_action_id_),
@@ -677,6 +679,7 @@ GalconEnv& GalconEnv::operator=(const GalconEnv& other)
     done_ = other.done_;
     winner_ = other.winner_;
     terminal_score_ = other.terminal_score_;
+    ignore_timeout_ = other.ignore_timeout_;
     has_pending_action_ = other.has_pending_action_;
     pending_player_ = other.pending_player_;
     pending_action_id_ = other.pending_action_id_;
@@ -757,6 +760,7 @@ GalconEnv::GalconEnv(GalconEnv&& other) noexcept
       done_(other.done_),
       winner_(other.winner_),
       terminal_score_(other.terminal_score_),
+      ignore_timeout_(other.ignore_timeout_),
       has_pending_action_(other.has_pending_action_),
       pending_player_(other.pending_player_),
       pending_action_id_(other.pending_action_id_),
@@ -842,6 +846,7 @@ GalconEnv& GalconEnv::operator=(GalconEnv&& other) noexcept
     done_ = other.done_;
     winner_ = other.winner_;
     terminal_score_ = other.terminal_score_;
+    ignore_timeout_ = other.ignore_timeout_;
     has_pending_action_ = other.has_pending_action_;
     pending_player_ = other.pending_player_;
     pending_action_id_ = other.pending_action_id_;
@@ -1182,6 +1187,7 @@ void GalconEnv::resetWithPlanets(const std::vector<GalconPlanetInit>& planets, u
     done_ = false;
     winner_ = Player::kPlayerNone;
     terminal_score_ = 0.0f;
+    ignore_timeout_ = false;
     clearPendingAction();
 
     updateLegalMask();
@@ -1452,7 +1458,7 @@ void GalconEnv::updateTerminalState()
         done_ = true;
         winner_ = Player::kPlayerNone;
         terminal_score_ = 0.0f;
-    } else if (step_count_ >= episode_max_steps_) {
+    } else if (!ignore_timeout_ && step_count_ >= episode_max_steps_) {
         done_ = true;
         const double p1_prod_r = round2(p1_prod);
         const double p2_prod_r = round2(p2_prod);

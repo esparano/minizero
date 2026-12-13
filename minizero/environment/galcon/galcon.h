@@ -80,6 +80,8 @@ public:
     bool stepSimultaneous(const std::vector<std::string>& p1_tokens, const std::vector<std::string>& p2_tokens);
     bool stepSimultaneousWithDt(const std::vector<std::string>& p1_tokens, const std::vector<std::string>& p2_tokens, double step_dt, int step_substeps, bool advance_step_count = true);
     void setTurn(Player p) override;
+    inline void setIgnoreTimeout(bool ignore) { ignore_timeout_ = ignore; }
+    inline bool getIgnoreTimeout() const { return ignore_timeout_; }
     std::vector<GalconAction> getLegalActions() const override;
     bool isLegalAction(const GalconAction& action) const override;
     std::vector<int> getLegalPairActions() const;
@@ -276,6 +278,7 @@ private:
     bool done_;
     Player winner_;
     float terminal_score_;
+    bool ignore_timeout_ = false;
     bool has_pending_action_;
     Player pending_player_;
     int pending_action_id_;

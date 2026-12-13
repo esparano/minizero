@@ -282,6 +282,8 @@ PYBIND11_MODULE(minizero_py, m)
         .def("is_simultaneous_moves", &Environment::isSimultaneousMoves)
         .def("has_pending_action", &Environment::hasPendingAction)
         .def("set_turn", [](Environment& env, int player) { env.setTurn(playerFromInt(player)); }, py::arg("player"))
+        .def("set_ignore_timeout", &Environment::setIgnoreTimeout, py::arg("ignore"))
+        .def("get_ignore_timeout", &Environment::getIgnoreTimeout)
         .def("step_simultaneous", &Environment::stepSimultaneous, py::arg("p1_tokens"), py::arg("p2_tokens"))
         .def("step_simultaneous_dt", &Environment::stepSimultaneousWithDt, py::arg("p1_tokens"), py::arg("p2_tokens"), py::arg("step_dt"), py::arg("step_substeps"), py::arg("advance_step_count") = true)
         .def("act_str", [](Environment& env, int player, const std::string& tok) {
