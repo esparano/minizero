@@ -3334,6 +3334,12 @@ def test_paired_simultaneous_tick_sampling():
     assert cfg_src.is_file()
     with tempfile.TemporaryDirectory(prefix="mz_galcon_paired_") as td:
         td_p = Path(td)
+        cfg_unpaired = td_p / "unpaired_20p_v6.cfg"
+        cfg_unpaired.write_text(
+            cfg_src.read_text(encoding="utf-8")
+            + "\nlearner_paired_simultaneous_ticks=false\n",
+            encoding="utf-8",
+        )
         cfg_paired = td_p / "paired_20p_v6.cfg"
         cfg_txt = (
             cfg_src.read_text(encoding="utf-8")
@@ -3343,8 +3349,12 @@ def test_paired_simultaneous_tick_sampling():
         )
         cfg_paired.write_text(cfg_txt, encoding="utf-8")
 
-        # Default config must be false
+        # Default config must be true
         assert mz_py.load_config_file(str(cfg_src))
+        assert mz_py.get_learner_paired_simultaneous_ticks() is True
+
+        # Explicit false must disable it
+        assert mz_py.load_config_file(str(cfg_unpaired))
         assert mz_py.get_learner_paired_simultaneous_ticks() is False
 
         # Paired config must be true

@@ -87,7 +87,7 @@ int zero_display_latest_games = 0;
 
 // learner parameters
 bool learner_use_per = false;
-bool learner_paired_simultaneous_ticks = false;
+bool learner_paired_simultaneous_ticks = true;
 float learner_per_alpha = 1.0f;
 float learner_per_init_beta = 1.0f;
 bool learner_per_beta_anneal = true;

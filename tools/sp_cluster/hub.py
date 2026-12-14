@@ -1114,7 +1114,7 @@ def create_app(hub: ClusterHub) -> Flask:
                     repo_dir=data.get('repo_dir'),
                     port=int(data['port']) if data.get('port') else None,
                     enable_elo=bool(data.get('enable_elo', True)),
-                    elo_min_step_gap=int(data.get('elo_min_step_gap', 6000)),
+                    elo_min_step_gap=int(data.get('elo_min_step_gap', 3000)),
                     elo_estimate_elo=(
                         float(data['elo_estimate_elo'])
                         if data.get('elo_estimate_elo') is not None
