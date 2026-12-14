@@ -94,7 +94,7 @@ public:
 class DataLoaderSharedData : public utils::BaseSharedData {
 public:
     std::string getNextEnvString();
-    int getNextBatchIndex();
+    int getNextBatchIndex(int count = 1);
 
     virtual void createDataPtr() { data_ptr_ = std::make_shared<BatchDataPtr>(); }
     inline std::shared_ptr<BatchDataPtr> getDataPtr() { return std::static_pointer_cast<BatchDataPtr>(data_ptr_); }
@@ -121,7 +121,10 @@ protected:
     virtual bool sampleData();
 
     virtual void setAlphaZeroTrainingData(int batch_index);
+    virtual void setAlphaZeroTrainingDataPair(int batch_index_a, int batch_index_b);
     virtual void setMuZeroTrainingData(int batch_index);
+
+    void writeAlphaZeroPolicy(int batch_index, const EnvironmentLoader& env_loader, int pos, utils::Rotation rotation);
 
     inline std::shared_ptr<DataLoaderSharedData> getSharedData() { return std::static_pointer_cast<DataLoaderSharedData>(shared_data_); }
 };

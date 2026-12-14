@@ -338,7 +338,7 @@ class MinizeroDadaLoader:
                 continue
             self.data_loader.load_data_from_file(file_name)
             self.data_list.append(file_name)
-            if len(self.data_list) > py.get_zero_replay_buffer():
+            while len(self.data_list) > py.get_zero_replay_buffer():
                 self.data_list.pop(0)
 
     @staticmethod
@@ -612,6 +612,92 @@ class MinizeroDadaLoader:
         self.data_loader.update_priority(sampled_index, batch_values)
 
 
+_NO_DECAY_MODULE_TYPES = tuple(
+    t for t in (
+        nn.LayerNorm,
+        nn.BatchNorm1d,
+        nn.BatchNorm2d,
+        nn.BatchNorm3d,
+        nn.GroupNorm,
+        nn.InstanceNorm1d,
+        nn.InstanceNorm2d,
+        nn.InstanceNorm3d,
+        getattr(nn, "RMSNorm", None),
+    )
+    if t is not None
+)
+
+
+def _build_optimizer_param_groups(network, weight_decay):
+    """Split trainable parameters into decay (2D+ weight matrices) and no_decay
+    (norm weights, biases, 1D params, and learned attention distance slopes)."""
+    no_decay_param_ids = set()
+    for module in network.modules():
+        if isinstance(module, _NO_DECAY_MODULE_TYPES):
+            for p in module.parameters(recurse=False):
+                no_decay_param_ids.add(id(p))
+
+    decay_params = []
+    no_decay_params = []
+    seen = set()
+    for name, p in network.named_parameters():
+        if not p.requires_grad or id(p) in seen:
+            continue
+        seen.add(id(p))
+        if (
+            id(p) in no_decay_param_ids
+            or p.ndim < 2
+            or name.endswith(".bias")
+            or "dist_slope" in name
+        ):
+            no_decay_params.append(p)
+        else:
+            decay_params.append(p)
+
+    groups = []
+    if decay_params:
+        groups.append({"params": decay_params, "weight_decay": float(weight_decay)})
+    if no_decay_params:
+        groups.append({"params": no_decay_params, "weight_decay": 0.0})
+    return groups
+
+
+def _load_optimizer_state_compat(optimizer, network, opt_state):
+    """Load optimizer state_dict, seamlessly migrating legacy 1-group snapshots
+    into 2-group (decay / no_decay) optimizers without losing Adam moments."""
+    src_groups = opt_state.get("param_groups", [])
+    dst_groups = optimizer.param_groups
+    if len(src_groups) == len(dst_groups):
+        optimizer.load_state_dict(opt_state)
+        return False
+
+    if len(src_groups) == 1 and len(dst_groups) >= 2:
+        old_trainable = []
+        seen = set()
+        for p in network.parameters():
+            if p.requires_grad and id(p) not in seen:
+                seen.add(id(p))
+                old_trainable.append(p)
+        old_pids = src_groups[0].get("params", [])
+        if len(old_trainable) == len(old_pids):
+            id_to_old_pid = {id(p): pid for p, pid in zip(old_trainable, old_pids)}
+            old_state = opt_state.get("state", {})
+            migrated = optimizer.state_dict()
+            new_state = {}
+            for g_idx, pg in enumerate(dst_groups):
+                new_pids = migrated["param_groups"][g_idx]["params"]
+                for p, new_pid in zip(pg["params"], new_pids):
+                    old_pid = id_to_old_pid.get(id(p))
+                    if old_pid is not None and old_pid in old_state:
+                        new_state[new_pid] = old_state[old_pid]
+            migrated["state"] = new_state
+            optimizer.load_state_dict(migrated)
+            return True
+
+    optimizer.load_state_dict(opt_state)
+    return False
+
+
 class Model:
     def __init__(self):
         self.training_step = 0
@@ -663,31 +749,39 @@ class Model:
         with _GpuProcessLock.hold(self.device):
             self.network.to(self.device)
             use_fused = (self.device.type == "cuda")
-            trainable_params = [p for p in self.network.parameters() if p.requires_grad]
+            param_groups = _build_optimizer_param_groups(self.network, py.get_weight_decay())
             if py.get_optimizer().lower() == "adam":
-                self.optimizer = optim.Adam(trainable_params,
+                self.optimizer = optim.Adam(param_groups,
                                             lr=py.get_learning_rate(),
-                                            weight_decay=py.get_weight_decay(),
                                             fused=use_fused)
             elif py.get_optimizer().lower() == "adamw":
-                self.optimizer = optim.AdamW(trainable_params,
+                self.optimizer = optim.AdamW(param_groups,
                                              lr=py.get_learning_rate(),
-                                             weight_decay=py.get_weight_decay(),
                                              fused=use_fused)
             else:
-                self.optimizer = optim.SGD(trainable_params,
+                self.optimizer = optim.SGD(param_groups,
                                            lr=py.get_learning_rate(),
-                                           momentum=py.get_momentum(),
-                                           weight_decay=py.get_weight_decay())
+                                           momentum=py.get_momentum())
             self.scheduler = optim.lr_scheduler.StepLR(self.optimizer, step_size=1000000, gamma=0.1)
 
             if model_file:
+                expected_wds = [pg["weight_decay"] for pg in self.optimizer.param_groups]
                 snapshot = torch.load(f"{training_dir}/model/{model_file}", map_location=torch.device('cpu'))
                 self.training_step = snapshot['training_step']
                 self.network.load_state_dict(snapshot['network'])
-                self.optimizer.load_state_dict(snapshot['optimizer'])
-                self.optimizer.param_groups[0]["lr"] = py.get_learning_rate()
-                self.scheduler.load_state_dict(snapshot['scheduler'])
+                migrated = _load_optimizer_state_compat(self.optimizer, self.network, snapshot['optimizer'])
+                for pg, wd in zip(self.optimizer.param_groups, expected_wds):
+                    pg["lr"] = py.get_learning_rate()
+                    pg["weight_decay"] = wd
+                sched_state = dict(snapshot['scheduler'])
+                n_groups = len(self.optimizer.param_groups)
+                if len(sched_state.get("base_lrs", [])) != n_groups:
+                    sched_state["base_lrs"] = [py.get_learning_rate()] * n_groups
+                if "_last_lr" in sched_state and len(sched_state["_last_lr"]) != n_groups:
+                    sched_state["_last_lr"] = [py.get_learning_rate()] * n_groups
+                self.scheduler.load_state_dict(sched_state)
+                if migrated:
+                    eprint(f"[Model] Migrated legacy 1-group optimizer state -> {n_groups} param groups (decay={expected_wds[0]}, no_decay=0.0)")
 
             # for multi-gpu
             if self.device.type == "cuda" and torch.cuda.device_count() > 1:

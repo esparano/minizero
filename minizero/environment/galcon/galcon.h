@@ -303,6 +303,23 @@ public:
     std::vector<float> getFeatures(const int pos, utils::Rotation rotation = utils::Rotation::kRotationNone) const override;
     void getFeaturesAndAuxTargets(const int pos, utils::Rotation rotation, std::vector<float>& out_features, std::vector<int8_t>& out_aux_own, std::vector<float>& out_aux_prod_share) const;
     void getFeaturesAndMultiselectLegalMasks(const int pos, utils::Rotation rotation, std::vector<float>& out_features, std::vector<int8_t>& out_aux_own, std::vector<float>& out_aux_prod_share, bool with_aux, uint64_t& out_legal_planets, uint64_t& out_legal_fleets, std::vector<int32_t>& out_fleet_targets) const;
+    void getPairedFeaturesAndMultiselectLegalMasks(
+        const int pos_a,
+        const int pos_b,
+        utils::Rotation rotation,
+        std::vector<float>& out_features_a,
+        std::vector<int8_t>& out_aux_own_a,
+        std::vector<float>& out_aux_prod_share_a,
+        uint64_t& out_legal_planets_a,
+        uint64_t& out_legal_fleets_a,
+        std::vector<int32_t>& out_fleet_targets_a,
+        std::vector<float>& out_features_b,
+        std::vector<int8_t>& out_aux_own_b,
+        std::vector<float>& out_aux_prod_share_b,
+        uint64_t& out_legal_planets_b,
+        uint64_t& out_legal_fleets_b,
+        std::vector<int32_t>& out_fleet_targets_b,
+        bool with_aux) const;
     std::vector<float> getActionFeatures(const int pos, utils::Rotation rotation = utils::Rotation::kRotationNone) const override;
     std::vector<float> getValue(const int pos) const override;
     inline std::vector<float> getReward(const int pos) const override

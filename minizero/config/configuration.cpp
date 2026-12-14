@@ -1,4 +1,6 @@
 #include "configuration.h"
+#include <algorithm>
+#include <cmath>
 #include <string>
 
 namespace minizero::config {
@@ -65,6 +67,17 @@ int zero_start_iteration = 0;
 int zero_end_iteration = 100;
 int zero_current_iteration = 0;
 int zero_replay_buffer = 20;
+int zero_replay_buffer_max = 0;
+float zero_replay_buffer_growth_rate = 0.25f;
+float zero_replay_buffer_offset = 20.0f;
+
+int getEffectiveReplayBuffer(int iteration)
+{
+    const int base_rb = std::max(1, zero_replay_buffer);
+    if (zero_replay_buffer_max <= base_rb) { return base_rb; }
+    const int raw = static_cast<int>(std::lround(zero_replay_buffer_offset + zero_replay_buffer_growth_rate * static_cast<float>(iteration)));
+    return std::max(base_rb, std::min(zero_replay_buffer_max, raw));
+}
 float zero_disable_resign_ratio = 0.1;
 int zero_actor_intermediate_sequence_length = 0;
 std::string zero_actor_ignored_command = "reset_actors";
@@ -74,6 +87,7 @@ int zero_display_latest_games = 0;
 
 // learner parameters
 bool learner_use_per = false;
+bool learner_paired_simultaneous_ticks = false;
 float learner_per_alpha = 1.0f;
 float learner_per_init_beta = 1.0f;
 bool learner_per_beta_anneal = true;
@@ -225,7 +239,10 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("zero_start_iteration", zero_start_iteration, "the first iteration of training; usually 1 unless continuing with previous training", "Zero");
     cl.addParameter("zero_end_iteration", zero_end_iteration, "the last iteration of training", "Zero");
     cl.addParameter("zero_current_iteration", zero_current_iteration, "the current iteration of training; set by the zero server, not intended to be edited manually", "Zero");
-    cl.addParameter("zero_replay_buffer", zero_replay_buffer, "hyperparameter for replay buffer; replay buffer stores (zero_replay_buffer x zero_num_games_per_iteration) games/sequences", "Zero");
+    cl.addParameter("zero_replay_buffer", zero_replay_buffer, "hyperparameter for replay buffer; replay buffer stores (zero_replay_buffer x zero_num_games_per_iteration) games/sequences (acts as W_min when zero_replay_buffer_max > zero_replay_buffer)", "Zero");
+    cl.addParameter("zero_replay_buffer_max", zero_replay_buffer_max, "max expanding replay buffer window in iterations (<= zero_replay_buffer disables expanding window)", "Zero");
+    cl.addParameter("zero_replay_buffer_growth_rate", zero_replay_buffer_growth_rate, "linear growth slope per iteration for expanding replay window: clamp(round(offset + growth_rate * iter), zero_replay_buffer, zero_replay_buffer_max)", "Zero");
+    cl.addParameter("zero_replay_buffer_offset", zero_replay_buffer_offset, "intercept offset for expanding replay window formula", "Zero");
     cl.addParameter("zero_disable_resign_ratio", zero_disable_resign_ratio, "the probability to keep playing when the winrate is below actor_resign_threshold", "Zero");                                                       // ref: AZ, Sec. Methods
     cl.addParameter("zero_actor_intermediate_sequence_length", zero_actor_intermediate_sequence_length, "the max sequence length when running self-play; usually 0 (unlimited) for board games, 200 for atari games", "Zero"); // ref: MZ
     cl.addParameter("zero_actor_ignored_command", zero_actor_ignored_command, "the commands to ignore by the actor; format: command1 command2 ...", "Zero");
@@ -235,6 +252,7 @@ void setConfiguration(ConfigureLoader& cl)
 
     // learner parameters
     cl.addParameter("learner_use_per", learner_use_per, "true for enabling Prioritized Experience Replay", "Learner");                                                              // ref: PER
+    cl.addParameter("learner_paired_simultaneous_ticks", learner_paired_simultaneous_ticks, "true for sampling paired (P1, P2) plies of the same simultaneous tick into adjacent batch slots", "Learner");
     cl.addParameter("learner_per_alpha", learner_per_alpha, "hyperparameter for PER that controlls the probability of sampling transition", "Learner");                             // ref: PER, Sec. 3.3
     cl.addParameter("learner_per_init_beta", learner_per_init_beta, "hyperparameter for PER that sets the initial beta value of linearly annealing", "Learner");                    // ref: PER, Sec. 3.4
     cl.addParameter("learner_per_beta_anneal", learner_per_beta_anneal, "hyperparameter for PER that enables linearly anneal beta based on current training iteration", "Learner"); // ref: PER, Sec. 3.4

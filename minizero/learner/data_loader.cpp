@@ -142,10 +142,13 @@ std::string DataLoaderSharedData::getNextEnvString()
     return env_string;
 }
 
-int DataLoaderSharedData::getNextBatchIndex()
+int DataLoaderSharedData::getNextBatchIndex(int count)
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    return (batch_index_ < config::learner_batch_size ? batch_index_++ : config::learner_batch_size);
+    if (batch_index_ >= config::learner_batch_size) { return config::learner_batch_size; }
+    const int idx = batch_index_;
+    batch_index_ = std::min(config::learner_batch_size, batch_index_ + std::max(1, count));
+    return idx;
 }
 
 void DataLoaderThread::initialize()
@@ -175,7 +178,21 @@ bool DataLoaderThread::addEnvironmentLoader()
 
 bool DataLoaderThread::sampleData()
 {
-    int batch_index = getSharedData()->getNextBatchIndex();
+#if GALCON
+    if (config::learner_paired_simultaneous_ticks &&
+        config::env_galcon_simultaneous_moves &&
+        config::nn_type_name == "alphazero") {
+        int batch_index = getSharedData()->getNextBatchIndex(2);
+        if (batch_index >= config::learner_batch_size) { return false; }
+        if (batch_index + 1 < config::learner_batch_size) {
+            setAlphaZeroTrainingDataPair(batch_index, batch_index + 1);
+        } else {
+            setAlphaZeroTrainingData(batch_index);
+        }
+        return true;
+    }
+#endif
+    int batch_index = getSharedData()->getNextBatchIndex(1);
     if (batch_index >= config::learner_batch_size) { return false; }
 
     if (config::nn_type_name == "alphazero") {
@@ -189,62 +206,11 @@ bool DataLoaderThread::sampleData()
     return true;
 }
 
-void DataLoaderThread::setAlphaZeroTrainingData(int batch_index)
+void DataLoaderThread::writeAlphaZeroPolicy(int batch_index, const EnvironmentLoader& env_loader, int pos, Rotation rotation)
 {
-    // random pickup one position
-    std::pair<int, int> p = getSharedData()->replay_buffer_.sampleEnvAndPos();
-    int env_id = p.first, pos = p.second;
-
-    // AlphaZero training data
-    const EnvironmentLoader& env_loader = getSharedData()->replay_buffer_.env_loaders_[env_id];
-    Rotation rotation = static_cast<Rotation>(Random::randInt() % static_cast<int>(Rotation::kRotateSize));
-    float loss_scale = getSharedData()->replay_buffer_.getLossScale(p);
     auto data_ptr = getSharedData()->getDataPtr();
-    std::vector<float> features;
 #if GALCON
     const bool use_ms = config::env_galcon_enable_multiselect && data_ptr->ms_cand_tgt_ != nullptr;
-    const bool with_aux = (data_ptr->aux_own_ != nullptr && data_ptr->aux_prod_share_ != nullptr);
-    if (use_ms) {
-        std::vector<int8_t> aux_own;
-        std::vector<float> aux_prod_share;
-        uint64_t legal_planets = 0ULL;
-        uint64_t legal_fleets = 0ULL;
-        std::vector<int32_t> fleet_targets;
-        env_loader.getFeaturesAndMultiselectLegalMasks(
-            pos, rotation, features, aux_own, aux_prod_share, with_aux,
-            legal_planets, legal_fleets, fleet_targets);
-        if (with_aux) {
-            std::copy(aux_own.begin(), aux_own.end(), data_ptr->aux_own_ + aux_own.size() * static_cast<size_t>(batch_index));
-            std::copy(aux_prod_share.begin(), aux_prod_share.end(), data_ptr->aux_prod_share_ + aux_prod_share.size() * static_cast<size_t>(batch_index));
-        }
-        data_ptr->ms_legal_pmask_[batch_index] = legal_planets;
-        data_ptr->ms_legal_fmask_[batch_index] = legal_fleets;
-        const int f_side = env::galcon::GalconEnv::computeMaxFleetsPerSide();
-        int32_t* ft_dst = data_ptr->ms_fleet_tgt_ + static_cast<size_t>(batch_index) * static_cast<size_t>(f_side);
-        std::fill_n(ft_dst, f_side, -1);
-        const int n_copy = std::min(f_side, static_cast<int>(fleet_targets.size()));
-        for (int s = 0; s < n_copy; ++s) { ft_dst[s] = fleet_targets[static_cast<size_t>(s)]; }
-    } else if (with_aux) {
-        std::vector<int8_t> aux_own;
-        std::vector<float> aux_prod_share;
-        env_loader.getFeaturesAndAuxTargets(pos, rotation, features, aux_own, aux_prod_share);
-        std::copy(aux_own.begin(), aux_own.end(), data_ptr->aux_own_ + aux_own.size() * static_cast<size_t>(batch_index));
-        std::copy(aux_prod_share.begin(), aux_prod_share.end(), data_ptr->aux_prod_share_ + aux_prod_share.size() * static_cast<size_t>(batch_index));
-    } else {
-        features = env_loader.getFeatures(pos, rotation);
-    }
-#else
-    features = env_loader.getFeatures(pos, rotation);
-#endif
-    std::vector<float> value = env_loader.getValue(pos);
-
-    data_ptr->loss_scale_[batch_index] = loss_scale;
-    data_ptr->sampled_index_[2 * batch_index] = p.first;
-    data_ptr->sampled_index_[2 * batch_index + 1] = p.second;
-    std::copy(features.begin(), features.end(), data_ptr->features_ + features.size() * batch_index);
-    std::copy(value.begin(), value.end(), data_ptr->value_ + value.size() * batch_index);
-
-#if GALCON
     if (use_ms) {
         const int max_planets = env::galcon::GalconEnv::computeMaxPlanets();
         const int pol_size = env_loader.getPairPolicySize(); // 1 + max_planets
@@ -354,7 +320,7 @@ void DataLoaderThread::setAlphaZeroTrainingData(int batch_index)
 
         if (static_cast<int>(active_pairs.size()) > max_pairs) {
             std::partial_sort(active_pairs.begin(), active_pairs.begin() + max_pairs, active_pairs.end(),
-                              [](const ActivePair& a, const ActivePair& b) { return a.marginal > b.marginal; });
+                              [](const auto& a, const auto& b) { return a.marginal > b.marginal; });
             active_pairs.resize(static_cast<size_t>(max_pairs));
         }
 
@@ -373,6 +339,155 @@ void DataLoaderThread::setAlphaZeroTrainingData(int batch_index)
 
     std::vector<float> policy = env_loader.getPolicy(pos, rotation);
     std::copy(policy.begin(), policy.end(), data_ptr->policy_ + policy.size() * batch_index);
+}
+
+void DataLoaderThread::setAlphaZeroTrainingDataPair(int batch_index_a, int batch_index_b)
+{
+#if GALCON
+    std::pair<int, int> p = getSharedData()->replay_buffer_.sampleEnvAndPos();
+    const int env_id = p.first;
+    const int pos = p.second;
+    const EnvironmentLoader& env_loader = getSharedData()->replay_buffer_.env_loaders_[env_id];
+    const auto range = (static_cast<size_t>(env_id) < getSharedData()->replay_buffer_.data_ranges_.size())
+                           ? getSharedData()->replay_buffer_.data_ranges_[env_id]
+                           : env_loader.getDataRange();
+    const auto& action_pairs = env_loader.getActionPairs();
+    const int pos_a = (pos / 2) * 2;
+    const int pos_b = pos_a + 1;
+    if (pos_a < range.first || pos_b > range.second || pos_b >= static_cast<int>(action_pairs.size()) ||
+        action_pairs[pos_a].first.getPlayer() != env::Player::kPlayer1 ||
+        action_pairs[pos_b].first.getPlayer() != env::Player::kPlayer2) {
+        setAlphaZeroTrainingData(batch_index_a);
+        setAlphaZeroTrainingData(batch_index_b);
+        return;
+    }
+
+    const Rotation rotation = static_cast<Rotation>(Random::randInt() % static_cast<int>(Rotation::kRotateSize));
+    const float loss_scale_a = getSharedData()->replay_buffer_.getLossScale({env_id, pos_a});
+    const float loss_scale_b = getSharedData()->replay_buffer_.getLossScale({env_id, pos_b});
+    auto data_ptr = getSharedData()->getDataPtr();
+
+    const bool use_ms = config::env_galcon_enable_multiselect && data_ptr->ms_cand_tgt_ != nullptr;
+    const bool with_aux = (data_ptr->aux_own_ != nullptr && data_ptr->aux_prod_share_ != nullptr);
+    std::vector<float> features_a, features_b;
+    if (use_ms) {
+        std::vector<int8_t> aux_own_a, aux_own_b;
+        std::vector<float> aux_prod_a, aux_prod_b;
+        uint64_t lp_a = 0ULL, lf_a = 0ULL, lp_b = 0ULL, lf_b = 0ULL;
+        std::vector<int32_t> ft_a, ft_b;
+        env_loader.getPairedFeaturesAndMultiselectLegalMasks(
+            pos_a, pos_b, rotation,
+            features_a, aux_own_a, aux_prod_a, lp_a, lf_a, ft_a,
+            features_b, aux_own_b, aux_prod_b, lp_b, lf_b, ft_b,
+            with_aux);
+        if (with_aux) {
+            std::copy(aux_own_a.begin(), aux_own_a.end(), data_ptr->aux_own_ + aux_own_a.size() * static_cast<size_t>(batch_index_a));
+            std::copy(aux_prod_a.begin(), aux_prod_a.end(), data_ptr->aux_prod_share_ + aux_prod_a.size() * static_cast<size_t>(batch_index_a));
+            std::copy(aux_own_b.begin(), aux_own_b.end(), data_ptr->aux_own_ + aux_own_b.size() * static_cast<size_t>(batch_index_b));
+            std::copy(aux_prod_b.begin(), aux_prod_b.end(), data_ptr->aux_prod_share_ + aux_prod_b.size() * static_cast<size_t>(batch_index_b));
+        }
+        data_ptr->ms_legal_pmask_[batch_index_a] = lp_a;
+        data_ptr->ms_legal_fmask_[batch_index_a] = lf_a;
+        data_ptr->ms_legal_pmask_[batch_index_b] = lp_b;
+        data_ptr->ms_legal_fmask_[batch_index_b] = lf_b;
+        const int f_side = env::galcon::GalconEnv::computeMaxFleetsPerSide();
+        int32_t* ft_dst_a = data_ptr->ms_fleet_tgt_ + static_cast<size_t>(batch_index_a) * static_cast<size_t>(f_side);
+        std::fill_n(ft_dst_a, f_side, -1);
+        for (int s = 0; s < std::min(f_side, static_cast<int>(ft_a.size())); ++s) { ft_dst_a[s] = ft_a[static_cast<size_t>(s)]; }
+        int32_t* ft_dst_b = data_ptr->ms_fleet_tgt_ + static_cast<size_t>(batch_index_b) * static_cast<size_t>(f_side);
+        std::fill_n(ft_dst_b, f_side, -1);
+        for (int s = 0; s < std::min(f_side, static_cast<int>(ft_b.size())); ++s) { ft_dst_b[s] = ft_b[static_cast<size_t>(s)]; }
+    } else if (with_aux) {
+        std::vector<int8_t> aux_own_a, aux_own_b;
+        std::vector<float> aux_prod_a, aux_prod_b;
+        env_loader.getFeaturesAndAuxTargets(pos_a, rotation, features_a, aux_own_a, aux_prod_a);
+        env_loader.getFeaturesAndAuxTargets(pos_b, rotation, features_b, aux_own_b, aux_prod_b);
+        std::copy(aux_own_a.begin(), aux_own_a.end(), data_ptr->aux_own_ + aux_own_a.size() * static_cast<size_t>(batch_index_a));
+        std::copy(aux_prod_a.begin(), aux_prod_a.end(), data_ptr->aux_prod_share_ + aux_prod_a.size() * static_cast<size_t>(batch_index_a));
+        std::copy(aux_own_b.begin(), aux_own_b.end(), data_ptr->aux_own_ + aux_own_b.size() * static_cast<size_t>(batch_index_b));
+        std::copy(aux_prod_b.begin(), aux_prod_b.end(), data_ptr->aux_prod_share_ + aux_prod_b.size() * static_cast<size_t>(batch_index_b));
+    } else {
+        features_a = env_loader.getFeatures(pos_a, rotation);
+        features_b = env_loader.getFeatures(pos_b, rotation);
+    }
+
+    const std::vector<float> value_a = env_loader.getValue(pos_a);
+    const std::vector<float> value_b = env_loader.getValue(pos_b);
+
+    data_ptr->loss_scale_[batch_index_a] = loss_scale_a;
+    data_ptr->sampled_index_[2 * batch_index_a] = env_id;
+    data_ptr->sampled_index_[2 * batch_index_a + 1] = pos_a;
+    std::copy(features_a.begin(), features_a.end(), data_ptr->features_ + features_a.size() * static_cast<size_t>(batch_index_a));
+    std::copy(value_a.begin(), value_a.end(), data_ptr->value_ + value_a.size() * static_cast<size_t>(batch_index_a));
+    writeAlphaZeroPolicy(batch_index_a, env_loader, pos_a, rotation);
+
+    data_ptr->loss_scale_[batch_index_b] = loss_scale_b;
+    data_ptr->sampled_index_[2 * batch_index_b] = env_id;
+    data_ptr->sampled_index_[2 * batch_index_b + 1] = pos_b;
+    std::copy(features_b.begin(), features_b.end(), data_ptr->features_ + features_b.size() * static_cast<size_t>(batch_index_b));
+    std::copy(value_b.begin(), value_b.end(), data_ptr->value_ + value_b.size() * static_cast<size_t>(batch_index_b));
+    writeAlphaZeroPolicy(batch_index_b, env_loader, pos_b, rotation);
+#else
+    setAlphaZeroTrainingData(batch_index_a);
+    setAlphaZeroTrainingData(batch_index_b);
+#endif
+}
+
+void DataLoaderThread::setAlphaZeroTrainingData(int batch_index)
+{
+    // random pickup one position
+    std::pair<int, int> p = getSharedData()->replay_buffer_.sampleEnvAndPos();
+    int env_id = p.first, pos = p.second;
+
+    // AlphaZero training data
+    const EnvironmentLoader& env_loader = getSharedData()->replay_buffer_.env_loaders_[env_id];
+    Rotation rotation = static_cast<Rotation>(Random::randInt() % static_cast<int>(Rotation::kRotateSize));
+    float loss_scale = getSharedData()->replay_buffer_.getLossScale(p);
+    auto data_ptr = getSharedData()->getDataPtr();
+    std::vector<float> features;
+#if GALCON
+    const bool use_ms = config::env_galcon_enable_multiselect && data_ptr->ms_cand_tgt_ != nullptr;
+    const bool with_aux = (data_ptr->aux_own_ != nullptr && data_ptr->aux_prod_share_ != nullptr);
+    if (use_ms) {
+        std::vector<int8_t> aux_own;
+        std::vector<float> aux_prod_share;
+        uint64_t legal_planets = 0ULL;
+        uint64_t legal_fleets = 0ULL;
+        std::vector<int32_t> fleet_targets;
+        env_loader.getFeaturesAndMultiselectLegalMasks(
+            pos, rotation, features, aux_own, aux_prod_share, with_aux,
+            legal_planets, legal_fleets, fleet_targets);
+        if (with_aux) {
+            std::copy(aux_own.begin(), aux_own.end(), data_ptr->aux_own_ + aux_own.size() * static_cast<size_t>(batch_index));
+            std::copy(aux_prod_share.begin(), aux_prod_share.end(), data_ptr->aux_prod_share_ + aux_prod_share.size() * static_cast<size_t>(batch_index));
+        }
+        data_ptr->ms_legal_pmask_[batch_index] = legal_planets;
+        data_ptr->ms_legal_fmask_[batch_index] = legal_fleets;
+        const int f_side = env::galcon::GalconEnv::computeMaxFleetsPerSide();
+        int32_t* ft_dst = data_ptr->ms_fleet_tgt_ + static_cast<size_t>(batch_index) * static_cast<size_t>(f_side);
+        std::fill_n(ft_dst, f_side, -1);
+        const int n_copy = std::min(f_side, static_cast<int>(fleet_targets.size()));
+        for (int s = 0; s < n_copy; ++s) { ft_dst[s] = fleet_targets[static_cast<size_t>(s)]; }
+    } else if (with_aux) {
+        std::vector<int8_t> aux_own;
+        std::vector<float> aux_prod_share;
+        env_loader.getFeaturesAndAuxTargets(pos, rotation, features, aux_own, aux_prod_share);
+        std::copy(aux_own.begin(), aux_own.end(), data_ptr->aux_own_ + aux_own.size() * static_cast<size_t>(batch_index));
+        std::copy(aux_prod_share.begin(), aux_prod_share.end(), data_ptr->aux_prod_share_ + aux_prod_share.size() * static_cast<size_t>(batch_index));
+    } else {
+        features = env_loader.getFeatures(pos, rotation);
+    }
+#else
+    features = env_loader.getFeatures(pos, rotation);
+#endif
+    std::vector<float> value = env_loader.getValue(pos);
+
+    data_ptr->loss_scale_[batch_index] = loss_scale;
+    data_ptr->sampled_index_[2 * batch_index] = p.first;
+    data_ptr->sampled_index_[2 * batch_index + 1] = p.second;
+    std::copy(features.begin(), features.end(), data_ptr->features_ + features.size() * batch_index);
+    std::copy(value.begin(), value.end(), data_ptr->value_ + value.size() * batch_index);
+    writeAlphaZeroPolicy(batch_index, env_loader, pos, rotation);
 }
 
 void DataLoaderThread::setMuZeroTrainingData(int batch_index)

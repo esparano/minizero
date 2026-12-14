@@ -3326,6 +3326,239 @@ def test_katago_aux_heads_jit_and_dataloader():
         assert net_aux.planet_in[0].weight.grad is not None and torch.isfinite(net_aux.planet_in[0].weight.grad).all()
 
 
+def test_paired_simultaneous_tick_sampling():
+    """Verify learner_paired_simultaneous_ticks=true emits exact (P1, P2) tick pairs with 50/50 win/loss balance."""
+    import minizero.learner.train as train_mod
+
+    cfg_src = MINIZERO_ROOT / "cfg" / "galcon_20p_v6_pcr_deep.cfg"
+    assert cfg_src.is_file()
+    with tempfile.TemporaryDirectory(prefix="mz_galcon_paired_") as td:
+        td_p = Path(td)
+        cfg_paired = td_p / "paired_20p_v6.cfg"
+        cfg_txt = (
+            cfg_src.read_text(encoding="utf-8")
+            .replace("learner_batch_size=256", "learner_batch_size=16")
+            .replace("learner_num_thread=10", "learner_num_thread=2")
+            + "\nlearner_paired_simultaneous_ticks=true\n"
+        )
+        cfg_paired.write_text(cfg_txt, encoding="utf-8")
+
+        # Default config must be false
+        assert mz_py.load_config_file(str(cfg_src))
+        assert mz_py.get_learner_paired_simultaneous_ticks() is False
+
+        # Paired config must be true
+        assert mz_py.load_config_file(str(cfg_paired))
+        assert mz_py.get_learner_paired_simultaneous_ticks() is True
+
+        # Generate two valid simultaneous multiselect 20p games (one P1 win, one P2 win)
+        sgf_lines = []
+        for g_idx, (seed, ret_val) in enumerate([(12345, 1.0), (54321, -1.0)]):
+            env = mz_py.Environment()
+            env.reset_seed(seed)
+            moves_sgf = []
+            for tick in range(40):
+                if env.is_terminal():
+                    break
+                toks = []
+                for pl_ch, pl_id in (("B", 1), ("W", 2)):
+                    env.set_turn(pl_id)
+                    legal_t = env.legal_pair_actions()
+                    tok = "PASS"
+                    if tick % 3 == 0 and len(legal_t) > 1:
+                        tgt = legal_t[1] - 1
+                        pm, fm = env.legal_multiselect_masks(tgt)
+                        if pm != 0:
+                            # pick lowest set planet bit
+                            bit = pm & -pm
+                            tok = f"MS{tgt}_50_{bit:x}_0"
+                    toks.append(tok)
+                    moves_sgf.append(f";{pl_ch}[{tok}]P[{tok}:1.0]")
+                assert env.step_simultaneous([toks[0]], [toks[1]])
+            sgf_lines.append(
+                f"(;GM[galcon_entity_20p_p64_f50_ms]RE[{ret_val:.6f}]OBS[]SD[{seed}]SZ[22]{''.join(moves_sgf)})\n"
+            )
+
+        sgf_dir = td_p / "sgf"
+        sgf_dir.mkdir()
+        (sgf_dir / "1.sgf").write_text("".join(sgf_lines), encoding="utf-8")
+
+        old_py = getattr(train_mod, "py", None)
+        train_mod.py = mz_py
+        try:
+            dl = train_mod.MinizeroDadaLoader(str(cfg_paired))
+            assert dl.use_multiselect
+            assert dl.use_aux_heads
+            dl.load_data(str(td_p), 1, 1)
+            batches = list(dl.iter_batches(4, device=torch.device("cpu"), prefetch=True))
+            dl.close()
+        finally:
+            if old_py is not None:
+                train_mod.py = old_py
+
+        assert len(batches) == 4
+        for batch in batches:
+            features, _, _, value, _, loss_scale, sampled_idx, _, _, aux_batch, ms_batch = batch
+            assert ms_batch is not None
+            assert aux_batch is not None
+            aux_own, aux_prod = aux_batch
+            sidx = sampled_idx.reshape(16, 2)
+            v = value.reshape(16)
+            # Check every adjacent pair (2k, 2k+1) is (env_id, 2t) and (env_id, 2t+1)
+            for k in range(8):
+                ia, ib = 2 * k, 2 * k + 1
+                assert int(sidx[ia, 0]) == int(sidx[ib, 0])
+                assert int(sidx[ia, 1]) % 2 == 0
+                assert int(sidx[ib, 1]) == int(sidx[ia, 1]) + 1
+                # Same P1-perspective value target => opposite own-perspective targets (+|z| vs -|z|)
+                assert math.isclose(float(v[ia]), float(v[ib]), abs_tol=1e-6)
+                # Aux ownership swaps 0 <-> 1, preserves 2 and -1
+                oa = aux_own[ia]
+                ob = aux_own[ib]
+                swapped = torch.where(oa == 0, torch.ones_like(oa), torch.where(oa == 1, torch.zeros_like(oa), oa))
+                assert torch.equal(swapped, ob)
+                # Aux production share sums to 1.0 across B and W
+                np.testing.assert_allclose(
+                    (aux_prod[ia] + aux_prod[ib]).numpy(), np.ones(3, dtype=np.float32), atol=1e-5
+                )
+            # Own-perspective targets across the entire batch sum to exactly 0.0 (exact 50/50 wins/losses)
+            turn_signs = torch.tensor([1.0 if i % 2 == 0 else -1.0 for i in range(16)])
+            own_v = v * turn_signs
+            assert abs(float(own_v.sum())) < 1e-5
+
+
+def test_adamw_param_groups_exclude_norms_biases_and_dist_slopes():
+    """Verify AdamW weight decay applies only to 2D+ weight matrices (not LayerNorm, biases, or dist_slope)
+    and seamlessly migrates legacy 1-group .pkl optimizer snapshots without losing Adam moments."""
+    from minizero.learner.train import _build_optimizer_param_groups, _load_optimizer_state_compat
+    from minizero.network.py.create_network import create_network
+
+    torch.manual_seed(0)
+    net = create_network(
+        "galcon",
+        20, 1, 1, 64, 1, 1, 0,
+        2, 1, 64, 1, "alphazero",
+        norm_type="LN",
+        block_type="entity_transformer_fast",
+        num_send_pcts=20,
+        max_planets=64,
+        max_fleets_per_side=50,
+        use_aux_heads=True,
+        enable_multiselect=True,
+        multiselect_hidden_dim=64,
+    )
+
+    groups = _build_optimizer_param_groups(net, weight_decay=0.01)
+    assert len(groups) == 2
+    assert math.isclose(groups[0]["weight_decay"], 0.01)
+    assert math.isclose(groups[1]["weight_decay"], 0.0)
+
+    decay_ids = {id(p) for p in groups[0]["params"]}
+    no_decay_ids = {id(p) for p in groups[1]["params"]}
+    all_trainable = [p for p in net.parameters() if p.requires_grad]
+    assert len(decay_ids & no_decay_ids) == 0
+    assert len(decay_ids | no_decay_ids) == len(all_trainable)
+
+    named = dict(net.named_parameters())
+    # Must be in no_decay: LayerNorm weights, biases, 1D params, and 5D dist_slope params
+    for k in (
+        "fast_trunk.pp_dist_slope",
+        "fast_trunk.pf_dist_slope",
+        "fast_trunk.fp_dist_slope",
+        "fast_trunk.layers.0.norm_p_self.weight",
+        "fast_trunk.layers.0.norm_p_self.bias",
+        "final_norm_p.weight",
+        "val_norm.weight",
+        "val_fc1.bias",
+        "ms_sel_head.fleet_bias",
+    ):
+        assert k in named, f"Missing expected parameter {k}"
+        assert id(named[k]) in no_decay_ids, f"{k} should be excluded from weight decay"
+
+    # Must be in decay: 2D weight matrices
+    for k in (
+        "val_fc1.weight",
+        "val_fc2.weight",
+        "fast_trunk.layers.0.ffn_p.fc1.weight",
+        "ms_pct_head.out_fc.weight",
+    ):
+        assert k in named, f"Missing expected parameter {k}"
+        assert id(named[k]) in decay_ids, f"{k} should receive weight decay"
+
+    # Zero-gradient AdamW step decays 2D matrices only, leaving norms/biases/dist_slope exact
+    opt = torch.optim.AdamW(groups, lr=1e-2)
+    before_slope = named["fast_trunk.pp_dist_slope"].detach().clone()
+    before_ln = named["final_norm_p.weight"].detach().clone()
+    before_val = named["val_fc1.weight"].detach().clone()
+    for p in all_trainable:
+        p.grad = torch.zeros_like(p)
+    opt.step()
+    assert torch.equal(named["fast_trunk.pp_dist_slope"], before_slope)
+    assert torch.equal(named["final_norm_p.weight"], before_ln)
+    assert float(named["val_fc1.weight"].detach().norm()) < float(before_val.norm())
+
+    # Legacy 1-group AdamW snapshot migrates cleanly into 2-group AdamW preserving Adam moments
+    legacy_opt = torch.optim.AdamW(all_trainable, lr=3e-4, weight_decay=1e-4)
+    for i, p in enumerate(all_trainable):
+        p.grad = torch.full_like(p, 0.01 * ((i % 5) + 1))
+    legacy_opt.step()
+    legacy_state = legacy_opt.state_dict()
+    assert len(legacy_state["param_groups"]) == 1
+
+    new_groups = _build_optimizer_param_groups(net, weight_decay=0.01)
+    new_opt = torch.optim.AdamW(new_groups, lr=3e-4)
+    migrated = _load_optimizer_state_compat(new_opt, net, legacy_state)
+    assert migrated is True
+    assert len(new_opt.param_groups) == 2
+    assert math.isclose(new_opt.param_groups[0]["weight_decay"], 0.01)
+    assert math.isclose(new_opt.param_groups[1]["weight_decay"], 0.0)
+    # Every parameter kept its exact exp_avg / exp_avg_sq from legacy_opt
+    for p in all_trainable:
+        assert torch.equal(new_opt.state[p]["exp_avg"], legacy_opt.state[p]["exp_avg"])
+        assert torch.equal(new_opt.state[p]["exp_avg_sq"], legacy_opt.state[p]["exp_avg_sq"])
+
+
+def test_expanding_replay_buffer_window():
+    """Verify expanding replay window formula W(t) = clamp(round(offset + rate * t), W_min, W_max)
+    and dynamic zero_replay_buffer expansion via load_config_string."""
+    # Disabled by default (zero_replay_buffer_max=0) -> constant zero_replay_buffer
+    assert mz_py.load_config_string(
+        "zero_replay_buffer=60:zero_replay_buffer_max=0:zero_replay_buffer_growth_rate=0.25:zero_replay_buffer_offset=20.0"
+    )
+    for t in (1, 40, 200, 600, 1500):
+        assert mz_py.get_effective_replay_buffer(t) == 60
+
+    # Enabled: W(t) = clamp(round(20 + 0.25 * t), 40, 200)
+    assert mz_py.load_config_string(
+        "zero_replay_buffer=40:zero_replay_buffer_max=200:zero_replay_buffer_growth_rate=0.25:zero_replay_buffer_offset=20.0"
+    )
+    expected = {
+        1: 40,
+        40: 40,
+        80: 40,
+        84: 41,
+        200: 70,
+        400: 120,
+        460: 135,
+        600: 170,
+        720: 200,
+        1500: 200,
+    }
+    for t, w in expected.items():
+        assert mz_py.get_effective_replay_buffer(t) == w, f"iter={t}: expected {w}, got {mz_py.get_effective_replay_buffer(t)}"
+    # Monotonic non-decreasing and start_iter = max(1, t - W(t) + 1) never moves backward
+    prev_start = 1
+    for t in range(1, 1000):
+        w = mz_py.get_effective_replay_buffer(t)
+        assert 40 <= w <= 200
+        start = max(1, t - w + 1)
+        assert start >= prev_start
+        prev_start = start
+
+
+
+
+
 
 
 

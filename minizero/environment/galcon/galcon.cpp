@@ -3914,6 +3914,163 @@ void GalconEnvLoader::getFeaturesAndMultiselectLegalMasks(
     }
 }
 
+void GalconEnvLoader::getPairedFeaturesAndMultiselectLegalMasks(
+    const int pos_a,
+    const int pos_b,
+    utils::Rotation rotation,
+    std::vector<float>& out_features_a,
+    std::vector<int8_t>& out_aux_own_a,
+    std::vector<float>& out_aux_prod_share_a,
+    uint64_t& out_legal_planets_a,
+    uint64_t& out_legal_fleets_a,
+    std::vector<int32_t>& out_fleet_targets_a,
+    std::vector<float>& out_features_b,
+    std::vector<int8_t>& out_aux_own_b,
+    std::vector<float>& out_aux_prod_share_b,
+    uint64_t& out_legal_planets_b,
+    uint64_t& out_legal_fleets_b,
+    std::vector<int32_t>& out_fleet_targets_b,
+    bool with_aux) const
+{
+    static constexpr int kAuxHorizons = 3;
+    const int max_planets = GalconEnv::computeMaxPlanets();
+    const int max_fleets = GalconEnv::computeMaxFleetsPerSide();
+    if (with_aux) {
+        out_aux_own_a.assign(static_cast<size_t>(max_planets) * static_cast<size_t>(kAuxHorizons), static_cast<int8_t>(-1));
+        out_aux_prod_share_a.assign(static_cast<size_t>(kAuxHorizons), 0.5f);
+        out_aux_own_b.assign(static_cast<size_t>(max_planets) * static_cast<size_t>(kAuxHorizons), static_cast<int8_t>(-1));
+        out_aux_prod_share_b.assign(static_cast<size_t>(kAuxHorizons), 0.5f);
+    }
+    out_legal_planets_a = 0ULL;
+    out_legal_fleets_a = 0ULL;
+    out_fleet_targets_a.assign(static_cast<size_t>(max_fleets), -1);
+    out_legal_planets_b = 0ULL;
+    out_legal_fleets_b = 0ULL;
+    out_fleet_targets_b.assign(static_cast<size_t>(max_fleets), -1);
+
+    auto extract_legal_masks = [max_planets, max_fleets](
+                                   const SimState* st0,
+                                   int32_t cur_player,
+                                   uint64_t& out_lp,
+                                   uint64_t& out_lf,
+                                   std::vector<int32_t>& out_ft) {
+        if (!st0) { return; }
+        SimStateView view;
+        sim_get_state_view(st0, &view);
+        const int32_t np = std::min(view.n_planets, std::min(static_cast<int32_t>(max_planets), 64));
+        const double max_ratio = (config::env_galcon_num_send_pcts > 1) ? 1.0 : static_cast<double>(config::env_galcon_send_ratio);
+        const double min_ships = static_cast<double>(config::env_galcon_min_send_ships);
+        for (int32_t i = 0; i < np; ++i) {
+            if (view.p_owner[i] != cur_player) { continue; }
+            const double ships = view.p_ships[i];
+            if (std::floor(std::min(ships, ships * max_ratio)) >= min_ships && ships > 0.0) {
+                out_lp |= (1ULL << static_cast<unsigned>(i));
+            }
+        }
+        if (config::env_galcon_enable_fleet_redirection && view.n_fleets > 0) {
+            std::vector<int32_t> fl_id(view.n_fleets), fl_owner(view.n_fleets), fl_src(view.n_fleets),
+                fl_tgt(view.n_fleets), fl_us(view.n_fleets), fl_uc(view.n_fleets);
+            std::vector<double> fl_ships(view.n_fleets), fl_cx(view.n_fleets), fl_cy(view.n_fleets), fl_rad(view.n_fleets);
+            sim_read_fleets(st0, fl_id.data(), fl_owner.data(), fl_src.data(), fl_tgt.data(),
+                            fl_us.data(), fl_uc.data(), fl_ships.data(), fl_cx.data(), fl_cy.data(), fl_rad.data());
+            struct FlItem { double ships; int32_t id; int32_t tgt; };
+            std::vector<FlItem> fr;
+            for (int32_t f = 0; f < view.n_fleets; ++f) {
+                if (fl_owner[f] == cur_player) { fr.push_back({fl_ships[f], fl_id[f], fl_tgt[f]}); }
+            }
+            std::sort(fr.begin(), fr.end(), [](const FlItem& a, const FlItem& b) {
+                if (a.ships != b.ships) { return a.ships > b.ships; }
+                return a.id < b.id;
+            });
+            const int32_t n_slots = std::min(static_cast<int32_t>(fr.size()), std::min(static_cast<int32_t>(max_fleets), 64));
+            for (int32_t s = 0; s < n_slots; ++s) {
+                out_lf |= (1ULL << static_cast<unsigned>(s));
+                out_ft[static_cast<size_t>(s)] = fr[static_cast<size_t>(s)].tgt;
+            }
+        }
+    };
+
+    GalconEnv env;
+    env.reset(getMapSeed());
+    const int total_actions = static_cast<int>(action_pairs_.size());
+    const int limit_a = std::min(pos_a, total_actions);
+    const int limit_b = std::min(pos_b, total_actions);
+    int idx = 0;
+    for (; idx < limit_a; ++idx) {
+        const bool ok = env.actFastReplay(action_pairs_[idx].first);
+        assert(ok);
+        (void)ok;
+    }
+    out_features_a = env.getFeatures(rotation);
+    const int32_t cur_player_a = (env.getTurn() == Player::kPlayer1) ? 1 : 2;
+    extract_legal_masks(env.getSimState(), cur_player_a, out_legal_planets_a, out_legal_fleets_a, out_fleet_targets_a);
+
+    for (; idx < limit_b; ++idx) {
+        const bool ok = env.actFastReplay(action_pairs_[idx].first);
+        assert(ok);
+        (void)ok;
+    }
+    out_features_b = env.getFeatures(rotation);
+    const int32_t cur_player_b = (env.getTurn() == Player::kPlayer1) ? 1 : 2;
+    extract_legal_masks(env.getSimState(), cur_player_b, out_legal_planets_b, out_legal_fleets_b, out_fleet_targets_b);
+
+    if (!with_aux) { return; }
+
+    const int32_t opp_player_a = 3 - cur_player_a;
+    const int32_t opp_player_b = 3 - cur_player_b;
+    const int start_step = env.getStepCount();
+    const double dt = std::max(1e-3, static_cast<double>(config::env_galcon_tick_seconds));
+    const int horizon_ticks[kAuxHorizons] = {
+        std::max(1, static_cast<int>(std::lround(3.0 / dt))),
+        std::max(1, static_cast<int>(std::lround(7.0 / dt))),
+        std::max(1, static_cast<int>(std::lround(12.0 / dt))),
+    };
+
+    for (int h = 0; h < kAuxHorizons; ++h) {
+        const int target_step = start_step + horizon_ticks[h];
+        while (idx < total_actions && !env.isTerminal() && env.getStepCount() < target_step) {
+            const bool ok = env.actFastReplay(action_pairs_[idx].first);
+            assert(ok);
+            (void)ok;
+            ++idx;
+        }
+        const SimState* st = env.getSimState();
+        if (!st) { continue; }
+        SimStateView view;
+        sim_get_state_view(st, &view);
+        const int np = std::min(static_cast<int>(view.n_planets), max_planets);
+        double my_prod_a = 0.0, en_prod_a = 0.0;
+        double my_prod_b = 0.0, en_prod_b = 0.0;
+        for (int p = 0; p < np; ++p) {
+            const int32_t own = view.p_owner[p];
+            const double prod = std::max(0.0, view.p_prod[p]);
+            int8_t cls_a = 2;
+            if (own == cur_player_a) {
+                cls_a = 0;
+                my_prod_a += prod;
+            } else if (own == opp_player_a) {
+                cls_a = 1;
+                en_prod_a += prod;
+            }
+            int8_t cls_b = 2;
+            if (own == cur_player_b) {
+                cls_b = 0;
+                my_prod_b += prod;
+            } else if (own == opp_player_b) {
+                cls_b = 1;
+                en_prod_b += prod;
+            }
+            const size_t off = static_cast<size_t>(p) * static_cast<size_t>(kAuxHorizons) + static_cast<size_t>(h);
+            out_aux_own_a[off] = cls_a;
+            out_aux_own_b[off] = cls_b;
+        }
+        const double total_a = my_prod_a + en_prod_a;
+        const double total_b = my_prod_b + en_prod_b;
+        out_aux_prod_share_a[static_cast<size_t>(h)] = (total_a > 1e-6) ? static_cast<float>(my_prod_a / total_a) : 0.5f;
+        out_aux_prod_share_b[static_cast<size_t>(h)] = (total_b > 1e-6) ? static_cast<float>(my_prod_b / total_b) : 0.5f;
+    }
+}
+
 int GalconEnvLoader::getPolicySize() const
 {
     if (GalconEnv::isEntityObsMode() && config::env_galcon_enable_multiselect) {

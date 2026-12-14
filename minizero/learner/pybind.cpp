@@ -113,7 +113,12 @@ PYBIND11_MODULE(minizero_py, m)
     m.def("get_pcr_fast_sampled_action_size", []() { return config::actor_pcr_fast_sampled_action_size; });
     m.def("get_pcr_fast_gumbel_sample_size", []() { return config::actor_pcr_fast_gumbel_sample_size; });
     m.def("get_zero_replay_buffer", []() { return config::zero_replay_buffer; });
+    m.def("get_zero_replay_buffer_max", []() { return config::zero_replay_buffer_max; });
+    m.def("get_zero_replay_buffer_growth_rate", []() { return config::zero_replay_buffer_growth_rate; });
+    m.def("get_zero_replay_buffer_offset", []() { return config::zero_replay_buffer_offset; });
+    m.def("get_effective_replay_buffer", [](int iteration) { return config::getEffectiveReplayBuffer(iteration); });
     m.def("use_per", []() { return config::learner_use_per; });
+    m.def("get_learner_paired_simultaneous_ticks", []() { return config::learner_paired_simultaneous_ticks; });
     m.def("get_training_step", []() { return config::learner_training_step; });
     m.def("get_training_display_step", []() { return config::learner_training_display_step; });
     m.def("get_batch_size", []() { return config::learner_batch_size; });

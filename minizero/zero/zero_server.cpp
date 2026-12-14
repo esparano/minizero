@@ -428,10 +428,11 @@ void ZeroServer::startOptimization(int iteration)
 {
     shared_data_.logger_.addTrainingLog("[Optimization] Start.");
 
+    const int effective_rb = config::getEffectiveReplayBuffer(iteration);
     pending_op_conf_str_ = getUpdatedConfig(iteration);
     pending_op_command_ = "train ";
     pending_op_command_ += "weight_iter_" + std::to_string(shared_data_.getModelIetration()) + ".pkl";
-    pending_op_command_ += " " + std::to_string(std::max(1, iteration - config::zero_replay_buffer + 1));
+    pending_op_command_ += " " + std::to_string(std::max(1, iteration - effective_rb + 1));
     pending_op_command_ += " " + std::to_string(iteration);
 
     op_in_flight_ = true;
@@ -494,6 +495,9 @@ std::string ZeroServer::getUpdatedConfig()
 std::string ZeroServer::getUpdatedConfig(int iteration)
 {
     std::string job_command = "zero_current_iteration=" + std::to_string(iteration) + ":";
+    if (config::zero_replay_buffer_max > config::zero_replay_buffer) {
+        job_command += "zero_replay_buffer=" + std::to_string(config::getEffectiveReplayBuffer(iteration)) + ":";
+    }
     if (config::learner_use_per && config::learner_per_beta_anneal) {
         float per_beta = std::min(config::learner_per_init_beta + (iteration * 1.0f / config::zero_end_iteration) * (1.0f - config::learner_per_init_beta), 1.0f);
         job_command += "learner_per_init_beta=" + std::to_string(per_beta) + ":";

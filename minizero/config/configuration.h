@@ -67,6 +67,10 @@ extern int zero_start_iteration;
 extern int zero_end_iteration;
 extern int zero_current_iteration;
 extern int zero_replay_buffer;
+extern int zero_replay_buffer_max;
+extern float zero_replay_buffer_growth_rate;
+extern float zero_replay_buffer_offset;
+int getEffectiveReplayBuffer(int iteration);
 extern float zero_disable_resign_ratio;
 extern int zero_actor_intermediate_sequence_length;
 extern std::string zero_actor_ignored_command;
@@ -76,6 +80,7 @@ extern int zero_display_latest_games;
 
 // learner parameters
 extern bool learner_use_per;
+extern bool learner_paired_simultaneous_ticks;
 extern float learner_per_alpha;
 extern float learner_per_init_beta;
 extern bool learner_per_beta_anneal;
