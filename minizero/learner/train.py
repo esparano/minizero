@@ -1,7 +1,9 @@
 #!/usr/bin/env python
 
 import contextlib
+import copy
 import json
+import math
 import os
 import platform
 import sys
@@ -698,6 +700,32 @@ def _load_optimizer_state_compat(optimizer, network, opt_state):
     return False
 
 
+_EMA_MAX_DECAY = 1.0 - 1e-6
+
+
+def _sanitize_ema_decay(decay):
+    d = float(decay)
+    if not math.isfinite(d) or d <= 0.0:
+        return 0.0
+    return min(d, _EMA_MAX_DECAY)
+
+
+def _unwrap_network(network):
+    while True:
+        if isinstance(network, nn.DataParallel):
+            network = network.module
+        elif hasattr(network, "_orig_mod"):
+            network = network._orig_mod
+        else:
+            return network
+
+
+def _save_torchscript_atomic(module, pt_path, pid):
+    pt_tmp = f"{pt_path}.tmp.{pid}"
+    torch.jit.script(module).save(pt_tmp)
+    os.replace(pt_tmp, pt_path)
+
+
 class Model:
     def __init__(self):
         self.training_step = 0
@@ -715,9 +743,100 @@ class Model:
         self.nan_guard_consec = 0
         self.nan_guard_disable_bf16 = False
         self.nan_guard_disable_compile = False
+        self.ema_network = None
+        self.ema_updates = 0
+        self.ema_decay = 0.0
+        self.ema_use_warmup = True
+        self.ema_export_as_pt = False
+
+    def _init_ema_network(self, base_net, snapshot=None, model_file=""):
+        if self.ema_decay <= 0.0:
+            self.ema_network = None
+            self.ema_updates = 0
+            return
+
+        # Always clone unwrapped FP32 base module (preserving integer buffers) before DataParallel / torch.compile
+        ema_net = copy.deepcopy(_unwrap_network(base_net)).float().to(self.device)
+        ema_net.eval()
+        ema_net.requires_grad_(False)
+        self.ema_network = ema_net
+
+        if snapshot is not None and 'ema_network' in snapshot:
+            self.ema_network.load_state_dict(snapshot['ema_network'])
+            self.ema_network.eval()
+            self.ema_network.requires_grad_(False)
+            self.ema_updates = int(snapshot.get('ema_updates', 0))
+            eprint(
+                f"[Model] Loaded EMA shadow weights from {model_file} "
+                f"(decay={self.ema_decay}, warmup={self.ema_use_warmup}, "
+                f"export_as_pt={self.ema_export_as_pt}, updates={self.ema_updates})"
+            )
+        elif model_file:
+            self.ema_updates = 0
+            eprint(
+                f"[Model] Legacy checkpoint {model_file} has no 'ema_network'; "
+                f"initialized EMA shadow weights from live network "
+                f"(decay={self.ema_decay}, warmup={self.ema_use_warmup}, "
+                f"export_as_pt={self.ema_export_as_pt}, updates=0)"
+            )
+        else:
+            self.ema_updates = 0
+            eprint(
+                f"[Model] Enabled EMA shadow weights "
+                f"(decay={self.ema_decay}, warmup={self.ema_use_warmup}, "
+                f"export_as_pt={self.ema_export_as_pt})"
+            )
+
+    def get_ema_effective_decay(self):
+        if self.ema_decay <= 0.0:
+            return 0.0
+        if self.ema_use_warmup:
+            n = float(self.ema_updates)
+            return min(self.ema_decay, (1.0 + n) / (10.0 + n))
+        return self.ema_decay
+
+    def update_ema(self):
+        if self.ema_network is None or self.ema_decay <= 0.0:
+            return
+        base_net = _unwrap_network(self.network)
+        eff_decay = self.get_ema_effective_decay()
+        one_minus_decay = 1.0 - eff_decay
+        with torch.no_grad():
+            for ema_p, live_p in zip(self.ema_network.parameters(), base_net.parameters()):
+                src = live_p.detach()
+                if ema_p.is_floating_point():
+                    if src.dtype != ema_p.dtype or src.device != ema_p.device:
+                        src = src.to(device=ema_p.device, dtype=ema_p.dtype)
+                    ema_p.mul_(eff_decay).add_(src, alpha=one_minus_decay)
+                else:
+                    ema_p.copy_(src.to(device=ema_p.device))
+            for ema_b, live_b in zip(self.ema_network.buffers(), base_net.buffers()):
+                src = live_b.detach()
+                if ema_b.is_floating_point():
+                    if src.dtype != ema_b.dtype or src.device != ema_b.device:
+                        src = src.to(device=ema_b.device, dtype=ema_b.dtype)
+                    ema_b.mul_(eff_decay).add_(src, alpha=one_minus_decay)
+                else:
+                    ema_b.copy_(src.to(device=ema_b.device))
+        self.ema_updates += 1
 
     def load_model(self, training_dir, model_file):
         self.training_step = 0
+        self.ema_decay = _sanitize_ema_decay(
+            py.get_learner_ema_decay() if hasattr(py, "get_learner_ema_decay") else 0.0
+        )
+        self.ema_use_warmup = (
+            bool(py.get_learner_ema_use_warmup())
+            if hasattr(py, "get_learner_ema_use_warmup")
+            else True
+        )
+        self.ema_export_as_pt = (
+            bool(py.get_learner_ema_export_as_pt())
+            if hasattr(py, "get_learner_ema_export_as_pt")
+            else False
+        )
+        self.ema_network = None
+        self.ema_updates = 0
         self.network = create_network(py.get_game_name(),
                                       py.get_nn_num_input_channels(),
                                       py.get_nn_input_channel_height(),
@@ -764,6 +883,7 @@ class Model:
                                            momentum=py.get_momentum())
             self.scheduler = optim.lr_scheduler.StepLR(self.optimizer, step_size=1000000, gamma=0.1)
 
+            snapshot = None
             if model_file:
                 expected_wds = [pg["weight_decay"] for pg in self.optimizer.param_groups]
                 snapshot = torch.load(f"{training_dir}/model/{model_file}", map_location=torch.device('cpu'))
@@ -783,6 +903,8 @@ class Model:
                 if migrated:
                     eprint(f"[Model] Migrated legacy 1-group optimizer state -> {n_groups} param groups (decay={expected_wds[0]}, no_decay=0.0)")
 
+            self._init_ema_network(self.network, snapshot=snapshot, model_file=model_file)
+
             # for multi-gpu
             if self.device.type == "cuda" and torch.cuda.device_count() > 1:
                 self.network = nn.DataParallel(self.network)
@@ -790,7 +912,7 @@ class Model:
         # Optional torch.compile for CUDA OP training (keeps self.network unwrapped for torch.jit.script export)
         self.compile_mode = (py.get_learner_torch_compile() if hasattr(py, "get_learner_torch_compile") else "").strip()
         self.train_forward = self.network
-        base_net = self.network.module if isinstance(self.network, nn.DataParallel) else self.network
+        base_net = _unwrap_network(self.network)
         self.train_forward_with_counts = getattr(base_net, "forward_with_counts", None)
         if self.compile_mode and self.device.type == "cuda" and not isinstance(self.network, nn.DataParallel):
             if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
@@ -801,12 +923,15 @@ class Model:
                 self.train_forward_with_counts = torch.compile(base_net.forward_with_counts, mode=self.compile_mode)
 
     def save_model(self, training_dir):
-        base_net = self.network.module if isinstance(self.network, nn.DataParallel) else self.network
+        base_net = _unwrap_network(self.network)
         with _GpuProcessLock.hold(self.device):
             snapshot = {'training_step': self.training_step,
                         'network': base_net.state_dict(),
                         'optimizer': self.optimizer.state_dict(),
                         'scheduler': self.scheduler.state_dict()}
+            if self.ema_network is not None:
+                snapshot['ema_network'] = self.ema_network.state_dict()
+                snapshot['ema_updates'] = int(self.ema_updates)
             pid = os.getpid()
             pkl_path = f"{training_dir}/model/weight_iter_{self.training_step}.pkl"
             pkl_tmp = f"{pkl_path}.tmp.{pid}"
@@ -814,9 +939,18 @@ class Model:
             os.replace(pkl_tmp, pkl_path)
 
             pt_path = f"{training_dir}/model/weight_iter_{self.training_step}.pt"
-            pt_tmp = f"{pt_path}.tmp.{pid}"
-            torch.jit.script(base_net).save(pt_tmp)
-            os.replace(pt_tmp, pt_path)
+            if self.ema_network is None:
+                _save_torchscript_atomic(base_net, pt_path, pid)
+            elif self.ema_export_as_pt:
+                # Active KataGo mode: primary .pt is EMA (for SP / Elo ladder), companion _live.pt keeps live weights.
+                live_pt_path = f"{training_dir}/model/weight_iter_{self.training_step}_live.pt"
+                _save_torchscript_atomic(base_net, live_pt_path, pid)
+                _save_torchscript_atomic(self.ema_network, pt_path, pid)
+            else:
+                # Passive / safe A/B mode: primary .pt stays live, companion _ema.pt holds EMA weights.
+                ema_pt_path = f"{training_dir}/model/weight_iter_{self.training_step}_ema.pt"
+                _save_torchscript_atomic(self.ema_network, ema_pt_path, pid)
+                _save_torchscript_atomic(base_net, pt_path, pid)
 
 
 def calculate_loss(network_output, label_policy, label_value, label_reward, loss_scale):
@@ -1043,7 +1177,7 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
     window_finite_steps = 0
     use_prefetch = (not py.use_per()) and os.environ.get("MINIZERO_PREFETCH", "1") != "0"
     num_cells = py.get_nn_hidden_channel_height() * py.get_nn_hidden_channel_width()
-    base_net = model.network.module if isinstance(model.network, nn.DataParallel) else model.network
+    base_net = _unwrap_network(model.network)
     is_entity_net = bool(getattr(base_net, "is_entity_transformer", False))
     entity_p_max = int(getattr(base_net, "max_planets", 64))
     cfg_use_bf16 = bool(py.get_nn_use_bf16() if hasattr(py, "get_nn_use_bf16") else False) and (model.device.type == "cuda")
@@ -1338,6 +1472,7 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
                 add_training_info(training_info, 'total_grad_norm_before_clip', total_grad_norm)
                 model.optimizer.step()
                 model.scheduler.step()
+                model.update_ema()
 
         _OP_GPU_PACER.after_step(model.device, step_dt, already_synced=locked_gpu)
         model.training_step += 1
@@ -1352,6 +1487,9 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
                 tb_writer.log_training_info(materialized_info, model.training_step, denom)
             tb_writer.writer.add_scalar("train/nan_guard_skips", float(model.nan_guard_skips), model.training_step)
             tb_writer.writer.add_scalar("train/nan_guard_fallback", 2.0 if model.nan_guard_disable_compile else (1.0 if model.nan_guard_disable_bf16 else 0.0), model.training_step)
+            if model.ema_network is not None:
+                tb_writer.writer.add_scalar("train/ema_updates", float(model.ema_updates), model.training_step)
+                tb_writer.writer.add_scalar("train/ema_effective_decay", float(model.get_ema_effective_decay()), model.training_step)
             tb_writer.flush()
             training_info = {}
             window_finite_steps = 0

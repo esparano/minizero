@@ -101,6 +101,9 @@ extern float learner_multiselect_pct_loss_scale;
 extern float learner_grad_clip_value;
 extern int learner_num_thread;
 extern std::string learner_torch_compile;
+extern float learner_ema_decay;
+extern bool learner_ema_use_warmup;
+extern bool learner_ema_export_as_pt;
 
 // network parameters
 extern std::string nn_file_name;

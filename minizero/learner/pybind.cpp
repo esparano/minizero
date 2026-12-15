@@ -155,6 +155,9 @@ PYBIND11_MODULE(minizero_py, m)
     m.def("get_nn_entity_slice_mode", []() { return config::nn_entity_slice_mode; });
     m.def("get_nn_use_bf16", []() { return config::nn_use_bf16; });
     m.def("get_learner_torch_compile", []() { return config::learner_torch_compile; });
+    m.def("get_learner_ema_decay", []() { return config::learner_ema_decay; });
+    m.def("get_learner_ema_use_warmup", []() { return config::learner_ema_use_warmup; });
+    m.def("get_learner_ema_export_as_pt", []() { return config::learner_ema_export_as_pt; });
 #if GALCON
     m.def("get_nn_num_send_pcts", []() { return getEnvInstance().getNumSendPcts(); });
     m.def("get_nn_pair_action_size", []() { return getEnvInstance().getPairPolicySize(); });

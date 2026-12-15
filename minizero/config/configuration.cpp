@@ -108,6 +108,9 @@ float learner_multiselect_pct_loss_scale = 0.5f;
 float learner_grad_clip_value = 0.0f;
 int learner_num_thread = 8;
 std::string learner_torch_compile = "";
+float learner_ema_decay = 0.0f;
+bool learner_ema_use_warmup = true;
+bool learner_ema_export_as_pt = false;
 
 // network parameters
 std::string nn_file_name = "";
@@ -273,6 +276,9 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("learner_grad_clip_value", learner_grad_clip_value, "global gradient norm clip threshold (0 disables clipping)", "Learner");
     cl.addParameter("learner_num_thread", learner_num_thread, "the number of threads for training", "Learner");
     cl.addParameter("learner_torch_compile", learner_torch_compile, "optional torch.compile mode for OP on CUDA: empty, default, or reduce-overhead", "Learner");
+    cl.addParameter("learner_ema_decay", learner_ema_decay, "exponential moving average (EMA) weight decay (<=0 disables; e.g. 0.999 for ~1k-step moving average, clamped < 1.0)", "Learner");
+    cl.addParameter("learner_ema_use_warmup", learner_ema_use_warmup, "true to warm up EMA decay via min(decay, (1 + n) / (10 + n)) where n is EMA update count", "Learner");
+    cl.addParameter("learner_ema_export_as_pt", learner_ema_export_as_pt, "false saves live to weight_iter_N.pt and EMA to weight_iter_N_ema.pt; true saves EMA to weight_iter_N.pt and live to weight_iter_N_live.pt", "Learner");
 
     // network parameters
     cl.addParameter("nn_file_name", nn_file_name, "the file name of model weights", "Network");
