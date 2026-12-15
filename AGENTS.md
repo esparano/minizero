@@ -6,6 +6,7 @@ High-signal invariants for building, running, testing, and modifying Galcon in t
 > - `galcon-replays`: Official 20 Hz multi-ship HTML5 replays + bundled CPU-only CLI recorder (`scripts/record_minizero_replays.py`) with P1-Blue-left / P2-Red-right normalization.
 > - `minizero-sp-cluster`: SP Cluster Hub (`localhost:8788`), Colab L4 fleet & `colab_runner` packing, graceful Hub restarts (`scripts/restart_hub.sh`), and WSL2 TensorBoard (`scripts/start_tensorboard.sh`).
 > - `galcon-g3-playtest`: Launching Galcon Playtest (g3) via Steam, starting the SQLite bot bridge, and exporting `.pt` checkpoints to pure VEX.
+> - `minizero-checkpoint-playbook` (also checked in at `docs/Training_Playbook.md`): End-to-end LR cooldown (`3e-4 -> 1e-4 -> 3e-5`), EMA & Weight Soup verification, MCTS200 offline relabeling + distillation, and `>= 95%` LOS promotion protocol.
 
 ## 1. Architecture & Dependencies
 

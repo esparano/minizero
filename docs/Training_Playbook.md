@@ -1,0 +1,131 @@
+# MiniZero Galcon Training & Final Checkpoint Playbook
+
+Validated recipe for taking a Galcon Entity Transformer (`entity_transformer_fast`, v6 multiselect) from launch through final **50-sim**, **50ms (`14`-sim)**, and **0-sim / Pure-VEX** production checkpoints.
+
+> **Units & Guidelines Note (`cfg/galcon_20p_standard.cfg`):** `1 iter = 50 games = 100 learner steps` (`W_max = 200` iters = `10,000` games = `20,000` steps per full buffer turnover). Iteration counts, EMA decay, and diagnostic numbers below are **rough starting guidelines from current 20p data** — trigger transitions from actual Elo/loss plateaus and sweep checkpoint-specific thresholds empirically rather than hardcoding them.
+
+---
+
+## Stage 1 — Main RL Exploration & Scaling (`lr = 3e-4`, noise ON)
+
+- **Recipe:** Canonical 20p standard config (`cfg/galcon_20p_standard.cfg`):
+  - KataGo `~1.3×` replay ratio (`learner_batch_size=256`, `learner_training_step=100`, `zero_num_games_per_iteration=50`).
+  - Expanding replay window: `W(t) = clamp(round(20 + 0.25·t), W_min, 200)` (`W_min = 40` from scratch, `80` when bootstrapping).
+  - 2-group AdamW (`learner_weight_decay=0.01`, `grad_clip=0.5`), paired simultaneous-tick sampling ON, BF16 OP (`nn_use_bf16=true`), FP32 SP.
+  - Deep PCR: `p_full = 0.40`, `full = 128` (`m=16, K_root=24`), `fast = 8` (`K=4, m=4`), aux ownership/prod heads ON (`0.2 / 0.05`).
+- **Exploration Noise:** **Keep ON throughout Stages 1–3** (`actor_use_gumbel_noise=true`, `root_temp=1.25`, `mask_temp=1.5`, `pct_temp=2.5`, `flip_on_collision=true`). Never disable SP noise during RL — noise is what drives discovery of stronger lines.
+- **EMA Shadow Weights (merged into `main` @ `b4db73c`):**
+  ```ini
+  learner_ema_decay=0.999          # ~1k-step (10-iter) running average; 0.0 disables
+  learner_ema_use_warmup=true      # eff_decay = min(decay, (1 + n) / (10 + n))
+  learner_ema_export_as_pt=false   # false = passive (live->.pt, EMA->_ema.pt); true = active KataGo (EMA->.pt, live->_live.pt)
+  ```
+  - **Passive EMA (`false`):** Exports both `weight_iter_N.pt` (live) and `weight_iter_N_ema.pt` (EMA) without altering gradients or SP — smooths high-LR bounce continuously during Stage 1 and lets you A/B live vs. EMA directly.
+  - **Active KataGo EMA (`true`, optional):** Feeds EMA weights to SP workers and Elo ladder while gradients still update live weights (`weight_iter_N_live.pt` is still exported alongside for H2H verification).
+  - Resumes seamlessly from legacy `.pkl` checkpoints lacking `'ema_network'` (initializes EMA from loaded live weights).
+- **When to advance to Stage 2:** Stay at `lr = 3e-4` as long as MCTS50 Elo is climbing (typically **`1,500–2,500` iters / `150k–250k` steps** from scratch, or `1,000–2,000` iters from WaffleNN boot). Advance once MCTS50 Elo flattens across **3–4 consecutive Elo evals** (`~10k–15k` steps).
+
+---
+
+## Stage 2 — First LR Cooldown (`lr = 1e-4`, noise STILL ON)
+
+- **Change ONLY:** `learner_learning_rate = 0.0001`. Keep SP noise ON, `0.40 / 0.60` PCR, aux heads ON, `W = 200`.
+- **Duration:** **`200–400` iters (`20k–40k` steps = 1–2 full replay-buffer turnovers)**.
+  - First `20–50` iters (`2k–5k` steps): rapid weight-settling jump as AdamW stops bouncing around at `grad_norm ~2.5` (captures most of the pure-policy settling bump plus cleaner value estimates).
+  - Next `150–350` iters: online compounding as the 200-iter buffer turns over with stronger `1e-4` self-play games.
+- **When to advance to Stage 3:** Once MCTS50 Elo flattens across **2–3 consecutive Elo evals** (`~10k` steps) at `1e-4`.
+
+---
+
+## Stage 3 — Final LR Polish & Master Checkpoint (`lr = 3e-5`, noise STILL ON)
+
+- **Change ONLY:** `learner_learning_rate = 0.00003` (all other settings unchanged).
+- **Duration:** **`100–200` iters (`10k–20k` steps = 0.5–1 buffer turnover)** until losses and Elo plateau.
+- **Candidate Master Checkpoints to Compare (MANDATORY verification caveat):**
+  1. `final_live.pt` — final Stage 3 live weights.
+  2. `final_ema.pt` — final Stage 3 EMA shadow weights (if EMA was enabled).
+  3. `weight_soup.pt` — simple average of the last **3–5 Stage 3 `.pkl` checkpoints** spaced `20–30` iters apart (zero-code offline SWA).
+- **Promotion Rule (Never Promote Blindly — Require >= 95% Confidence):** A slow EMA can occasionally lag right after a late Elo jump, and `< 100`-game checks easily swing by `±50` Elo on noise. Always run a **direct paired-seed H2H match** (see *Statistical Promotion Protocol* below) between `final_live.pt`, `final_ema.pt`, and `weight_soup.pt`, promoting only at **>= 95% LOS** (or keeping the simpler baseline if indistinguishable after full budget) as **`master.pkl` / `master.pt`**.
+
+---
+
+## Stage 4 — Offline MCTS200 Relabeling & Policy Distillation (Forking Final Checkpoints)
+
+> **Why Step 4a + 4b does NOT lose position diversity:**
+> - **Board states (`s`)** come from your **already-saved noisy Stage 2/3 replay games (`sgf/`)** — retaining full opening, midgame, and tactical chaos diversity.
+> - **Target labels (`a*`)** replace each noisy SP `P[...]` (which averages ~6.6 competing masks per target under `gumbel_noise=true, mask_temp=1.5, pct_temp=2.5`) with the single cleanest move chosen by **noise-free MCTS200**.
+> - **Never** generate brand-new 0-noise self-play games from scratch (deterministic self-play collapses onto repetitive lines). Always **relabel** diverse noisy-SP states!
+
+### Step 4a — Generate Clean Relabeled Dataset *(Data Only — No Training Yet)*
+- **Source states:** Sample **`500–2,000+` diverse games** from your Stage 2/3 `<run_dir>/sgf/` replay buffer (every 2nd tick, `tick >= 4` → **`50k–200k+` unique board states**).
+- **Teacher search (`master.pt`):** Run **noise-free MCTS200** using the validated high-sim search config:
+  - `actor_num_simulation = 200`
+  - `actor_sampled_action_size = 16`, `actor_sampled_root_action_size = 16`, `actor_gumbel_sample_size = 32` (`K_root=16, K_int=16, m=32`)
+  - `actor_use_gumbel_noise = false`, `actor_use_dirichlet_noise = false`, `actor_select_action_by_count = true`
+  - *(Note: `MCTS200` with `K=16, m=32` is `+60–90 Elo` stronger than `m=16` and `+100+ Elo` stronger than `MCTS64`.)*
+- **Output:** Saved `(board state -> clean MCTS200 move + V_mcts)` dataset on disk; no network weights are modified in Step 4a.
+
+### Step 4b — Supervised Distillation Fine-Tune *(Train on the Step 4a Dataset)*
+- **Starting weights:** Forked copy of `master.pkl`.
+- **CRITICAL — Train the FULL network (do NOT freeze the trunk!):**
+  - Empirically verified: freezing the trunk (`arm4_polonly`) lost gains across **every** inference budget (`+10.9` vs. `+77.2` at 0-sim; `-58.5` vs. `+29.0` at 14-sim; `-29.0` vs. `+154.1` at 50-sim). The shared Transformer trunk must adapt to the cleaner targets.
+- **Loss & Schedule:**
+  - **100% full-search plies**, **aux heads OFF**, `val_scale = 0.1` (using MCTS200 backed-up root values `V_mcts` on relabeled states).
+  - **Top-1 clean mode targets** on the relabeled MCTS200 moves (eliminates competing-mask mean-field averaging so `logit > 0.0` is natively calibrated without needing a negative mask-threshold workaround).
+  - **Mix ratio:** If relabeled set is small (`<20k` plies), mix **50/50** with recent Stage 2/3 SP plies (sharpened `T=0.5` target, top-1 mask/pct) to keep entropy healthy (`H(π) ≈ 1.21` vs. `1.26` baseline) and prevent overfitting. With **`50k–200k+` MCTS200 relabeled plies**, you can run **70–100% relabeled** (optionally keeping 10–25% soft SP targets if preserving broader entropy for MCTS50).
+  - **LR & Epochs:** `lr = 1e-4` → `3e-5` cosine decay, `bs = 128–256`, **`1.5–2.5` epochs max** (do NOT overfit a static buffer!).
+
+### Step 4c — Fork Promotion Matrix (Empirical Results + Verification Rules)
+
+| Deployment Target | Recommended Inference Settings | Candidate Checkpoints to A/B | Reference Empirical Signal (`weight_iter_210600` + MCTS64 relabel) |
+| :--- | :--- | :--- | :--- |
+| **`0`-sim Pure / Pure-VEX** | Greedy target, `mask_thresh = 0.0`, argmax `%`; export via `export_minizero_vex --parity` | **Distilled (`Step 4b`)** *(clear default)* vs. `master.pt` | **`+144.8 Elo`** anchored ladder (`2123.9 → 2268.7 ± 33.3`, `59.4%` vs `gen8_7d_soup3_pure`); `+77.2 ± 44.5` H2H (`39W–25L`) |
+| **`50ms` Real-Time (`14`-sim)** | `S=14, K=4, m=4, c_scale=0.55, think_batch_size=1`, `think_time_limit=0.045` | A/B **Distilled (`Step 4b`)** vs. `master.pt` | **`+29.0 ± 58.1`** H2H (`19W–1D–16L`) for `arm4_full`; `-58.5` if trunk frozen |
+| **`50`-sim / High-sim MCTS** | `S=50, K=8, m=8` (or `S=200, K=16, m=32`) | A/B **Distilled (`Step 4b`)** vs. `master.pt` *(check after Stage 3 `3e-5` cooldown!)* | **`+154.1 ± 78.0`** H2H (`17W–7L`, `70.8%`) for `arm4_full` over `3e-4` frozen `210600`! *(Verify marginal gain over a `3e-5`-cooled `master.pt` before promoting!)* |
+
+> **Legacy undistilled 0-sim note (do NOT hardcode a threshold):** Only if evaluating an *un-distilled* SP checkpoint at 0-sim without Step 4b, competing-mask averaging can under-select at the default `0.0` greedy mask logit cutoff — run a quick 0-sim threshold sweep rather than hardcoding a number *(for example, on `weight_iter_210600` in our 20p sweep, `-0.35` happened to recover `+34.4 Elo`, but the optimal offset depends on the specific checkpoint and SP temperatures)*. Distilled checkpoints from Step 4b do not need this workaround.
+
+---
+
+## Statistical Promotion Protocol (>= 95% Confidence)
+
+### Why Direct Paired H2H Beats Comparing Two Ladder Scores (`4×` Fewer Games)
+- Near `50%` win rate, 1 standard error in Elo over `N` games is `SE_E ≈ 347.4 / sqrt(N)`.
+- **Direct H2H (`A vs. B`, `N` total games):** Uncertainty of `ΔE` is `SE_E`.
+- **Two separate anchored ladder ratings (`E_A ± SE` vs. `E_B ± SE`, `N/2` games each):** Errors add in quadrature: `SE(ΔE) = sqrt(SE_A^2 + SE_B^2) = 2 * 347.4 / sqrt(N)`. For the same total game budget `N`, comparing two independent ladder ratings has **`2×` larger SE** — meaning you need **`4×` as many games** to hit the same 95% confidence threshold!
+- **Rule:** Always use **Direct Paired-Seed H2H** (each map seed played twice, swapping P1/P2) to decide *which* checkpoint wins (`live` vs. `EMA` vs. `soup`, or `master` vs. `distilled`), then run **1 final anchored ladder eval** (`>= 200` games, `SE <= ±25 Elo`) on the winner to confirm external strength.
+
+### Exact Required Elo Gap & Game Counts (Direct H2H)
+Using paired seed-pair scores `s_i ∈ {0, 0.25, 0.5, 0.75, 1.0}` across `M = N/2` seeds (Stockfish pentanomial / paired t-test): compute `s_bar`, empirical `SE_p = sqrt(sum((s_i - s_bar)^2) / (M * (M - 1)))`, `z = (s_bar - 0.5) / SE_p`, and **Likelihood of Superiority** `LOS = Phi(z)`.
+
+| Direct H2H Games `N` (`Seeds`) | Conservative `SE_E` | Min Observed `ΔE` for **95% LOS** (`z >= 1.645`) | Min Observed `ΔE` for **97.5% LOS** (`z >= 1.96`, 2-sided 95%) | True Edge Detected w/ 80% Power (95% LOS) |
+| :---: | :---: | :---: | :---: | :---: |
+| `100` (`50` paired) | `±34.7` | **`+57` Elo** (`54.1%`, ~`55–45`) | **`+68` Elo** (`54.9%`, ~`55–45`) | `+86` Elo |
+| `200` (`100` paired) | `±24.6` | **`+40` Elo** (`52.9%`, ~`106–94`) | **`+48` Elo** (`53.5%`, ~`107–93`) | `+61` Elo |
+| `400` (`200` paired) | `±17.4` | **`+29` Elo** (`52.1%`, ~`209–191`) | **`+34` Elo** (`52.5%`, ~`210–190`) | `+43` Elo |
+| `800` (`400` paired) | `±12.3` | **`+20` Elo** (`51.5%`, ~`412–388`) | **`+24` Elo** (`51.7%`, ~`414–386`) | `+31` Elo |
+| `1,600` (`800` paired) | `±8.7` | **`+14` Elo** (`51.0%`, ~`817–783`) | **`+17` Elo** (`51.2%`, ~`820–780`) | `+22` Elo |
+
+### Practical Promotion Budgets & Hard Max Caps (No Infinite Runs)
+To prevent endless matches on identical/near-tied checkpoints AND keep the true overall false-promotion rate strictly `<= 5%` across the 2-stage peek (O'Brien-Fleming style), use a stricter early-stop threshold (`z >= 1.96` / **97.5% LOS**) at Stage A and **`z >= 1.645` (95% LOS)** at the hard cap `N_max`:
+
+- **`0`-sim Pure / VEX (`~10–15` games/sec on 4–6 CPU workers):**
+  - Run **`400`** paired H2H games (`~35s` CPU); early-promote if `z >= 1.96` (`ΔE >= +34` Elo) or early-reject if `z <= -1.96`.
+  - **Hard cap `N_max = 1,000` games** (`500` seeds, `~90s` CPU total) → promote if `z >= 1.645` (`ΔE >= +18` Elo).
+  - Final external ladder sanity check on winner: `256` games (`SE ≈ ±22` Elo, `~20s` CPU).
+- **`14`-sim `50ms` (`~4s/game` on 4 CPU workers, `~0.5s/game` on idle GPU):**
+  - **Stage A (`200` paired H2H games):** early-promote at `z >= 1.96` (`ΔE >= +48` Elo), early-reject at `z <= -1.96`.
+  - **Hard cap `N_max = 800` games** (`400` seeds, `~6 min` idle GPU) → promote if `z >= 1.645` (`ΔE >= +20` Elo); stop unconditionally at `800`.
+- **`50`-sim MCTS (`~11s/game` on 5 CPU workers, `~1.5s/game` on idle GPU):**
+  - **Stage A (`200` paired H2H games):** early-promote at `z >= 1.96` (`ΔE >= +48` Elo), early-reject at `z <= -1.96`.
+  - **Hard cap `N_max = 400` games (CPU)** or **`800` games (idle RTX 5080 after pausing Hub SP/OP, ~20 min)** → promote if `z >= 1.645` (`ΔE >= +29` at `400`, `>= +20` at `800`); stop unconditionally at `N_max`.
+  - Final external ladder sanity check on the H2H winner: `>= 200` games (`SE <= ±25` Elo).
+
+> **Hard-cap tie-break rule (when still `< 95%` LOS at `N_max`):** Stop immediately — any true gap is `< 18–29` Elo (effectively tied). Keep the simpler baseline (`final_live.pt` / `master.pt`) or tie-break by **anchored external ladder Elo**.
+
+---
+
+## Ruled-Out Dead Ends (Do Not Spend Compute On)
+1. **Atari-style 3–5 frame stacking / hidden fleet-shape features:** Omniscient ground-truth ship physics (`true_hx/hy`, heading dispersion, front/tail ETA errors, spread, split flags) gave **`-0.0015` total loss (`0.1%`)** in fine-tuning and **`+0.0016` (no gain)** from scratch, even on turning (`>=45°`), skewed (`>=0.40s`), and split-fleet subsets.
+2. **Capacity-aware `MultiselectPctHead` re-architecture (for now):** Adding `sel_cnt`, `total_sel_ships`, and overkill ratio did not improve `%` accuracy or 0-sim Elo (`2259.2` vs. `2268.7`), as nearby `%` buckets have flat Q-values and SP explores `%` at `pct_temp=2.5`.
+3. **Freezing the Transformer trunk during Stage 4 distillation:** Fails across all search budgets (`+10.9` vs. `+77.2` at 0-sim; `-58.5` vs. `+29.0` at 14-sim; `-29.0` vs. `+154.1` at 50-sim).
