@@ -3530,15 +3530,15 @@ def test_adamw_param_groups_exclude_norms_biases_and_dist_slopes():
 
 def test_expanding_replay_buffer_window():
     """Verify expanding replay window formula W(t) = clamp(round(offset + rate * t), W_min, W_max)
-    and dynamic zero_replay_buffer expansion via load_config_string."""
-    # Disabled by default (zero_replay_buffer_max=0) -> constant zero_replay_buffer
+    and permanent 7.3c defaults (W_min=40, W_max=200, wd=0.01, steps=100)."""
+    # Explicitly disabled (zero_replay_buffer_max=0) -> constant zero_replay_buffer
     assert mz_py.load_config_string(
         "zero_replay_buffer=60:zero_replay_buffer_max=0:zero_replay_buffer_growth_rate=0.25:zero_replay_buffer_offset=20.0"
     )
     for t in (1, 40, 200, 600, 1500):
         assert mz_py.get_effective_replay_buffer(t) == 60
 
-    # Enabled: W(t) = clamp(round(20 + 0.25 * t), 40, 200)
+    # Enabled (canonical 7.3c defaults): W(t) = clamp(round(20 + 0.25 * t), 40, 200)
     assert mz_py.load_config_string(
         "zero_replay_buffer=40:zero_replay_buffer_max=200:zero_replay_buffer_growth_rate=0.25:zero_replay_buffer_offset=20.0"
     )
