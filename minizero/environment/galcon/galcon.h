@@ -215,6 +215,7 @@ private:
     int landing_bucket_mode_;
     int feature_version_ = 1;
     float timeout_margin_base_ = -1.0f;
+    bool timeout_is_draw_ = false;
     bool enable_fleet_redirection_;
     bool enable_multiselect_;
     bool multiselect_allow_joint_ = false;

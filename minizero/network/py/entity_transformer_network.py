@@ -756,6 +756,8 @@ class GalconEntityTransformerNetwork(nn.Module):
         use_aux_heads: bool = False,
         enable_multiselect: bool = False,
         multiselect_hidden_dim: int = 80,
+        use_wdl_value_head: bool = False,
+        margin_utility_weight: float = 0.0,
     ):
         super(GalconEntityTransformerNetwork, self).__init__()
         self.game_name = game_name
@@ -882,20 +884,25 @@ class GalconEntityTransformerNetwork(nn.Module):
             self.pct_head = None
 
         # Size-agnostic global-pool Value head from masked [mean_p, max_p, mean_f, max_f]
+        self.use_wdl_value_head = bool(use_wdl_value_head)
+        self.margin_utility_weight = max(0.0, min(1.0, float(margin_utility_weight)))
         self.val_fc1 = nn.Linear(4 * d_model, self.num_value_hidden_channels)
         self.val_norm = nn.LayerNorm(self.num_value_hidden_channels)
-        self.val_fc2 = nn.Linear(self.num_value_hidden_channels, 1)
+        val_out_dim = 3 if self.use_wdl_value_head else 1
+        self.val_fc2 = nn.Linear(self.num_value_hidden_channels, val_out_dim)
 
         # Optional training-only KataGo-style dense auxiliary heads (3s/7s/12s):
         # - aux_own_head: per-planet 3-class ownership {mine, enemy, neutral} x 3 horizons = 9 logits
         # - aux_prod_head: global future production share logits x 3 horizons = 3 logits
-        # Never invoked in forward() (zero SP/LibTorch inference overhead).
+        # Never invoked in forward() unless margin_utility_weight > 0 (zero SP overhead when disabled).
         self.use_aux_heads = bool(use_aux_heads)
         if self.use_aux_heads:
             self.aux_own_head: Optional[nn.Linear] = nn.Linear(d_model, 9)
-            self.aux_prod_head: Optional[nn.Linear] = nn.Linear(4 * d_model, 3)
         else:
             self.aux_own_head = None
+        if self.use_aux_heads or self.margin_utility_weight > 0.0:
+            self.aux_prod_head: Optional[nn.Linear] = nn.Linear(4 * d_model, 3)
+        else:
             self.aux_prod_head = None
 
         # Optional Target-First Multi-Select heads (target -> joint planet+fleet mask -> send%)
@@ -1240,7 +1247,25 @@ class GalconEntityTransformerNetwork(nn.Module):
             hf_max = torch.zeros((bsz, self.num_hidden_channels), device=device, dtype=h_p.dtype)
         val_in = torch.cat([hp_mean, hp_max, hf_mean, hf_max], dim=-1)
         val_h = F.relu(self.val_norm(self.val_fc1(val_in)))
-        value = torch.tanh(self.val_fc2(val_h).float()) * turn_sign.float()
+        val_raw = self.val_fc2(val_h).float()
+        wdl_logit: Optional[torch.Tensor] = None
+        if self.use_wdl_value_head:
+            wdl_logit = val_raw
+            wdl_prob = torch.softmax(wdl_logit, dim=-1)
+            v_own = (wdl_prob[:, 2] - wdl_prob[:, 0]).unsqueeze(-1)
+        else:
+            v_own = torch.tanh(val_raw)
+
+        aux_prod_logit: Optional[torch.Tensor] = None
+        if self.aux_prod_head is not None and (include_aux or self.margin_utility_weight > 0.0):
+            aux_prod_logit = self.aux_prod_head(val_in).float()
+            if self.margin_utility_weight > 0.0:
+                # KataGo-style auxiliary margin utility from 12s future prod share (index 2, own-player perspective).
+                # Detached so value loss never distorts aux_prod_head's calibrated probability prediction.
+                p_prod_12s = torch.sigmoid(aux_prod_logit[:, 2:3])
+                u_margin = torch.tanh(2.0 * (2.0 * p_prod_12s - 1.0)).detach()
+                v_own = (1.0 - self.margin_utility_weight) * v_own + self.margin_utility_weight * u_margin
+        value = v_own * turn_sign.float()
 
         if self.ms_target_head is not None:
             policy_logit, h_global = self.ms_target_head(val_in, h_p, p_valid)
@@ -1267,9 +1292,11 @@ class GalconEntityTransformerNetwork(nn.Module):
                 "value": value,
                 "ms_feat": ms_feat,
             }
-            if include_aux and self.aux_own_head is not None and self.aux_prod_head is not None:
+            if wdl_logit is not None:
+                out["wdl_logit"] = wdl_logit
+            if include_aux and self.aux_own_head is not None and aux_prod_logit is not None:
                 out["aux_own_logit"] = self.aux_own_head(h_p).float().reshape(bsz, p_act, 3, 3)
-                out["aux_prod_logit"] = self.aux_prod_head(val_in).float()
+                out["aux_prod_logit"] = aux_prod_logit
             return out
 
         # Single-order policy features
@@ -1345,9 +1372,11 @@ class GalconEntityTransformerNetwork(nn.Module):
             pct_feat[:, self.policy_ch + 2, :p_act, 0] = py
             pct_feat[:, self.policy_ch + 3, :p_act, 0] = pr
             out["pct_feat"] = pct_feat
-        if include_aux and self.aux_own_head is not None and self.aux_prod_head is not None:
+        if wdl_logit is not None:
+            out["wdl_logit"] = wdl_logit
+        if include_aux and self.aux_own_head is not None and aux_prod_logit is not None:
             out["aux_own_logit"] = self.aux_own_head(h_p).float().reshape(bsz, p_act, 3, 3)
-            out["aux_prod_logit"] = self.aux_prod_head(val_in).float()
+            out["aux_prod_logit"] = aux_prod_logit
         return out
 
     @torch.jit.export

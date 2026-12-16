@@ -127,6 +127,8 @@ int nn_pct_head_hidden_dim = 64;
 int nn_multiselect_hidden_dim = 80;
 std::string nn_entity_slice_mode = "legacy";
 bool nn_use_bf16 = false;
+bool nn_use_wdl_value_head = false;
+float nn_margin_utility_weight = 0.0f;
 
 // environment parameters
 int env_board_size = 0;
@@ -169,6 +171,7 @@ bool env_galcon_dynamic_horizon = false;
 bool env_galcon_dynamic_gamma = false;
 int env_galcon_feature_version = 1;
 float env_galcon_timeout_margin_base = -1.0f;
+bool env_galcon_timeout_is_draw = false;
 float env_go_komi = 7.5;
 std::string env_go_ko_rule = "positional";
 std::string env_go_scoring_rule = "tromp_taylor";
@@ -297,6 +300,8 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("nn_multiselect_hidden_dim", nn_multiselect_hidden_dim, "hidden dim for multiselect target/selection/pct policy MLPs", "Network");
     cl.addParameter("nn_entity_slice_mode", nn_entity_slice_mode, "entity transformer slicing mode: legacy (GPU->CPU sync), exact (CPU zero-sync), or bucket (CPU zero-sync bucketed shapes)", "Network");
     cl.addParameter("nn_use_bf16", nn_use_bf16, "enable CUDA BF16 autocast for SP inference and OP forward pass (CPU stays FP32)", "Network");
+    cl.addParameter("nn_use_wdl_value_head", nn_use_wdl_value_head, "use 3-class Win/Draw/Loss cross-entropy value head (outputs [loss, draw, win] logits; scalar value = P(W) - P(L))", "Network");
+    cl.addParameter("nn_margin_utility_weight", nn_margin_utility_weight, "KataGo-style auxiliary production-margin utility blend weight in [0, 1] added to value output (0.0 = disabled; e.g. 0.05 blends 5% 12s prod-share margin into scalar value)", "Network");
 
     // environment parameters
     cl.addParameter("env_board_size", env_board_size, "the size of board", "Environment");
@@ -349,6 +354,7 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("env_galcon_dynamic_gamma", env_galcon_dynamic_gamma, "compute per-episode horizon-matched discount gamma = 0.60^(1/T_max)", "Environment");
     cl.addParameter("env_galcon_feature_version", env_galcon_feature_version, "entity observation schema: 1=36ch legacy (no step_frac), 2=63ch v2_core (J_fixed nearf + nearby planets), 3=65ch v2_dfull (+2ch 0.25*asinh DiscreteFlow FullAttack), 4=78ch v4 (+E12 PlanetTimeline +I localFA/surplus +K obs edge), 5=88ch v5 (+12-bucket DiscreteFlow 0.5s FullAttack timeline), 6=74ch v6 (v2_core + E12 PlanetTimeline + safe_surplus + K obs edge, no FullAttack)", "Environment");
     cl.addParameter("env_galcon_timeout_margin_base", env_galcon_timeout_margin_base, "prod-share margin timeout reward base in [0, 1] (<0 disables and uses legacy +-1.0 binary timeout win; e.g. 0.15 yields sign*(0.15 + 0.85*|2*prod_share - 1|), paying +-1.0 on 0-planet floating)", "Environment");
+    cl.addParameter("env_galcon_timeout_is_draw", env_galcon_timeout_is_draw, "if true, hitting env_galcon_max_episode_steps ends in a 0.0 draw instead of awarding a production-based timeout win (real conquest and 3.0s single-owner elimination still pay +-1.0)", "Environment");
 #elif GO
     cl.addParameter("env_go_komi", env_go_komi, "the komi in Go", "Environment");
     cl.addParameter("env_go_ko_rule", env_go_ko_rule, "the ko rules in Go: positional (only consider stones), situational (consider stones and the turn)", "Environment");

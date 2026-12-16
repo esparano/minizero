@@ -864,7 +864,9 @@ class Model:
                                           or (float(py.get_aux_prod_share_loss_scale()) if hasattr(py, "get_aux_prod_share_loss_scale") else 0.0) > 0.0
                                       ),
                                       enable_multiselect=bool(py.get_env_galcon_enable_multiselect()) if hasattr(py, "get_env_galcon_enable_multiselect") else False,
-                                      multiselect_hidden_dim=int(py.get_nn_multiselect_hidden_dim()) if hasattr(py, "get_nn_multiselect_hidden_dim") else 80)
+                                      multiselect_hidden_dim=int(py.get_nn_multiselect_hidden_dim()) if hasattr(py, "get_nn_multiselect_hidden_dim") else 80,
+                                      use_wdl_value_head=bool(py.get_nn_use_wdl_value_head()) if hasattr(py, "get_nn_use_wdl_value_head") else False,
+                                      margin_utility_weight=float(py.get_nn_margin_utility_weight()) if hasattr(py, "get_nn_margin_utility_weight") else 0.0)
         with _GpuProcessLock.hold(self.device):
             self.network.to(self.device)
             use_fused = (self.device.type == "cuda")
@@ -953,7 +955,7 @@ class Model:
                 _save_torchscript_atomic(base_net, pt_path, pid)
 
 
-def calculate_loss(network_output, label_policy, label_value, label_reward, loss_scale):
+def calculate_loss(network_output, label_policy, label_value, label_reward, loss_scale, turn_sign=None):
     # policy (mask out PCR fast-search plies whose label_policy is all zeros; average over full batch B
     # per KataGo PCR so masked plies contribute 0 without 1/p gradient amplification)
     policy_mask = (label_policy.sum(dim=1) > 1e-6).to(dtype=loss_scale.dtype)
@@ -968,7 +970,19 @@ def calculate_loss(network_output, label_policy, label_value, label_reward, loss
     loss_policy = (per_sample_policy * loss_scale * policy_mask).mean()
 
     # value (trains on 100% of plies, both full-search and fast-search)
-    if py.get_nn_discrete_value_size() == 1:
+    if "wdl_logit" in network_output:
+        if turn_sign is None:
+            raise ValueError("turn_sign is required when training with WDL value head")
+        # Convert P1-perspective discounted target z in [-1, 1] to current-player WDL soft target
+        # (L, D, W) where E[W - L] == z_own exactly and draws map to (0, 1, 0).
+        z_own = (label_value.squeeze(1).float() * turn_sign.float()).clamp(-1.0, 1.0)
+        y_win = z_own.clamp_min(0.0)
+        y_loss = (-z_own).clamp_min(0.0)
+        y_draw = (1.0 - z_own.abs()).clamp_min(0.0)
+        wdl_target = torch.stack([y_loss, y_draw, y_win], dim=-1)
+        wdl_log_probs = nn.functional.log_softmax(network_output["wdl_logit"].float(), dim=-1)
+        loss_value = (-(wdl_target * wdl_log_probs).sum(dim=-1) * loss_scale.float()).mean()
+    elif py.get_nn_discrete_value_size() == 1:
         loss_value = (nn.functional.mse_loss(network_output["value"], label_value, reduction='none').squeeze(1) * loss_scale).mean()
     else:
         loss_value = -((label_value * nn.functional.log_softmax(network_output["value_logit"], dim=1)).sum(dim=1) * loss_scale).mean()
@@ -1046,6 +1060,9 @@ def calculate_policy_and_value_diagnostics(network_output, label_policy, label_v
         if is_scalar_value and "value" in network_output:
             result["predicted_values"] = network_output["value"].detach().float().mean()
             result["target_value"] = label_value.detach().float().mean()
+        if "wdl_logit" in network_output:
+            wdl_probs = torch.softmax(network_output["wdl_logit"].detach().float(), dim=-1)
+            result["wdl_draw_prob"] = wdl_probs[:, 1].mean()
     return result
 
 
@@ -1242,7 +1259,10 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
                     else:
                         fn_fwd = model.network if model.nan_guard_disable_compile else model.train_forward
                         network_output = fn_fwd(features)
-                loss_policy_pair, loss_value, _ = calculate_loss(network_output, label_policy[:, 0], label_value[:, 0], None, loss_scale)
+                turn_sign = features[:, -2, 0, 0] - features[:, -1, 0, 0]
+                loss_policy_pair, loss_value, _ = calculate_loss(
+                    network_output, label_policy[:, 0], label_value[:, 0], None, loss_scale, turn_sign=turn_sign
+                )
                 policy_mask = (label_policy[:, 0].sum(dim=1) > 1e-6).to(dtype=loss_scale.dtype)
                 if ms_batch is not None and "ms_feat" in network_output:
                     loss_ms_sel, loss_ms_pct, ms_diag = calculate_ms_loss_and_diagnostics(

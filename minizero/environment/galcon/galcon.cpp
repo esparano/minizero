@@ -403,6 +403,7 @@ void GalconEnv::initConfig()
     landing_bucket_mode_ = config::env_galcon_landing_buckets;
     feature_version_ = config::env_galcon_feature_version;
     timeout_margin_base_ = config::env_galcon_timeout_margin_base;
+    timeout_is_draw_ = config::env_galcon_timeout_is_draw;
     enable_fleet_redirection_ = config::env_galcon_enable_fleet_redirection;
     enable_multiselect_ = is_entity_mode_ && config::env_galcon_enable_multiselect;
     multiselect_allow_joint_ = config::env_galcon_multiselect_allow_joint;
@@ -541,6 +542,7 @@ GalconEnv::GalconEnv(const GalconEnv& other)
       landing_bucket_mode_(other.landing_bucket_mode_),
       feature_version_(other.feature_version_),
       timeout_margin_base_(other.timeout_margin_base_),
+      timeout_is_draw_(other.timeout_is_draw_),
       enable_fleet_redirection_(other.enable_fleet_redirection_),
       enable_multiselect_(other.enable_multiselect_),
       multiselect_allow_joint_(other.multiselect_allow_joint_),
@@ -624,6 +626,7 @@ GalconEnv& GalconEnv::operator=(const GalconEnv& other)
     landing_bucket_mode_ = other.landing_bucket_mode_;
     feature_version_ = other.feature_version_;
     timeout_margin_base_ = other.timeout_margin_base_;
+    timeout_is_draw_ = other.timeout_is_draw_;
     enable_fleet_redirection_ = other.enable_fleet_redirection_;
     enable_multiselect_ = other.enable_multiselect_;
     multiselect_allow_joint_ = other.multiselect_allow_joint_;
@@ -714,6 +717,7 @@ GalconEnv::GalconEnv(GalconEnv&& other) noexcept
       landing_bucket_mode_(other.landing_bucket_mode_),
       feature_version_(other.feature_version_),
       timeout_margin_base_(other.timeout_margin_base_),
+      timeout_is_draw_(other.timeout_is_draw_),
       enable_fleet_redirection_(other.enable_fleet_redirection_),
       enable_multiselect_(other.enable_multiselect_),
       multiselect_allow_joint_(other.multiselect_allow_joint_),
@@ -799,6 +803,7 @@ GalconEnv& GalconEnv::operator=(GalconEnv&& other) noexcept
     landing_bucket_mode_ = other.landing_bucket_mode_;
     feature_version_ = other.feature_version_;
     timeout_margin_base_ = other.timeout_margin_base_;
+    timeout_is_draw_ = other.timeout_is_draw_;
     enable_fleet_redirection_ = other.enable_fleet_redirection_;
     enable_multiselect_ = other.enable_multiselect_;
     multiselect_allow_joint_ = other.multiselect_allow_joint_;
@@ -1460,36 +1465,41 @@ void GalconEnv::updateTerminalState()
         terminal_score_ = 0.0f;
     } else if (!ignore_timeout_ && step_count_ >= episode_max_steps_) {
         done_ = true;
-        const double p1_prod_r = round2(p1_prod);
-        const double p2_prod_r = round2(p2_prod);
-        const double p1_ships_r = round2(p1_ships);
-        const double p2_ships_r = round2(p2_ships);
-        if (p1_prod_r > p2_prod_r) {
-            winner_ = Player::kPlayer1;
-        } else if (p2_prod_r > p1_prod_r) {
-            winner_ = Player::kPlayer2;
-        } else if (p1_ships_r > p2_ships_r) {
-            winner_ = Player::kPlayer1;
-        } else if (p2_ships_r > p1_ships_r) {
-            winner_ = Player::kPlayer2;
-        } else {
+        if (timeout_is_draw_) {
             winner_ = Player::kPlayerNone;
-        }
-        if (winner_ == Player::kPlayerNone) {
             terminal_score_ = 0.0f;
-        } else if (timeout_margin_base_ < 0.0f) {
-            terminal_score_ = (winner_ == Player::kPlayer1) ? 1.0f : -1.0f;
         } else {
-            const double base = std::max(0.0, std::min(1.0, static_cast<double>(timeout_margin_base_)));
-            double margin = 0.0;
-            const double tot_prod = p1_prod_r + p2_prod_r;
-            if (p1_prod_r != p2_prod_r && tot_prod > 0.0) {
-                margin = std::abs(p1_prod_r - p2_prod_r) / tot_prod;
-            } else if (p1_ships_r != p2_ships_r && (p1_ships_r + p2_ships_r) > 0.0 && base == 0.0) {
-                margin = std::abs(p1_ships_r - p2_ships_r) / (p1_ships_r + p2_ships_r);
+            const double p1_prod_r = round2(p1_prod);
+            const double p2_prod_r = round2(p2_prod);
+            const double p1_ships_r = round2(p1_ships);
+            const double p2_ships_r = round2(p2_ships);
+            if (p1_prod_r > p2_prod_r) {
+                winner_ = Player::kPlayer1;
+            } else if (p2_prod_r > p1_prod_r) {
+                winner_ = Player::kPlayer2;
+            } else if (p1_ships_r > p2_ships_r) {
+                winner_ = Player::kPlayer1;
+            } else if (p2_ships_r > p1_ships_r) {
+                winner_ = Player::kPlayer2;
+            } else {
+                winner_ = Player::kPlayerNone;
             }
-            const double mag = std::max(0.0, std::min(1.0, base + (1.0 - base) * margin));
-            terminal_score_ = static_cast<float>((winner_ == Player::kPlayer1 ? 1.0 : -1.0) * mag);
+            if (winner_ == Player::kPlayerNone) {
+                terminal_score_ = 0.0f;
+            } else if (timeout_margin_base_ < 0.0f) {
+                terminal_score_ = (winner_ == Player::kPlayer1) ? 1.0f : -1.0f;
+            } else {
+                const double base = std::max(0.0, std::min(1.0, static_cast<double>(timeout_margin_base_)));
+                double margin = 0.0;
+                const double tot_prod = p1_prod_r + p2_prod_r;
+                if (p1_prod_r != p2_prod_r && tot_prod > 0.0) {
+                    margin = std::abs(p1_prod_r - p2_prod_r) / tot_prod;
+                } else if (p1_ships_r != p2_ships_r && (p1_ships_r + p2_ships_r) > 0.0 && base == 0.0) {
+                    margin = std::abs(p1_ships_r - p2_ships_r) / (p1_ships_r + p2_ships_r);
+                }
+                const double mag = std::max(0.0, std::min(1.0, base + (1.0 - base) * margin));
+                terminal_score_ = static_cast<float>((winner_ == Player::kPlayer1 ? 1.0 : -1.0) * mag);
+            }
         }
     } else {
         done_ = false;

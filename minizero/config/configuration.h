@@ -120,6 +120,8 @@ extern int nn_pct_head_hidden_dim;
 extern int nn_multiselect_hidden_dim;
 extern std::string nn_entity_slice_mode;
 extern bool nn_use_bf16;
+extern bool nn_use_wdl_value_head;
+extern float nn_margin_utility_weight;
 
 // environment parameters
 extern int env_board_size;
@@ -164,6 +166,7 @@ extern bool env_galcon_dynamic_horizon;
 extern bool env_galcon_dynamic_gamma;
 extern int env_galcon_feature_version;
 extern float env_galcon_timeout_margin_base;
+extern bool env_galcon_timeout_is_draw;
 extern float env_go_komi;
 extern std::string env_go_ko_rule;
 extern std::string env_go_scoring_rule;

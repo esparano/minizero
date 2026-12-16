@@ -3864,6 +3864,234 @@ def test_galcon_mcts_ignore_timeout():
         )
 
 
+def test_galcon_timeout_is_draw():
+    """Verify env_galcon_timeout_is_draw=true turns timeout into 0.0 draw while preserving +-1.0 conquest & 3s elimination."""
+    with tempfile.TemporaryDirectory(prefix="mz_galcon_timeout_draw_") as td:
+        base_cfg = (MINIZERO_ROOT / "cfg" / "galcon_20p_standard.cfg").read_text()
+
+        def make_env(timeout_is_draw: bool, max_steps: int = 4, margin_base: float = -1.0):
+            cfg_p = Path(td) / f"draw_{int(timeout_is_draw)}_{max_steps}_{margin_base}.cfg"
+            cfg_p.write_text(
+                base_cfg
+                + f"\nenv_galcon_max_episode_steps={max_steps}\n"
+                + f"env_galcon_timeout_is_draw={'true' if timeout_is_draw else 'false'}\n"
+                + f"env_galcon_timeout_margin_base={margin_base}\n"
+            )
+            assert mz_py.load_config_file(str(cfg_p))
+            return mz_py.Environment()
+
+        # 1. Default (false): 70 vs 30 prod timeout still yields legacy +1.0
+        env_legacy = make_env(timeout_is_draw=False, max_steps=4)
+        env_legacy.reset_with_planets([0, 1], [1, 2], [50.0, 50.0], [-60.0, 60.0], [0.0, 0.0], [70.0, 30.0], [16.0, 16.0], seed=1)
+        for _ in range(4):
+            assert env_legacy.step_simultaneous([], [])
+        assert env_legacy.is_terminal()
+        assert abs(float(env_legacy.eval_score(False)) - 1.0) < 1e-6
+
+        # 2. timeout_is_draw=true: 70 vs 30 prod timeout yields exact 0.0 draw (even if margin_base >= 0)
+        env_draw = make_env(timeout_is_draw=True, max_steps=4, margin_base=0.15)
+        env_draw.reset_with_planets([0, 1], [1, 2], [50.0, 50.0], [-60.0, 60.0], [0.0, 0.0], [70.0, 30.0], [16.0, 16.0], seed=2)
+        for _ in range(4):
+            assert env_draw.step_simultaneous([], [])
+        assert env_draw.is_terminal()
+        assert abs(float(env_draw.eval_score(False)) - 0.0) < 1e-6
+
+        # 3. timeout_is_draw=true: real conquest still pays +1.0
+        env_draw.reset_with_planets([0, 1], [1, 2], [100.0, 1.0], [-15.0, 15.0], [0.0, 0.0], [50.0, 50.0], [10.0, 10.0], seed=3)
+        assert env_draw.step_simultaneous(["PS0->1@100"], [])
+        for _ in range(10):
+            if env_draw.is_terminal():
+                break
+            assert env_draw.step_simultaneous([], [])
+        assert env_draw.is_terminal()
+        assert abs(float(env_draw.eval_score(False)) - 1.0) < 1e-6
+
+        # 4. timeout_is_draw=true: 3.0s single-owner elimination still pays +1.0 (not 0.0 draw)
+        env_3s = make_env(timeout_is_draw=True, max_steps=30)
+        env_3s.reset_with_planets([0, 1], [1, 2], [50.0, 50.0], [-80.0, 80.0], [0.0, 0.0], [50.0, 50.0], [16.0, 16.0], seed=4)
+        # P2 empties its planet into a fleet heading toward P1, then P1 captures P2's planet?
+        # Simpler: start P2 with 0 planets and 1 ship in flight? Use reset_with_planets where P1 captures P2's only planet while P2 launches a slow fleet away.
+        env_3s.reset_with_planets(
+            [0, 1, 2],
+            [1, 2, 0],
+            [100.0, 20.0, 200.0],
+            [-15.0, 15.0, 140.0],
+            [0.0, 0.0, 0.0],
+            [50.0, 50.0, 10.0],
+            [10.0, 10.0, 10.0],
+            seed=4,
+        )
+        # P1 attacks P2's planet (1) while P2 floats ships toward far neutral (2) -> P2 has 0 planets for 3.0s -> P1 wins +1.0
+        assert env_3s.step_simultaneous(["PS0->1@100"], ["PS1->2@95"])
+        for _ in range(25):
+            if env_3s.is_terminal():
+                break
+            assert env_3s.step_simultaneous([], [])
+        assert env_3s.is_terminal()
+        assert abs(float(env_3s.eval_score(False)) - 1.0) < 1e-6
+
+        # 5. timeout_is_draw=true + ignore_timeout=true still suppresses timeout during MCTS
+        env_draw.reset_with_planets([0, 1], [1, 2], [50.0, 50.0], [-60.0, 60.0], [0.0, 0.0], [70.0, 30.0], [16.0, 16.0], seed=5)
+        env_draw.set_ignore_timeout(True)
+        for _ in range(6):
+            assert env_draw.step_simultaneous([], [])
+            assert not env_draw.is_terminal()
+
+
+def test_wdl_value_head_and_margin_utility():
+    """Verify 3-class WDL value head + KataGo 5% margin utility: TorchScript, P1/P2 sign flip, WDL CE loss, and C++ console."""
+    import torch
+    from minizero.network.py.create_network import create_network
+    import minizero.learner.train as train_mod
+
+    torch.manual_seed(7)
+    base_cfg = (MINIZERO_ROOT / "cfg" / "galcon_20p_standard.cfg").read_text()
+
+    with tempfile.TemporaryDirectory(prefix="mz_galcon_wdl_test_") as td:
+        td_p = Path(td)
+        cfg_p = td_p / "wdl.cfg"
+        cfg_p.write_text(
+            base_cfg
+            + "\nenv_galcon_max_episode_steps=20\n"
+            + "env_galcon_timeout_is_draw=true\n"
+            + "actor_mcts_ignore_timeout=true\n"
+            + "nn_num_blocks=2\n"
+            + "nn_num_hidden_channels=32\n"
+            + "nn_num_value_hidden_channels=32\n"
+            + "nn_multiselect_hidden_dim=32\n"
+            + "nn_use_wdl_value_head=true\n"
+            + "nn_margin_utility_weight=0.05\n"
+        )
+        assert mz_py.load_config_file(str(cfg_p))
+        assert mz_py.get_nn_use_wdl_value_head() is True
+        assert abs(float(mz_py.get_nn_margin_utility_weight()) - 0.05) < 1e-6
+        assert mz_py.get_env_galcon_timeout_is_draw() is True
+
+        env = mz_py.Environment()
+        env.reset_seed(42)
+        feat_p1 = torch.tensor(env.features(), dtype=torch.float32).view(
+            1,
+            mz_py.get_nn_num_input_channels(),
+            mz_py.get_nn_input_channel_height(),
+            mz_py.get_nn_input_channel_width(),
+        )
+        # Construct P2 twin with identical board features but flipped turn channels (-2, -1)
+        feat_p2 = feat_p1.clone()
+        feat_p2[:, -2, :, :] = 0.0
+        feat_p2[:, -1, :, :] = 1.0
+        batch_state = torch.cat([feat_p1, feat_p2], dim=0)
+
+        net = create_network(
+            game_name=mz_py.get_game_name(),
+            num_input_channels=mz_py.get_nn_num_input_channels(),
+            input_channel_height=mz_py.get_nn_input_channel_height(),
+            input_channel_width=mz_py.get_nn_input_channel_width(),
+            num_hidden_channels=32,
+            hidden_channel_height=mz_py.get_nn_hidden_channel_height(),
+            hidden_channel_width=mz_py.get_nn_hidden_channel_width(),
+            num_action_feature_channels=mz_py.get_nn_num_action_feature_channels(),
+            num_blocks=2,
+            action_size=mz_py.get_nn_action_size(),
+            num_value_hidden_channels=32,
+            discrete_value_size=1,
+            network_type_name="alphazero",
+            block_type="entity_transformer_fast",
+            policy_head_embed_dim=16,
+            num_send_pcts=mz_py.get_nn_num_send_pcts(),
+            pair_action_size=mz_py.get_nn_pair_action_size(),
+            max_planets=mz_py.get_env_galcon_max_planets(),
+            max_fleets_per_side=mz_py.get_env_galcon_max_fleets_per_side(),
+            use_aux_heads=True,
+            enable_multiselect=True,
+            multiselect_hidden_dim=32,
+            use_wdl_value_head=True,
+            margin_utility_weight=0.05,
+        ).eval()
+
+        # 1. Exact formula + P1/P2 sign symmetry check
+        out_eager = net.forward_with_counts(batch_state, 20, 0, 0)
+        assert "wdl_logit" in out_eager and out_eager["wdl_logit"].shape == (2, 3)
+        assert "aux_prod_logit" in out_eager and out_eager["aux_prod_logit"].shape == (2, 3)
+        wdl_p = torch.softmax(out_eager["wdl_logit"], dim=-1)
+        v_wdl = (wdl_p[:, 2] - wdl_p[:, 0]).unsqueeze(-1)
+        p12 = torch.sigmoid(out_eager["aux_prod_logit"][:, 2:3])
+        u_margin = torch.tanh(2.0 * (2.0 * p12 - 1.0))
+        turn_sign = (batch_state[:, -2, 0, 0] - batch_state[:, -1, 0, 0]).unsqueeze(1)
+        expected_val = ((0.95 * v_wdl + 0.05 * u_margin) * turn_sign).detach()
+        assert torch.allclose(out_eager["value"], expected_val, atol=1e-5)
+        assert torch.allclose(out_eager["value"][0], -out_eager["value"][1], atol=1e-5)
+
+        # 2. TorchScript export/reload parity
+        pt_path = td_p / "wdl_test.pt"
+        scripted = torch.jit.script(net)
+        scripted.save(str(pt_path))
+        loaded = torch.jit.load(str(pt_path), map_location="cpu").eval()
+        out_ts = loaded(batch_state)
+        assert "wdl_logit" in out_ts
+        assert torch.allclose(out_ts["value"], out_eager["value"], atol=1e-5)
+        assert torch.allclose(out_ts["wdl_logit"], out_eager["wdl_logit"], atol=1e-5)
+
+        # 3. WDL cross-entropy loss: exact target math, P1/P2 flipping, and gradient isolation from aux_prod_head
+        net.train()
+        train_mod.py = mz_py
+        out_train = net.forward_with_counts(batch_state, 20, 0, 0)
+        label_policy = torch.zeros_like(out_train["policy"])
+        label_policy[:, 0] = 1.0
+        # Batch item 0 (P1): P1 wins with z=+0.6 -> own z=+0.6 -> (L=0.0, D=0.4, W=0.6)
+        # Batch item 1 (P2): P1 wins with z=+0.6 -> own z=-0.6 -> (L=0.6, D=0.4, W=0.0)
+        label_value = torch.tensor([[0.6], [0.6]], dtype=torch.float32)
+        loss_scale = torch.ones((2,), dtype=torch.float32)
+        ts_1d = batch_state[:, -2, 0, 0] - batch_state[:, -1, 0, 0]
+        _, loss_v, _ = train_mod.calculate_loss(out_train, label_policy, label_value, None, loss_scale, turn_sign=ts_1d)
+        assert torch.isfinite(loss_v) and float(loss_v.item()) > 0.0
+
+        # Manual verification of WDL CE loss
+        log_p = torch.log_softmax(out_train["wdl_logit"], dim=-1)
+        t_manual = torch.tensor([[0.0, 0.4, 0.6], [0.6, 0.4, 0.0]], dtype=torch.float32)
+        expected_ce = -(t_manual * log_p).sum(dim=-1).mean()
+        assert torch.allclose(loss_v, expected_ce, atol=1e-6)
+
+        # Verify pure draw z=0.0 maps to (0, 1, 0)
+        _, loss_draw, _ = train_mod.calculate_loss(
+            out_train, label_policy, torch.zeros((2, 1)), None, loss_scale, turn_sign=ts_1d
+        )
+        expected_draw_ce = -log_p[:, 1].mean()
+        assert torch.allclose(loss_draw, expected_draw_ce, atol=1e-6)
+
+        # Backprop value loss only: val_fc2 must receive grad, aux_prod_head must NOT receive grad
+        net.zero_grad()
+        loss_v.backward()
+        assert net.val_fc2.weight.grad is not None and float(net.val_fc2.weight.grad.abs().sum().item()) > 0.0
+        assert net.aux_prod_head is not None
+        assert net.aux_prod_head.weight.grad is None
+
+        # 4. C++ console inference smoke test (CPU-only) with scripted WDL+margin .pt
+        exe = MINIZERO_ROOT / "build" / "galcon" / "minizero_galcon"
+        env_vars = os.environ.copy()
+        env_vars["CUDA_VISIBLE_DEVICES"] = ""
+        env_vars["OMP_NUM_THREADS"] = "1"
+        env_vars["MKL_NUM_THREADS"] = "1"
+        conf_str = (
+            f"nn_file_name={pt_path}:"
+            "actor_num_simulation=8:actor_gumbel_sample_size=4:actor_sampled_action_size=4:"
+            "actor_use_gumbel_noise=false:actor_use_dirichlet_noise=false:program_quiet=true"
+        )
+        res = subprocess.run(
+            [str(exe), "-mode", "console", "-conf_file", str(cfg_p), "-conf_str", conf_str],
+            input="set_seed 42\nreg_genmove B\nlast_value\nquit\n",
+            text=True,
+            capture_output=True,
+            env=env_vars,
+            check=True,
+            timeout=30,
+        )
+        eq_lines = [ln.lstrip("= ").strip() for ln in res.stdout.splitlines() if ln.startswith("= ")]
+        assert len(eq_lines) >= 3, f"Unexpected console output:\n{res.stdout}\n{res.stderr}"
+        v_cpp = float(eq_lines[-1].split()[0])
+        assert math.isfinite(v_cpp) and -1.0 <= v_cpp <= 1.0
+
+
+
 
 
 

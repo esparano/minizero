@@ -154,6 +154,8 @@ PYBIND11_MODULE(minizero_py, m)
     m.def("get_nn_pct_head_hidden_dim", []() { return config::nn_pct_head_hidden_dim; });
     m.def("get_nn_entity_slice_mode", []() { return config::nn_entity_slice_mode; });
     m.def("get_nn_use_bf16", []() { return config::nn_use_bf16; });
+    m.def("get_nn_use_wdl_value_head", []() { return config::nn_use_wdl_value_head; });
+    m.def("get_nn_margin_utility_weight", []() { return config::nn_margin_utility_weight; });
     m.def("get_learner_torch_compile", []() { return config::learner_torch_compile; });
     m.def("get_learner_ema_decay", []() { return config::learner_ema_decay; });
     m.def("get_learner_ema_use_warmup", []() { return config::learner_ema_use_warmup; });
@@ -167,6 +169,7 @@ PYBIND11_MODULE(minizero_py, m)
     m.def("get_env_galcon_enable_multiselect", []() { return config::env_galcon_enable_multiselect; });
     m.def("get_env_galcon_multiselect_allow_joint", []() { return config::env_galcon_multiselect_allow_joint; });
     m.def("is_simultaneous_moves", []() { return config::env_galcon_simultaneous_moves; });
+    m.def("get_env_galcon_timeout_is_draw", []() { return config::env_galcon_timeout_is_draw; });
 #else
     m.def("get_nn_num_send_pcts", []() { return 1; });
     m.def("get_nn_pair_action_size", []() { return getEnvInstance().getPolicySize(); });
@@ -175,6 +178,7 @@ PYBIND11_MODULE(minizero_py, m)
     m.def("get_env_galcon_max_fleets_per_side", []() { return 50; });
     m.def("get_env_galcon_enable_multiselect", []() { return false; });
     m.def("is_simultaneous_moves", []() { return false; });
+    m.def("get_env_galcon_timeout_is_draw", []() { return false; });
 #endif
     m.def("get_grad_clip_value", []() { return config::learner_grad_clip_value; });
 
