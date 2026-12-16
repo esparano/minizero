@@ -687,6 +687,15 @@ class MiniZeroEloDaemon:
                     f"({len(self.benchmark_pool.rungs)} rungs from {benchmark_pool_path.name})",
                     flush=True,
                 )
+            if self.benchmark_pool is not None and self.benchmark_pool.arena_sim_config is not None:
+                canon_max_ticks = int(self.benchmark_pool.arena_sim_config.get("max_ticks", self._sim_spec.max_ticks))
+                if canon_max_ticks != self._sim_spec.max_ticks:
+                    print(
+                        f"[EloLadder] Aligning eval horizon to canonical ladder max_ticks={canon_max_ticks} "
+                        f"(training cfg max_ticks={self._sim_spec.max_ticks}, timeout_is_draw overridden to false for canonical eval)",
+                        flush=True,
+                    )
+                    self._sim_spec = dc_replace(self._sim_spec, max_ticks=canon_max_ticks)
         if enable_self_play_elo is None:
             # Default: frozen benchmark Elo ONLY when a pool is configured; legacy self-play otherwise.
             self.enable_self_play_elo: bool = self.benchmark_pool is None
@@ -704,13 +713,24 @@ class MiniZeroEloDaemon:
         assert mz_py.load_config_file(str(self.cfg_path)), f"Failed to load cfg {self.cfg_path}"
         self.sgf_env = mz_py.Environment()
         self.sgf_metrics_cfg = GalconMetricsConfig.from_cfg_file(self.cfg_path)
-        if abs(self._sim_spec.tick_dt - self._cfg_sim_spec.tick_dt) > 1e-9:
+        needs_eval_override = (
+            abs(self._sim_spec.tick_dt - self._cfg_sim_spec.tick_dt) > 1e-9
+            or self._sim_spec.max_ticks != self._cfg_sim_spec.max_ticks
+            or (
+                self.benchmark_pool is not None
+                and self.benchmark_pool.arena_sim_config is not None
+                and _parse_cfg_kv(self.cfg_path).get("env_galcon_timeout_is_draw", "false").lower() in ("1", "true", "yes", "on")
+            )
+        )
+        if needs_eval_override:
             eval_override = (
                 f"env_galcon_tick_seconds={self._sim_spec.tick_dt}:"
                 f"env_galcon_max_episode_steps={self._sim_spec.max_ticks}:"
-                f"env_galcon_physics_substeps={self._sim_spec.physics_substeps}"
+                f"env_galcon_physics_substeps={self._sim_spec.physics_substeps}:"
+                f"env_galcon_timeout_is_draw=false:"
+                f"env_galcon_timeout_margin_base=-1.0"
             )
-            assert mz_py.load_config_string(eval_override), f"Failed to apply eval_tick_dt override: {eval_override}"
+            assert mz_py.load_config_string(eval_override), f"Failed to apply eval override: {eval_override}"
             self.env = mz_py.Environment()
             assert mz_py.load_config_file(str(self.cfg_path))
             self.metrics_cfg = dc_replace(

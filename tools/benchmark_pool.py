@@ -129,7 +129,22 @@ def find_canonical_arena_ladder_for_cfg(
     except Exception:
         return None
     sim_cfg = normalize_sim_config(_apply_eval_tick_dt(sim_config_from_minizero_cfg(cfg_path), eval_tick_dt))
-    return find_ladder_for_config(sim_cfg)
+    exact = find_ladder_for_config(sim_cfg)
+    if exact is not None:
+        return exact
+    # For long-horizon draw-timeout training configs (e.g. t=600 with env_galcon_timeout_is_draw=true),
+    # fall back to the canonical arena ladder with identical map/physics/rules at standard max_ticks.
+    kv = _parse_cfg_kv(cfg_path)
+    if kv.get("env_galcon_timeout_is_draw", "false").lower() in ("1", "true", "yes", "on"):
+        cur_ticks = int(sim_cfg.get("max_ticks", 0))
+        for cand_ticks in (240, 100):
+            if cur_ticks > cand_ticks:
+                alt = dict(sim_cfg)
+                alt["max_ticks"] = cand_ticks
+                found = find_ladder_for_config(alt)
+                if found is not None:
+                    return found
+    return None
 
 
 def default_canonical_6p_ladder_path() -> Optional[Path]:
@@ -317,10 +332,21 @@ class FrozenBenchmarkPool:
 
             expected_cfg = normalize_sim_config(self.arena_sim_config)
             run_cfg = normalize_sim_config(_apply_eval_tick_dt(sim_config_from_minizero_cfg(cfg_path), eval_tick_dt))
+            is_draw_timeout = _parse_cfg_kv(cfg_path).get("env_galcon_timeout_is_draw", "false").lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
             mismatches = [
                 f"{k}: arena={expected_cfg[k]!r} vs run={run_cfg[k]!r}"
                 for k in expected_cfg
                 if expected_cfg[k] != run_cfg.get(k)
+                and not (
+                    k == "max_ticks"
+                    and is_draw_timeout
+                    and int(run_cfg.get("max_ticks", 0)) >= int(expected_cfg["max_ticks"])
+                )
             ]
             if mismatches:
                 raise ValueError(
