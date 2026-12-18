@@ -119,16 +119,26 @@ def _apply_eval_tick_dt(sim_cfg: Dict[str, object], eval_tick_dt: Optional[float
     return out
 
 
+def _normalize_run_sim_cfg(sim_cfg: Dict[str, object]) -> Dict[str, object]:
+    """Normalize MiniZero-generated sim_config aliases (e.g. map_generator='auto'/'legacy' -> 'default' on g2_classic)."""
+    from galcon_bot_arena.ladders import normalize_sim_config
+
+    out = normalize_sim_config(sim_cfg)
+    if out.get("rules_profile") == "g2_classic" and out.get("map_generator") in ("auto", "legacy"):
+        out["map_generator"] = "default"
+    return out
+
+
 def find_canonical_arena_ladder_for_cfg(
     cfg_path: Path,
     eval_tick_dt: Optional[float] = None,
 ) -> Optional[Path]:
     """Return the exact ruleset-matched canonical ``galcon-bot-arena`` ladder JSON, or None."""
     try:
-        from galcon_bot_arena.ladders import find_ladder_for_config, normalize_sim_config, sim_config_from_minizero_cfg
+        from galcon_bot_arena.ladders import find_ladder_for_config, sim_config_from_minizero_cfg
     except Exception:
         return None
-    sim_cfg = normalize_sim_config(_apply_eval_tick_dt(sim_config_from_minizero_cfg(cfg_path), eval_tick_dt))
+    sim_cfg = _normalize_run_sim_cfg(_apply_eval_tick_dt(sim_config_from_minizero_cfg(cfg_path), eval_tick_dt))
     exact = find_ladder_for_config(sim_cfg)
     if exact is not None:
         return exact
@@ -330,8 +340,8 @@ class FrozenBenchmarkPool:
         if self.arena_sim_config is not None:
             from galcon_bot_arena.ladders import normalize_sim_config, sim_config_from_minizero_cfg
 
-            expected_cfg = normalize_sim_config(self.arena_sim_config)
-            run_cfg = normalize_sim_config(_apply_eval_tick_dt(sim_config_from_minizero_cfg(cfg_path), eval_tick_dt))
+            expected_cfg = _normalize_run_sim_cfg(self.arena_sim_config)
+            run_cfg = _normalize_run_sim_cfg(_apply_eval_tick_dt(sim_config_from_minizero_cfg(cfg_path), eval_tick_dt))
             is_draw_timeout = _parse_cfg_kv(cfg_path).get("env_galcon_timeout_is_draw", "false").lower() in (
                 "1",
                 "true",
