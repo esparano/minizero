@@ -172,6 +172,11 @@ bool env_galcon_dynamic_gamma = false;
 int env_galcon_feature_version = 1;
 float env_galcon_timeout_margin_base = -1.0f;
 bool env_galcon_timeout_is_draw = false;
+std::string env_galcon_rules_profile = "g2";
+std::string env_galcon_game_mode = "classic";
+std::string env_galcon_map_generator = "auto";
+float env_galcon_mode_clock = 0.0f;
+bool env_galcon_use_mode_timer = false;
 float env_go_komi = 7.5;
 std::string env_go_ko_rule = "positional";
 std::string env_go_scoring_rule = "tromp_taylor";
@@ -355,6 +360,11 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("env_galcon_feature_version", env_galcon_feature_version, "entity observation schema: 1=36ch legacy (no step_frac), 2=63ch v2_core (J_fixed nearf + nearby planets), 3=65ch v2_dfull (+2ch 0.25*asinh DiscreteFlow FullAttack), 4=78ch v4 (+E12 PlanetTimeline +I localFA/surplus +K obs edge), 5=88ch v5 (+12-bucket DiscreteFlow 0.5s FullAttack timeline), 6=74ch v6 (v2_core + E12 PlanetTimeline + safe_surplus + K obs edge, no FullAttack)", "Environment");
     cl.addParameter("env_galcon_timeout_margin_base", env_galcon_timeout_margin_base, "prod-share margin timeout reward base in [0, 1] (<0 disables and uses legacy +-1.0 binary timeout win; e.g. 0.15 yields sign*(0.15 + 0.85*|2*prod_share - 1|), paying +-1.0 on 0-planet floating)", "Environment");
     cl.addParameter("env_galcon_timeout_is_draw", env_galcon_timeout_is_draw, "if true, hitting env_galcon_max_episode_steps ends in a 0.0 draw instead of awarding a production-based timeout win (real conquest and 3.0s single-owner elimination still pay +-1.0)", "Environment");
+    cl.addParameter("env_galcon_rules_profile", env_galcon_rules_profile, "Galcon physics/rules profile: g2 (or g2_classic, default) or g3 (or g3_standard)", "Environment");
+    cl.addParameter("env_galcon_game_mode", env_galcon_game_mode, "Galcon official game mode(s): classic, elim, ffa, zap, king, teams, empires, divide, comma-separated pool, or all", "Environment");
+    cl.addParameter("env_galcon_map_generator", env_galcon_map_generator, "Galcon map generator: auto, legacy, philgen3_asym, philgen3_sym, philgen3_fair_asym, saand, or classic_g3", "Environment");
+    cl.addParameter("env_galcon_mode_clock", env_galcon_mode_clock, "mode clock override in seconds (0 = mode official default: 10s Zap, 15s King, 30s Divide)", "Environment");
+    cl.addParameter("env_galcon_use_mode_timer", env_galcon_use_mode_timer, "if true, set episode_max_steps from official mode timer (90s Elim, 120s Divide, 180s FFA/Zap/King/Teams/Empires)", "Environment");
 #elif GO
     cl.addParameter("env_go_komi", env_go_komi, "the komi in Go", "Environment");
     cl.addParameter("env_go_ko_rule", env_go_ko_rule, "the ko rules in Go: positional (only consider stones), situational (consider stones and the turn)", "Environment");

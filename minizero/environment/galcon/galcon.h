@@ -56,6 +56,8 @@ struct GalconPlanetInit {
     double y;
     double production;
     double radius;
+    int32_t flags = 0;
+    double region = 0.0;
 };
 
 class GalconEnv : public BaseEnv<GalconAction> {
@@ -144,6 +146,8 @@ public:
     inline bool hasPendingAction() const { return has_pending_action_; }
     inline bool isMultiselect() const { return enable_multiselect_; }
     inline bool isMultiselectAllowJoint() const { return multiselect_allow_joint_; }
+    inline bool isG3Rules() const { return is_g3_rules_; }
+    inline int32_t getActiveGameMode() const { return active_game_mode_; }
     inline const SimState* getSimState() const { return sim_state_; }
     std::vector<int32_t> getSortedFriendlyFleetIds(int32_t player) const;
     int getNumActivePlanets() const;
@@ -173,11 +177,20 @@ private:
         double cy;
         double radius;
         double eta_sec;
+        double region;
     };
 
     void initConfig();
+    int32_t resolveGameModeForSeed(uint32_t seed) const;
+    double computeSendShips(double ships, double ratio) const;
+    bool canSendPair(int32_t cur_player, int32_t src_idx, int32_t dst_idx,
+                     const int32_t* p_owner, const int32_t* p_flags,
+                     const double* p_region, const int32_t* player_team) const;
+    bool canRedirectTo(int32_t cur_player, double fl_region_val, int32_t fl_tgt_idx, int32_t dst_idx,
+                       const int32_t* p_owner, const int32_t* p_flags,
+                       const double* p_region, const int32_t* player_team) const;
     void resolveEpisodeMapSpec(uint32_t seed, int& out_num_planets, double& out_half_x, double& out_half_y, double& out_neutral_max_cost) const;
-    void generateAndSettleMap(uint32_t seed, std::vector<GalconPlanetInit>& out_planets, double& out_half_x, double& out_half_y) const;
+    void generateAndSettleMap(uint32_t seed, int32_t game_mode, std::vector<GalconPlanetInit>& out_planets, double& out_half_x, double& out_half_y) const;
     void applyAction(int action_id, int32_t cur_player);
     void applyGalconAction(const GalconAction& action, int32_t cur_player);
     void applyMultiselectAction(const GalconAction& action, int32_t cur_player);
@@ -216,6 +229,12 @@ private:
     int feature_version_ = 1;
     float timeout_margin_base_ = -1.0f;
     bool timeout_is_draw_ = false;
+    bool is_g3_rules_ = false;
+    std::vector<int32_t> game_mode_pool_;
+    int32_t active_game_mode_ = SIM_MODE_CLASSIC;
+    std::string map_generator_ = "auto";
+    double mode_clock_ = 0.0;
+    bool use_mode_timer_ = false;
     bool enable_fleet_redirection_;
     bool enable_multiselect_;
     bool multiselect_allow_joint_ = false;

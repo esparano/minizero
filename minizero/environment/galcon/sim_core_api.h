@@ -32,6 +32,23 @@ struct SimStateView {
     const double* fl_cy;
 };
 
+constexpr int32_t SIM_MODE_CLASSIC = 0;
+constexpr int32_t SIM_MODE_ELIM = 1;
+constexpr int32_t SIM_MODE_FFA = 2;
+constexpr int32_t SIM_MODE_ZAP = 3;
+constexpr int32_t SIM_MODE_KING = 4;
+constexpr int32_t SIM_MODE_TEAMS = 5;
+constexpr int32_t SIM_MODE_EMPIRES = 6;
+constexpr int32_t SIM_MODE_DIVIDE = 7;
+
+constexpr int32_t SIM_FLAG_SHIELD = (1 << 10);
+constexpr int32_t SIM_FLAG_NO_ENEMY_TARGET = (1 << 11);
+constexpr int32_t SIM_MAX_PLAYERS = 16;
+
+namespace g3_modes {
+struct ModeView;
+} // namespace g3_modes
+
 extern "C" {
 
 SimState* sim_create(
@@ -128,5 +145,60 @@ int32_t sim_encode_obs_and_mask(
     const double* bucket_uppers,
     float* out_obs,
     int8_t* out_mask);
+
+void sim_set_rules_mode(SimState* st, int32_t rules_mode);
+void sim_set_rules_flags(
+    SimState* st,
+    int32_t rules_mode,
+    int32_t use_tangent_slide,
+    int32_t use_g3_fleet_spawn,
+    int32_t exact_float_sends,
+    int32_t use_item_table_cap,
+    int32_t tick_rate_correction,
+    double fleet_radius_base,
+    double stuck_jitter_seconds,
+    double ship_sep_dist);
+void sim_set_single_owner_end_seconds(SimState* st, double seconds);
+double sim_get_single_owner_end_seconds(const SimState* st);
+void sim_set_player_teams(SimState* st, const int32_t* teams, int32_t n);
+void sim_get_player_teams(const SimState* st, int32_t* out_teams, int32_t n);
+void sim_set_planet_flags(SimState* st, const int32_t* flags, int32_t n);
+void sim_get_planet_flags(const SimState* st, int32_t* out_flags, int32_t n);
+void sim_set_planet_region(SimState* st, const double* regions, int32_t n);
+void sim_get_planet_region(const SimState* st, double* out_regions, int32_t n);
+void sim_set_fleet_regions(SimState* st, const double* regions, int32_t n);
+void sim_get_fleet_regions(const SimState* st, double* out_regions, int32_t n);
+int32_t sim_can_send(const SimState* st, int32_t pid, int32_t src_id, int32_t dst_id);
+int32_t sim_can_redirect(const SimState* st, int32_t pid, int32_t fleet_id, int32_t dst_id);
+int32_t sim_send_order_f(SimState* st, int32_t player, int32_t src_id, int32_t dst_id, double percent);
+int32_t sim_generate_g3_map(
+    int32_t mode,
+    uint64_t seed,
+    int32_t num_players,
+    int32_t num_planets,
+    int32_t centered,
+    const int32_t* player_teams,
+    int32_t max_out_planets,
+    int32_t* out_id,
+    int32_t* out_owner,
+    double* out_ships,
+    double* out_x,
+    double* out_y,
+    double* out_prod,
+    double* out_radius,
+    int32_t* out_flags,
+    double* out_region,
+    double* out_bounds_xywh,
+    int32_t* out_hill_idx,
+    int32_t* out_player_teams);
+void sim_set_game_mode(
+    SimState* st,
+    int32_t mode,
+    double mode_clock,
+    double mode_timer,
+    uint64_t rng_seed,
+    const int32_t* player_teams,
+    int32_t num_players);
+void sim_get_mode_view(const SimState* st, g3_modes::ModeView* out);
 
 } // extern "C"
