@@ -757,6 +757,7 @@ class GalconEntityTransformerNetwork(nn.Module):
         enable_multiselect: bool = False,
         multiselect_hidden_dim: int = 80,
         use_wdl_value_head: bool = False,
+        num_value_bins: int = 1,
         margin_utility_weight: float = 0.0,
     ):
         super(GalconEntityTransformerNetwork, self).__init__()
@@ -884,11 +885,21 @@ class GalconEntityTransformerNetwork(nn.Module):
             self.pct_head = None
 
         # Size-agnostic global-pool Value head from masked [mean_p, max_p, mean_f, max_f]
-        self.use_wdl_value_head = bool(use_wdl_value_head)
+        self.num_value_bins = max(1, int(num_value_bins))
+        self.use_categorical_value_head = self.num_value_bins >= 2
+        self.use_wdl_value_head = bool(use_wdl_value_head) and (not self.use_categorical_value_head)
         self.margin_utility_weight = max(0.0, min(1.0, float(margin_utility_weight)))
         self.val_fc1 = nn.Linear(4 * d_model, self.num_value_hidden_channels)
         self.val_norm = nn.LayerNorm(self.num_value_hidden_channels)
-        val_out_dim = 3 if self.use_wdl_value_head else 1
+        if self.use_categorical_value_head:
+            val_out_dim = self.num_value_bins
+            self.register_buffer("value_bin_centers", torch.linspace(-1.0, 1.0, self.num_value_bins), persistent=False)
+        elif self.use_wdl_value_head:
+            val_out_dim = 3
+            self.register_buffer("value_bin_centers", torch.tensor([-1.0, 0.0, 1.0], dtype=torch.float32), persistent=False)
+        else:
+            val_out_dim = 1
+            self.register_buffer("value_bin_centers", torch.zeros(1, dtype=torch.float32), persistent=False)
         self.val_fc2 = nn.Linear(self.num_value_hidden_channels, val_out_dim)
 
         # Optional training-only KataGo-style dense auxiliary heads (3s/7s/12s):
@@ -1249,7 +1260,12 @@ class GalconEntityTransformerNetwork(nn.Module):
         val_h = F.relu(self.val_norm(self.val_fc1(val_in)))
         val_raw = self.val_fc2(val_h).float()
         wdl_logit: Optional[torch.Tensor] = None
-        if self.use_wdl_value_head:
+        value_cat_logit: Optional[torch.Tensor] = None
+        if self.use_categorical_value_head:
+            value_cat_logit = val_raw
+            cat_prob = torch.softmax(value_cat_logit, dim=-1)
+            v_own = (cat_prob * self.value_bin_centers.to(cat_prob.dtype)).sum(dim=-1, keepdim=True)
+        elif self.use_wdl_value_head:
             wdl_logit = val_raw
             wdl_prob = torch.softmax(wdl_logit, dim=-1)
             v_own = (wdl_prob[:, 2] - wdl_prob[:, 0]).unsqueeze(-1)
@@ -1292,6 +1308,8 @@ class GalconEntityTransformerNetwork(nn.Module):
                 "value": value,
                 "ms_feat": ms_feat,
             }
+            if value_cat_logit is not None:
+                out["value_cat_logit"] = value_cat_logit
             if wdl_logit is not None:
                 out["wdl_logit"] = wdl_logit
             if include_aux and self.aux_own_head is not None and aux_prod_logit is not None:
@@ -1372,6 +1390,8 @@ class GalconEntityTransformerNetwork(nn.Module):
             pct_feat[:, self.policy_ch + 2, :p_act, 0] = py
             pct_feat[:, self.policy_ch + 3, :p_act, 0] = pr
             out["pct_feat"] = pct_feat
+        if value_cat_logit is not None:
+            out["value_cat_logit"] = value_cat_logit
         if wdl_logit is not None:
             out["wdl_logit"] = wdl_logit
         if include_aux and self.aux_own_head is not None and aux_prod_logit is not None:

@@ -18,7 +18,7 @@ float actor_mcts_puct_init = 1.25;
 float actor_mcts_reward_discount = 1.0f;
 int actor_mcts_think_batch_size = 1;
 float actor_mcts_think_time_limit = 0;
-bool actor_mcts_ignore_timeout = false;
+bool actor_mcts_ignore_timeout = true;
 bool actor_mcts_value_rescale = false;
 char actor_mcts_value_flipping_player = 'W';
 bool actor_select_action_by_count = false;
@@ -128,6 +128,8 @@ int nn_multiselect_hidden_dim = 80;
 std::string nn_entity_slice_mode = "legacy";
 bool nn_use_bf16 = false;
 bool nn_use_wdl_value_head = false;
+int nn_num_value_bins = 1;
+float nn_value_hl_gauss_sigma_ratio = 0.75f;
 float nn_margin_utility_weight = 0.0f;
 
 // environment parameters
@@ -171,6 +173,7 @@ bool env_galcon_dynamic_horizon = false;
 bool env_galcon_dynamic_gamma = false;
 int env_galcon_feature_version = 1;
 float env_galcon_timeout_margin_base = -1.0f;
+float env_galcon_timeout_reward = 1.0f;
 bool env_galcon_timeout_is_draw = false;
 std::string env_galcon_rules_profile = "g2";
 std::string env_galcon_game_mode = "classic";
@@ -306,6 +309,8 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("nn_entity_slice_mode", nn_entity_slice_mode, "entity transformer slicing mode: legacy (GPU->CPU sync), exact (CPU zero-sync), or bucket (CPU zero-sync bucketed shapes)", "Network");
     cl.addParameter("nn_use_bf16", nn_use_bf16, "enable CUDA BF16 autocast for SP inference and OP forward pass (CPU stays FP32)", "Network");
     cl.addParameter("nn_use_wdl_value_head", nn_use_wdl_value_head, "use 3-class Win/Draw/Loss cross-entropy value head (outputs [loss, draw, win] logits; scalar value = P(W) - P(L))", "Network");
+    cl.addParameter("nn_num_value_bins", nn_num_value_bins, "number of categorical value bins on [-1, 1] for HL-Gauss KL value head (1 = disabled/legacy scalar tanh MSE; e.g. 21 = 21-bin HL-Gauss categorical value head)", "Network");
+    cl.addParameter("nn_value_hl_gauss_sigma_ratio", nn_value_hl_gauss_sigma_ratio, "HL-Gauss target smoothing sigma / bin_width ratio for categorical value head (default 0.75 per Farebrother et al. 2024)", "Network");
     cl.addParameter("nn_margin_utility_weight", nn_margin_utility_weight, "KataGo-style auxiliary production-margin utility blend weight in [0, 1] added to value output (0.0 = disabled; e.g. 0.05 blends 5% 12s prod-share margin into scalar value)", "Network");
 
     // environment parameters
@@ -358,7 +363,8 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("env_galcon_dynamic_horizon", env_galcon_dynamic_horizon, "compute per-episode max ticks dynamically from farthest planet pair D_max", "Environment");
     cl.addParameter("env_galcon_dynamic_gamma", env_galcon_dynamic_gamma, "compute per-episode horizon-matched discount gamma = 0.60^(1/T_max)", "Environment");
     cl.addParameter("env_galcon_feature_version", env_galcon_feature_version, "entity observation schema: 1=36ch legacy (no step_frac), 2=63ch v2_core (J_fixed nearf + nearby planets), 3=65ch v2_dfull (+2ch 0.25*asinh DiscreteFlow FullAttack), 4=78ch v4 (+E12 PlanetTimeline +I localFA/surplus +K obs edge), 5=88ch v5 (+12-bucket DiscreteFlow 0.5s FullAttack timeline), 6=74ch v6 (v2_core + E12 PlanetTimeline + safe_surplus + K obs edge, no FullAttack)", "Environment");
-    cl.addParameter("env_galcon_timeout_margin_base", env_galcon_timeout_margin_base, "prod-share margin timeout reward base in [0, 1] (<0 disables and uses legacy +-1.0 binary timeout win; e.g. 0.15 yields sign*(0.15 + 0.85*|2*prod_share - 1|), paying +-1.0 on 0-planet floating)", "Environment");
+    cl.addParameter("env_galcon_timeout_margin_base", env_galcon_timeout_margin_base, "prod-share margin timeout reward base in [0, 1] (<0 disables and uses flat +-env_galcon_timeout_reward; e.g. 0.15 yields sign*(0.15 + 0.85*|2*prod_share - 1|), paying +-1.0 on 0-planet floating)", "Environment");
+    cl.addParameter("env_galcon_timeout_reward", env_galcon_timeout_reward, "flat timeout winner reward magnitude in [0, 1] when env_galcon_timeout_is_draw=false and env_galcon_timeout_margin_base<0 (default 1.0 = legacy +-1.0; e.g. 0.5 pays +-0.5 on timeout while real conquest and 3.0s elimination still pay +-1.0)", "Environment");
     cl.addParameter("env_galcon_timeout_is_draw", env_galcon_timeout_is_draw, "if true, hitting env_galcon_max_episode_steps ends in a 0.0 draw instead of awarding a production-based timeout win (real conquest and 3.0s single-owner elimination still pay +-1.0)", "Environment");
     cl.addParameter("env_galcon_rules_profile", env_galcon_rules_profile, "Galcon physics/rules profile: g2 (or g2_classic, default) or g3 (or g3_standard)", "Environment");
     cl.addParameter("env_galcon_game_mode", env_galcon_game_mode, "Galcon official game mode(s): classic, elim, ffa, zap, king, teams, empires, divide, comma-separated pool, or all", "Environment");

@@ -30,6 +30,7 @@ def create_network(game_name="tietactoe",
                    enable_multiselect=False,
                    multiselect_hidden_dim=80,
                    use_wdl_value_head=False,
+                   num_value_bins=1,
                    margin_utility_weight=0.0):
 
     network = None
@@ -64,6 +65,7 @@ def create_network(game_name="tietactoe",
                 enable_multiselect=enable_multiselect,
                 multiselect_hidden_dim=multiselect_hidden_dim,
                 use_wdl_value_head=use_wdl_value_head,
+                num_value_bins=num_value_bins,
                 margin_utility_weight=margin_utility_weight,
             )
         else:

@@ -866,6 +866,7 @@ class Model:
                                       enable_multiselect=bool(py.get_env_galcon_enable_multiselect()) if hasattr(py, "get_env_galcon_enable_multiselect") else False,
                                       multiselect_hidden_dim=int(py.get_nn_multiselect_hidden_dim()) if hasattr(py, "get_nn_multiselect_hidden_dim") else 80,
                                       use_wdl_value_head=bool(py.get_nn_use_wdl_value_head()) if hasattr(py, "get_nn_use_wdl_value_head") else False,
+                                      num_value_bins=int(py.get_nn_num_value_bins()) if hasattr(py, "get_nn_num_value_bins") else 1,
                                       margin_utility_weight=float(py.get_nn_margin_utility_weight()) if hasattr(py, "get_nn_margin_utility_weight") else 0.0)
         with _GpuProcessLock.hold(self.device):
             self.network.to(self.device)
@@ -955,6 +956,21 @@ class Model:
                 _save_torchscript_atomic(base_net, pt_path, pid)
 
 
+def hl_gauss_targets(z_own, num_bins, sigma_ratio=0.75):
+    """Convert scalar targets z_own in [-1, 1] into normalized HL-Gauss probabilities over K bins.
+
+    Bin centers sit at linspace(-1.0, 1.0, K) with width w = 2.0 / (K - 1) and edges at
+    [-1 - w/2, ..., +1 + w/2], preserving exact P1/P2 mirror symmetry p(-z) == flip(p(z)).
+    """
+    k = int(num_bins)
+    w = 2.0 / float(k - 1)
+    sigma = max(1e-4, float(sigma_ratio) * w)
+    edges = torch.linspace(-1.0 - 0.5 * w, 1.0 + 0.5 * w, k + 1, device=z_own.device, dtype=torch.float32)
+    cdf = 0.5 * (1.0 + torch.erf((edges.unsqueeze(0) - z_own.unsqueeze(1)) / (math.sqrt(2.0) * sigma)))
+    probs = (cdf[:, 1:] - cdf[:, :-1]).clamp_min(1e-7)
+    return probs / probs.sum(dim=-1, keepdim=True)
+
+
 def calculate_loss(network_output, label_policy, label_value, label_reward, loss_scale, turn_sign=None):
     # policy (mask out PCR fast-search plies whose label_policy is all zeros; average over full batch B
     # per KataGo PCR so masked plies contribute 0 without 1/p gradient amplification)
@@ -970,7 +986,16 @@ def calculate_loss(network_output, label_policy, label_value, label_reward, loss
     loss_policy = (per_sample_policy * loss_scale * policy_mask).mean()
 
     # value (trains on 100% of plies, both full-search and fast-search)
-    if "wdl_logit" in network_output:
+    if "value_cat_logit" in network_output:
+        if turn_sign is None:
+            raise ValueError("turn_sign is required when training with categorical HL-Gauss value head")
+        z_own = (label_value.squeeze(1).float() * turn_sign.float()).clamp(-1.0, 1.0)
+        cat_logits = network_output["value_cat_logit"].float()
+        sigma_ratio = float(py.get_nn_value_hl_gauss_sigma_ratio()) if hasattr(py, "get_nn_value_hl_gauss_sigma_ratio") else 0.75
+        cat_target = hl_gauss_targets(z_own, cat_logits.shape[-1], sigma_ratio=sigma_ratio)
+        cat_log_probs = nn.functional.log_softmax(cat_logits, dim=-1)
+        loss_value = (nn.functional.kl_div(cat_log_probs, cat_target, reduction='none').sum(dim=-1) * loss_scale.float()).mean()
+    elif "wdl_logit" in network_output:
         if turn_sign is None:
             raise ValueError("turn_sign is required when training with WDL value head")
         # Convert P1-perspective discounted target z in [-1, 1] to current-player WDL soft target
@@ -1063,6 +1088,9 @@ def calculate_policy_and_value_diagnostics(network_output, label_policy, label_v
         if "wdl_logit" in network_output:
             wdl_probs = torch.softmax(network_output["wdl_logit"].detach().float(), dim=-1)
             result["wdl_draw_prob"] = wdl_probs[:, 1].mean()
+        if "value_cat_logit" in network_output:
+            cat_lp = nn.functional.log_softmax(network_output["value_cat_logit"].detach().float(), dim=-1)
+            result["cat_value_entropy"] = -(cat_lp.exp() * cat_lp).sum(dim=-1).mean()
     return result
 
 

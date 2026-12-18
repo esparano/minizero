@@ -228,6 +228,7 @@ private:
     int landing_bucket_mode_;
     int feature_version_ = 1;
     float timeout_margin_base_ = -1.0f;
+    float timeout_reward_ = 1.0f;
     bool timeout_is_draw_ = false;
     bool is_g3_rules_ = false;
     std::vector<int32_t> game_mode_pool_;

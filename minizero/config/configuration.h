@@ -121,6 +121,8 @@ extern int nn_multiselect_hidden_dim;
 extern std::string nn_entity_slice_mode;
 extern bool nn_use_bf16;
 extern bool nn_use_wdl_value_head;
+extern int nn_num_value_bins;
+extern float nn_value_hl_gauss_sigma_ratio;
 extern float nn_margin_utility_weight;
 
 // environment parameters
@@ -166,6 +168,7 @@ extern bool env_galcon_dynamic_horizon;
 extern bool env_galcon_dynamic_gamma;
 extern int env_galcon_feature_version;
 extern float env_galcon_timeout_margin_base;
+extern float env_galcon_timeout_reward;
 extern bool env_galcon_timeout_is_draw;
 extern std::string env_galcon_rules_profile;
 extern std::string env_galcon_game_mode;

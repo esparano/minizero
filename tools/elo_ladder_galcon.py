@@ -713,13 +713,18 @@ class MiniZeroEloDaemon:
         assert mz_py.load_config_file(str(self.cfg_path)), f"Failed to load cfg {self.cfg_path}"
         self.sgf_env = mz_py.Environment()
         self.sgf_metrics_cfg = GalconMetricsConfig.from_cfg_file(self.cfg_path)
+        cfg_kv = _parse_cfg_kv(self.cfg_path)
         needs_eval_override = (
             abs(self._sim_spec.tick_dt - self._cfg_sim_spec.tick_dt) > 1e-9
             or self._sim_spec.max_ticks != self._cfg_sim_spec.max_ticks
             or (
                 self.benchmark_pool is not None
                 and self.benchmark_pool.arena_sim_config is not None
-                and _parse_cfg_kv(self.cfg_path).get("env_galcon_timeout_is_draw", "false").lower() in ("1", "true", "yes", "on")
+                and (
+                    cfg_kv.get("env_galcon_timeout_is_draw", "false").lower() in ("1", "true", "yes", "on")
+                    or abs(float(cfg_kv.get("env_galcon_timeout_reward", "1.0")) - 1.0) > 1e-6
+                    or float(cfg_kv.get("env_galcon_timeout_margin_base", "-1.0")) >= 0.0
+                )
             )
         )
         if needs_eval_override:
@@ -728,6 +733,7 @@ class MiniZeroEloDaemon:
                 f"env_galcon_max_episode_steps={self._sim_spec.max_ticks}:"
                 f"env_galcon_physics_substeps={self._sim_spec.physics_substeps}:"
                 f"env_galcon_timeout_is_draw=false:"
+                f"env_galcon_timeout_reward=1.0:"
                 f"env_galcon_timeout_margin_base=-1.0"
             )
             assert mz_py.load_config_string(eval_override), f"Failed to apply eval override: {eval_override}"

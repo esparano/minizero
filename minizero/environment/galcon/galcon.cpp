@@ -684,6 +684,7 @@ void GalconEnv::initConfig()
     landing_bucket_mode_ = config::env_galcon_landing_buckets;
     feature_version_ = config::env_galcon_feature_version;
     timeout_margin_base_ = config::env_galcon_timeout_margin_base;
+    timeout_reward_ = config::env_galcon_timeout_reward;
     timeout_is_draw_ = config::env_galcon_timeout_is_draw;
     {
         const std::string rp = trimLower(config::env_galcon_rules_profile);
@@ -853,6 +854,7 @@ GalconEnv::GalconEnv(const GalconEnv& other)
       landing_bucket_mode_(other.landing_bucket_mode_),
       feature_version_(other.feature_version_),
       timeout_margin_base_(other.timeout_margin_base_),
+      timeout_reward_(other.timeout_reward_),
       timeout_is_draw_(other.timeout_is_draw_),
       is_g3_rules_(other.is_g3_rules_),
       game_mode_pool_(other.game_mode_pool_),
@@ -943,6 +945,7 @@ GalconEnv& GalconEnv::operator=(const GalconEnv& other)
     landing_bucket_mode_ = other.landing_bucket_mode_;
     feature_version_ = other.feature_version_;
     timeout_margin_base_ = other.timeout_margin_base_;
+    timeout_reward_ = other.timeout_reward_;
     timeout_is_draw_ = other.timeout_is_draw_;
     is_g3_rules_ = other.is_g3_rules_;
     game_mode_pool_ = other.game_mode_pool_;
@@ -1040,6 +1043,7 @@ GalconEnv::GalconEnv(GalconEnv&& other) noexcept
       landing_bucket_mode_(other.landing_bucket_mode_),
       feature_version_(other.feature_version_),
       timeout_margin_base_(other.timeout_margin_base_),
+      timeout_reward_(other.timeout_reward_),
       timeout_is_draw_(other.timeout_is_draw_),
       is_g3_rules_(other.is_g3_rules_),
       game_mode_pool_(std::move(other.game_mode_pool_)),
@@ -1132,6 +1136,7 @@ GalconEnv& GalconEnv::operator=(GalconEnv&& other) noexcept
     landing_bucket_mode_ = other.landing_bucket_mode_;
     feature_version_ = other.feature_version_;
     timeout_margin_base_ = other.timeout_margin_base_;
+    timeout_reward_ = other.timeout_reward_;
     timeout_is_draw_ = other.timeout_is_draw_;
     is_g3_rules_ = other.is_g3_rules_;
     game_mode_pool_ = std::move(other.game_mode_pool_);
@@ -2021,7 +2026,8 @@ void GalconEnv::updateTerminalState()
             if (winner_ == Player::kPlayerNone) {
                 terminal_score_ = 0.0f;
             } else if (timeout_margin_base_ < 0.0f) {
-                terminal_score_ = (winner_ == Player::kPlayer1) ? 1.0f : -1.0f;
+                const float mag = std::max(0.0f, std::min(1.0f, timeout_reward_));
+                terminal_score_ = (winner_ == Player::kPlayer1) ? mag : -mag;
             } else {
                 const double base = std::max(0.0, std::min(1.0, static_cast<double>(timeout_margin_base_)));
                 double margin = 0.0;
