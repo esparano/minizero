@@ -129,3 +129,8 @@ To prevent endless matches on identical/near-tied checkpoints AND keep the true 
 1. **Atari-style 3–5 frame stacking / hidden fleet-shape features:** Omniscient ground-truth ship physics (`true_hx/hy`, heading dispersion, front/tail ETA errors, spread, split flags) gave **`-0.0015` total loss (`0.1%`)** in fine-tuning and **`+0.0016` (no gain)** from scratch, even on turning (`>=45°`), skewed (`>=0.40s`), and split-fleet subsets.
 2. **Capacity-aware `MultiselectPctHead` re-architecture (for now):** Adding `sel_cnt`, `total_sel_ships`, and overkill ratio did not improve `%` accuracy or 0-sim Elo (`2259.2` vs. `2268.7`), as nearby `%` buckets have flat Q-values and SP explores `%` at `pct_temp=2.5`.
 3. **Freezing the Transformer trunk during Stage 4 distillation:** Fails across all search budgets (`+10.9` vs. `+77.2` at 0-sim; `-58.5` vs. `+29.0` at 14-sim; `-29.0` vs. `+154.1` at 50-sim).
+
+---
+
+## Low-Priority Experiment Ideas (Backlog)
+1. **Network-predicted search / exploration hyperparameters (value uncertainty or adaptive compute):** Add a lightweight auxiliary head predicting state-dependent MCTS exploration scaling (e.g., per-state `actor_gumbel_sigma_scale_c` or value-variance / sharpness) or adaptive simulation budget for real-time play (spending fewer sims on quiet ticks and more on sharp tactical frames). Low priority until higher-leverage training/G3 milestones are done.
