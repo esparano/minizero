@@ -36,10 +36,13 @@
   .kpi {
     background: var(--card); border: 1px solid var(--border); border-radius: 10px;
     padding: 14px 16px; display: flex; flex-direction: column; gap: 4px;
+    min-height: 118px; min-width: 0; overflow: hidden;
   }
-  .kpi .label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
-  .kpi .val { font-size: 22px; font-weight: 700; }
-  .kpi .sub { font-size: 12px; color: var(--muted); }
+  .kpi .label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .kpi .val { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .kpi .sub { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .kpi .kpi-extra { margin-top: 4px; min-height: 28px; display: flex; flex-direction: column; justify-content: flex-start; min-width: 0; }
+  .kpi .kpi-extra-line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 17px; height: 17px; }
 
   section.panel {
     background: var(--card); border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
@@ -61,11 +64,11 @@
   button.primary:hover { background: #6eb0ff; }
   button.danger { background: rgba(248, 81, 73, .16); border-color: rgba(248, 81, 73, .45); color: #ff8e87; }
   button.danger:hover { background: rgba(248, 81, 73, .28); }
-  button.sm { padding: 3px 8px; font-size: 12px; }
+  button.sm { padding: 3px 8px; font-size: 12px; white-space: nowrap; }
 
   .badge {
     display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px;
-    font-size: 11px; font-weight: 600; border: 1px solid transparent;
+    font-size: 11px; font-weight: 600; border: 1px solid transparent; white-space: nowrap; line-height: 1.35;
   }
   .b-green { background: rgba(63,185,80,.15); color: #56d364; border-color: rgba(63,185,80,.35); }
   .b-amber { background: rgba(210,153,34,.15); color: #e3b341; border-color: rgba(210,153,34,.35); }
@@ -75,26 +78,65 @@
   .b-muted { background: rgba(139,152,171,.12); color: var(--muted); border-color: rgba(139,152,171,.25); }
 
   table { width: 100%; border-collapse: collapse; }
-  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: middle; }
-  th { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); font-weight: 600; }
+  th, td { text-align: left; padding: 10px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; font-variant-numeric: tabular-nums; }
+  th { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); font-weight: 600; white-space: nowrap; }
   tr:last-child td { border-bottom: none; }
 
-  .bar { width: 110px; height: 7px; background: #263144; border-radius: 999px; overflow: hidden; display: inline-block; vertical-align: middle; }
+  table.exp-table { table-layout: fixed; min-width: 1160px; }
+  table.exp-table th, table.exp-table td { padding: 10px 8px; }
+  table.exp-table .bar { width: 88px; }
+  table.exp-table tbody tr { height: 62px; }
+  .cell-stack { display: flex; flex-direction: column; justify-content: center; gap: 3px; min-width: 0; }
+  .cell-main {
+    display: flex; align-items: center; gap: 6px; min-width: 0;
+    height: 22px; line-height: 22px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .cell-sub {
+    height: 18px; line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .trunc { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .nowrap { white-space: nowrap; }
+  .prio-val { display: inline-block; min-width: 38px; text-align: center; margin: 0 4px; }
+  .btn-toggle-run { min-width: 52px; text-align: center; }
+
+  .bar { width: 110px; height: 7px; background: #263144; border-radius: 999px; overflow: hidden; display: inline-block; vertical-align: middle; flex-shrink: 0; }
   .bar > span { display: block; height: 100%; background: var(--accent); }
   .bar.green > span { background: var(--green); }
 
   .fleet-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 12px; }
   .vm-card {
     background: var(--card2); border: 1px solid var(--border); border-radius: 8px;
-    padding: 12px 14px; display: flex; flex-direction: column; gap: 8px;
+    padding: 12px 14px; display: flex; flex-direction: column; gap: 6px; min-width: 0;
   }
-  .vm-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .vm-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 24px; min-width: 0; }
+  .vm-head > .badge { flex-shrink: 0; }
+  .vm-title { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; }
+  .vm-stat-line {
+    height: 18px; line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    font-size: 11.5px;
+  }
+  .vm-err-line {
+    height: 18px; line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    color: var(--red); font-size: 11.5px;
+  }
+  .vm-foot { display: flex; justify-content: flex-end; margin-top: auto; padding-top: 2px; }
   .slot-row {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 6px 8px; background: var(--card); border: 1px solid var(--border); border-radius: 6px; font-size: 12px;
+    padding: 0 8px; height: 32px; background: var(--card); border: 1px solid var(--border); border-radius: 6px; font-size: 12px;
+    white-space: nowrap; min-width: 0;
+  }
+  .slot-left { display: inline-flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; }
+  .slot-exp-badge { max-width: 145px; overflow: hidden; text-overflow: ellipsis; display: inline-block; vertical-align: middle; }
+  .slot-right { flex-shrink: 0; white-space: nowrap; }
+  #op-gate-status { display: inline-block; min-width: 175px; white-space: nowrap; }
+  #local-gpu-sp-count { display: inline-block; min-width: 58px; white-space: nowrap; }
+  #fleet-event {
+    margin-bottom: 12px; height: 20px; line-height: 20px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .controls-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  .ctrl-group { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; font-variant-numeric: tabular-nums; }
   a { color: var(--accent); text-decoration: none; }
   a:hover { text-decoration: underline; }
 
@@ -221,14 +263,24 @@
       </div>
     </div>
     <div class="panel-body" style="padding:0; overflow-x:auto;">
-      <table>
+      <table class="exp-table">
+        <colgroup>
+          <col style="width:21%;" />
+          <col style="width:8.5%;" />
+          <col style="width:22.5%;" />
+          <col style="width:15.5%;" />
+          <col style="width:6%;" />
+          <col style="width:6.5%;" />
+          <col style="width:9%;" />
+          <col style="width:11%;" />
+        </colgroup>
         <thead>
           <tr>
             <th>Experiment</th>
             <th>Status</th>
             <th>Progress</th>
             <th>SP / OP Balance</th>
-            <th>Assigned SP Slots</th>
+            <th>SP Slots</th>
             <th>Frozen Elo</th>
             <th>Priority</th>
             <th>Actions</th>
@@ -283,23 +335,29 @@
         </select>
         <button type="button" class="danger sm" onclick="stopAllLocalWorkers()" title="Stop all local GPU and CPU SP workers">Stop All Local</button>
         <span class="muted">|</span>
-        <label class="muted">Colab Auto-Max:</label>
-        <input type="checkbox" id="auto-scale-cb" onchange="updateFleetConfig()" />
-        <label class="muted">Target VMs:</label>
-        <select id="target-vms-select" onchange="updateFleetConfig()">
-          <option value="0">0</option>
-          <option value="1">1</option>
-          <option value="2">2</option>
-          <option value="3">3</option>
-          <option value="4">4</option>
-        </select>
-        <label class="muted">T4-HighMem Fallback:</label>
-        <input type="checkbox" id="t4-fallback-cb" onchange="updateFleetConfig()" />
+        <span class="ctrl-group">
+          <label class="muted">Colab Auto-Max:</label>
+          <input type="checkbox" id="auto-scale-cb" onchange="updateFleetConfig()" />
+        </span>
+        <span class="ctrl-group">
+          <label class="muted">Target VMs:</label>
+          <select id="target-vms-select" onchange="updateFleetConfig()">
+            <option value="0">0</option>
+            <option value="1">1</option>
+            <option value="2">2</option>
+            <option value="3">3</option>
+            <option value="4">4</option>
+          </select>
+        </span>
+        <span class="ctrl-group">
+          <label class="muted">T4-HighMem Fallback:</label>
+          <input type="checkbox" id="t4-fallback-cb" onchange="updateFleetConfig()" />
+        </span>
         <button type="button" class="danger sm" onclick="stopAllVms()">Stop All Colab VMs</button>
       </div>
     </div>
     <div class="panel-body">
-      <div id="fleet-event" class="mono muted" style="margin-bottom:12px;"></div>
+      <div id="fleet-event" class="mono muted"></div>
       <div class="fleet-grid" id="fleet-grid"></div>
     </div>
   </section>
@@ -584,18 +642,18 @@ function render(s) {
   const cpuTopo = lc.physical_cores ? `${lc.physical_cores}C / ${lc.cores}T` : `${lc.cores ?? '?'}T`;
 
   const gpuExtra = vramPct != null
-    ? `<div class="mono" style="margin-top:4px; display:flex; align-items:center; justify-content:space-between; gap:6px;">
-         <span>VRAM <b>${vramUsedGb} / ${vramTotalGb} GB</b> (${vramPct}%)</span>
-       </div>
-       <div class="bar" style="width:100%; margin-top:3px;"><span style="width:${vramPct}%; background:${vramPct > 85 ? 'var(--red)' : 'var(--purple)'};"></span></div>`
-    : '';
+    ? `<div class="kpi-extra">
+         <div class="mono kpi-extra-line" title="VRAM ${vramUsedGb} / ${vramTotalGb} GB (${vramPct}%)">VRAM <b>${vramUsedGb} / ${vramTotalGb} GB</b> (${vramPct}%)</div>
+         <div class="bar" style="width:100%; margin-top:4px;"><span style="width:${vramPct}%; background:${vramPct > 85 ? 'var(--red)' : 'var(--purple)'};"></span></div>
+       </div>`
+    : `<div class="kpi-extra"><div class="mono muted kpi-extra-line">VRAM —</div></div>`;
 
   const ramExtra = ramPct != null
-    ? `<div class="mono" style="margin-top:4px; display:flex; align-items:center; justify-content:space-between; gap:6px;">
-         <span>RAM <b>${lc.ram_used_gb} / ${lc.ram_total_gb} GB</b> (${ramPct}%)</span>
-       </div>
-       <div class="bar" style="width:100%; margin-top:3px;"><span style="width:${ramPct}%; background:${ramPct > 85 ? 'var(--red)' : 'var(--green)'};"></span></div>`
-    : '';
+    ? `<div class="kpi-extra">
+         <div class="mono kpi-extra-line" title="RAM ${lc.ram_used_gb} / ${lc.ram_total_gb} GB (${ramPct}%)">RAM <b>${lc.ram_used_gb} / ${lc.ram_total_gb} GB</b> (${ramPct}%)</div>
+         <div class="bar" style="width:100%; margin-top:4px;"><span style="width:${ramPct}%; background:${ramPct > 85 ? 'var(--red)' : 'var(--green)'};"></span></div>
+       </div>`
+    : `<div class="kpi-extra"><div class="mono muted kpi-extra-line">RAM —</div></div>`;
 
   const colabGpm = s.workers
     .filter(w => w.is_colab)
@@ -604,8 +662,8 @@ function render(s) {
     ? ((usage.rate_per_hr / (colabGpm * 60)) * 1000).toFixed(2)
     : null;
   const cuExtra = fleetCuPer1k != null
-    ? `<div class="mono" style="margin-top:4px; color:var(--accent);"><b>${fleetCuPer1k} CU / 1k games</b> (${colabGpm.toFixed(1)} g/m Colab)</div>`
-    : '';
+    ? `<div class="kpi-extra"><div class="mono kpi-extra-line" style="color:var(--accent);" title="${fleetCuPer1k} CU / 1k games (${colabGpm.toFixed(1)} g/m Colab)"><b>${fleetCuPer1k} CU/1k</b> · ${colabGpm.toFixed(1)} g/m</div></div>`
+    : `<div class="kpi-extra"><div class="mono muted kpi-extra-line">— CU/1k</div></div>`;
 
   const kpis = [
     { label: 'Active Experiments', val: `${s.totals.running_experiments} / ${s.experiments.length}`, sub: 'Managed + Attached' },
@@ -616,7 +674,7 @@ function render(s) {
     { label: 'Local CPU & RAM', val: lc.cpu_pct != null ? `${lc.cpu_pct.toFixed(0)}%` : '—', sub: `${cpuTopo}` + (lc.load_1m != null ? ` · load ${lc.load_1m}` : ''), extraHtml: ramExtra },
   ];
   document.getElementById('kpi-grid').innerHTML = kpis.map(k =>
-    `<div class="kpi"><div class="label">${esc(k.label)}</div><div class="val">${esc(k.val)}</div><div class="sub">${esc(k.sub)}</div>${k.extraHtml || ''}</div>`
+    `<div class="kpi"><div class="label">${esc(k.label)}</div><div class="val" title="${esc(k.val)}">${esc(k.val)}</div><div class="sub" title="${esc(k.sub)}">${esc(k.sub)}</div>${k.extraHtml || '<div class="kpi-extra"></div>'}</div>`
   ).join('');
 
   // Experiments Table
@@ -631,44 +689,62 @@ function render(s) {
       const stCls = e.status === 'running' ? (rel.sp_running ? 'b-green' : 'b-amber') : (e.status === 'completed' ? 'b-blue' : 'b-muted');
       const stTxt = e.status === 'running' ? (rel.sp_running ? 'SP Running' : (tel.op_in_flight ? 'OP Waiting' : 'Connecting')) : e.status;
 
-      let balHtml = '<span class="muted">—</span>';
-      if (tel.last_sp_time_s != null && tel.last_op_time_s != null) {
-        const b = tel.actor_learner_balance;
-        const bCls = b < -0.25 ? 'b-red' : (b > 0.2 ? 'b-blue' : 'b-green');
-        const bTag = b < -0.25 ? 'SP-starved' : (b > 0.2 ? 'OP-bound' : 'Balanced');
-        balHtml = `<span class="badge ${bCls}">${bTag}</span><div class="mono muted">SP ${tel.last_sp_time_s}s · OP ${tel.last_op_time_s}s</div>`;
-      } else if (tel.op_in_flight) {
-        balHtml = `<span class="badge b-purple">OP running</span>`;
+      let balMain = '<span class="muted">—</span>';
+      let balSub = '&nbsp;';
+      let balTitle = '';
+      if (e.status === 'running') {
+        if (tel.last_sp_time_s != null && tel.last_op_time_s != null) {
+          const b = tel.actor_learner_balance;
+          const bCls = b < -0.25 ? 'b-red' : (b > 0.2 ? 'b-blue' : 'b-green');
+          const bTag = b < -0.25 ? 'SP-starved' : (b > 0.2 ? 'OP-bound' : 'Balanced');
+          balMain = `<span class="badge ${bCls}">${bTag}</span>`;
+          balTitle = `SP ${tel.last_sp_time_s}s · OP ${tel.last_op_time_s}s`;
+          balSub = esc(balTitle);
+        } else if (tel.op_in_flight) {
+          balMain = `<span class="badge b-purple">OP running</span>`;
+        }
       }
+      const balHtml = `<div class="cell-stack"><div class="cell-main">${balMain}</div><div class="cell-sub mono muted" title="${esc(balTitle)}">${balSub}</div></div>`;
 
       const eloHtml = tel.elo_rating != null
-        ? `<b>${tel.elo_rating}</b><div class="mono muted">@ ${tel.elo_step ?? '?'}</div>`
-        : `<span class="muted">—</span>`;
+        ? `<div class="cell-stack"><div class="cell-main"><b>${tel.elo_rating}</b></div><div class="cell-sub mono muted">@ ${tel.elo_step ?? '?'}</div></div>`
+        : `<div class="cell-stack"><div class="cell-main"><span class="muted">—</span></div><div class="cell-sub mono muted">&nbsp;</div></div>`;
 
       const nextAction = e.status === 'running'
-        ? `<button class="sm" onclick="expAction('${esc(e.exp_id)}','pause')">Pause</button>`
-        : `<button class="sm primary" onclick="expAction('${esc(e.exp_id)}','resume')">Start</button>`;
+        ? `<button class="sm btn-toggle-run" onclick="expAction('${esc(e.exp_id)}','pause')">Pause</button>`
+        : `<button class="sm primary btn-toggle-run" onclick="expAction('${esc(e.exp_id)}','resume')">Start</button>`;
+
+      const progSub = `iter SP: ${tel.sp_collected || 0}/${tel.sp_target || 50} · +${rel.games_injected || 0} remote (${rel.games_per_min || 0} g/m)`;
 
       return `<tr>
         <td>
-          <b>${esc(e.exp_id)}</b> <span class="badge b-muted">${esc(e.mode)}</span>
-          <div class="mono muted">:${esc(e.port)} · step ${esc(rel.model_iter ?? tel.model_step ?? 0)}</div>
+          <div class="cell-stack">
+            <div class="cell-main">
+              <b class="trunc" title="${esc(e.exp_id)}">${esc(e.exp_id)}</b>
+              <span class="badge b-muted" style="flex-shrink:0;">${esc(e.mode)}</span>
+            </div>
+            <div class="cell-sub mono muted">:${esc(e.port)} · step ${esc(rel.model_iter ?? tel.model_step ?? 0)}</div>
+          </div>
         </td>
-        <td><span class="badge ${stCls}">${esc(stTxt)}</span></td>
+        <td class="nowrap"><span class="badge ${stCls}">${esc(stTxt)}</span></td>
         <td>
-          <div class="bar green"><span style="width:${pct}%"></span></div>
-          <span class="mono"> ${tel.current_iteration || 0}/${e.end_iter}</span>
-          <div class="mono muted">iter SP: ${tel.sp_collected || 0}/${tel.sp_target || 50} · +${rel.games_injected || 0} remote (${rel.games_per_min || 0} g/m)</div>
+          <div class="cell-stack">
+            <div class="cell-main">
+              <div class="bar green"><span style="width:${pct}%"></span></div>
+              <span class="mono">${tel.current_iteration || 0}/${e.end_iter}</span>
+            </div>
+            <div class="cell-sub mono muted" title="${esc(progSub)}">${esc(progSub)}</div>
+          </div>
         </td>
         <td>${balHtml}</td>
-        <td><b>${e.assigned_slots || 0}</b> slots</td>
+        <td class="nowrap"><b>${e.assigned_slots || 0}</b> slots</td>
         <td>${eloHtml}</td>
-        <td>
+        <td class="nowrap">
           <button class="sm" onclick="expAction('${esc(e.exp_id)}','priority',{priority:Math.max(0.1,+(${e.priority}-0.1).toFixed(1))})">-</button>
-          <span class="mono" style="margin:0 6px;">${e.priority.toFixed(1)}x</span>
+          <span class="mono prio-val">${e.priority.toFixed(1)}x</span>
           <button class="sm" onclick="expAction('${esc(e.exp_id)}','priority',{priority:Math.min(10,+(${e.priority}+0.1).toFixed(1))})">+</button>
         </td>
-        <td style="white-space:nowrap;">
+        <td class="nowrap">
           ${nextAction}
           <button class="sm danger" onclick="if(confirm('Remove ${esc(e.exp_id)} from cluster?')) expAction('${esc(e.exp_id)}','delete')">Remove</button>
         </td>
@@ -677,9 +753,11 @@ function render(s) {
   }
 
   // Fleet & Workers
-  document.getElementById('fleet-event').textContent =
-    `Fleet status: ${s.fleet.last_event}` +
+  const fleetEvtEl = document.getElementById('fleet-event');
+  const fleetEvtTxt = `Fleet status: ${s.fleet.last_event}` +
     (s.fleet.next_provision_in_s > 0 ? ` · next provision probe in ${fmtDur(s.fleet.next_provision_in_s)}` : '');
+  fleetEvtEl.textContent = fleetEvtTxt;
+  fleetEvtEl.title = fleetEvtTxt;
 
   const workerBySession = {};
   const standaloneWorkers = [];
@@ -697,37 +775,45 @@ function render(s) {
       : `<span class="badge b-purple">${esc(vm.state)}</span>`;
     const slotsHtml = w
       ? w.slots.map(sl => `<div class="slot-row">
-          <span><b>Slot ${sl.slot_idx}</b> &rarr; ${sl.leased_exp_id ? `<span class="badge b-blue">${esc(sl.leased_exp_id)}</span>` : '<span class="muted">Idle</span>'}</span>
-          <span class="mono">${sl.games_per_min} g/m ${sl.model_iter != null ? `· @${sl.model_iter}` : ''}</span>
+          <span class="slot-left"><b>Slot ${sl.slot_idx}</b> &rarr; ${sl.leased_exp_id ? `<span class="badge b-blue slot-exp-badge" title="${esc(sl.leased_exp_id)}">${esc(sl.leased_exp_id)}</span>` : '<span class="muted">Idle</span>'}</span>
+          <span class="mono slot-right">${sl.games_per_min} g/m ${sl.model_iter != null ? `· @${sl.model_iter}` : ''}</span>
         </div>`).join('')
-      : `<div class="muted mono">Waiting for worker agent registration (${esc(vm.bootstrap_mode || 'bootstrapping')})...</div>`;
+      : `<div class="muted mono vm-stat-line" style="height:32px; line-height:32px;">Waiting for worker agent registration (${esc(vm.bootstrap_mode || 'bootstrapping')})...</div>`;
     const sys = w ? (w.sys || {}) : {};
     const vmCores = w ? Number(w.cpu_count || 0) : 0;
     const vmCpuPct = sys.cpu_pct != null
       ? Math.round(Number(sys.cpu_pct))
       : (sys.cpu_load_1m != null && vmCores > 0 ? Math.min(100, Math.round(100 * Number(sys.cpu_load_1m) / vmCores)) : null);
-    const vmCpuTxt = vmCpuPct != null
-      ? ` · CPU ${vmCpuPct}%${sys.cpu_load_1m != null ? ` (${Number(sys.cpu_load_1m).toFixed(1)}/${vmCores || '?'}T)` : ''}`
-      : (sys.cpu_load_1m != null ? ` · Load ${Number(sys.cpu_load_1m).toFixed(1)}` : '');
+    const vmTelParts = [];
+    if (vmCpuPct != null) {
+      vmTelParts.push(`CPU ${vmCpuPct}%${sys.cpu_load_1m != null ? ` (${Number(sys.cpu_load_1m).toFixed(1)}/${vmCores || '?'}T)` : ''}`);
+    } else if (sys.cpu_load_1m != null) {
+      vmTelParts.push(`Load ${Number(sys.cpu_load_1m).toFixed(1)}`);
+    }
+    if (sys.gpu_util != null) vmTelParts.push(`GPU ${sys.gpu_util}%`);
+    if (sys.vram_used_mb != null) vmTelParts.push(`VRAM ${(sys.vram_used_mb/1024).toFixed(1)}/${(sys.vram_total_mb/1024).toFixed(1)}G`);
+    const vmTelTxt = vmTelParts.length ? vmTelParts.join(' · ') : 'Telemetry pending...';
+
     const tierCuHr = vm.tier_gpu === 'L4' ? 2.73 : (vm.tier_gpu === 'T4' ? (vm.high_mem ? 2.17 : 1.32) : null);
     const vmGpm = w ? w.slots.reduce((a, sl) => a + Number(sl.games_per_min || 0), 0) : 0;
     const vmCu1k = (tierCuHr != null && vmGpm > 0) ? ((tierCuHr / (vmGpm * 60)) * 1000).toFixed(2) : null;
+    const vmCuHtml = vmCu1k != null
+      ? `<div class="mono vm-stat-line" style="color:var(--accent);" title="${vmCu1k} CU / 1k games · ${vmGpm.toFixed(1)} g/m (${tierCuHr.toFixed(2)} CU/hr)"><b>${vmCu1k} CU / 1k games</b> · ${vmGpm.toFixed(1)} g/m (${tierCuHr.toFixed(2)} CU/hr)</div>`
+      : `<div class="mono muted vm-stat-line">${tierCuHr != null ? `— CU / 1k games · ${vmGpm.toFixed(1)} g/m (${tierCuHr.toFixed(2)} CU/hr)` : '—'}</div>`;
     cards.push(`<div class="vm-card">
       <div class="vm-head">
-        <div><b>${esc(vm.session_name)}</b> <span class="badge b-blue">${esc(vm.tier_gpu)}${vm.high_mem ? ' HM' : ''}</span></div>
+        <div class="vm-title"><b class="trunc" title="${esc(vm.session_name)}">${esc(vm.session_name)}</b> <span class="badge b-blue" style="flex-shrink:0;">${esc(vm.tier_gpu)}${vm.high_mem ? ' HM' : ''}</span></div>
         ${stBadge}
       </div>
-      <div class="mono muted">
+      <div class="mono muted vm-stat-line">
         Uptime ${fmtDur(vm.uptime_s)} / ${s.fleet.max_vm_hours}h
         <span class="bar" style="width:70px; margin-left:6px;"><span style="width:${pctAge}%"></span></span>
-        ${vmCpuTxt}
-        ${sys.gpu_util != null ? ` · GPU ${sys.gpu_util}%` : ''}
-        ${sys.vram_used_mb != null ? ` · VRAM ${(sys.vram_used_mb/1024).toFixed(1)}/${(sys.vram_total_mb/1024).toFixed(1)} GB` : ''}
       </div>
-      ${vmCu1k != null ? `<div class="mono" style="color:var(--accent);"><b>${vmCu1k} CU / 1k games</b> · ${vmGpm.toFixed(1)} g/m (${tierCuHr.toFixed(2)} CU/hr)</div>` : ''}
+      <div class="mono muted vm-stat-line" title="${esc(vmTelTxt)}">${esc(vmTelTxt)}</div>
+      ${vmCuHtml}
       ${slotsHtml}
-      ${vm.last_error ? `<div class="mono" style="color:var(--red);">${esc(vm.last_error)}</div>` : ''}
-      <div style="display:flex; justify-content:flex-end;">
+      ${vm.last_error ? `<div class="mono vm-err-line" title="${esc(vm.last_error)}">${esc(vm.last_error)}</div>` : ''}
+      <div class="vm-foot">
         <button class="sm danger" onclick="stopVm('${esc(vm.session_name)}')">Stop VM</button>
       </div>
     </div>`);
@@ -736,23 +822,30 @@ function render(s) {
   for (const w of standaloneWorkers) {
     const sys = w.sys || {};
     const slotsHtml = w.slots.map(sl => `<div class="slot-row">
-      <span><b>Slot ${sl.slot_idx}</b> &rarr; ${sl.leased_exp_id ? `<span class="badge b-blue">${esc(sl.leased_exp_id)}</span>` : '<span class="muted">Idle</span>'}</span>
-      <span class="mono">${sl.games_per_min} g/m ${sl.model_iter != null ? `· @${sl.model_iter}` : ''}</span>
+      <span class="slot-left"><b>Slot ${sl.slot_idx}</b> &rarr; ${sl.leased_exp_id ? `<span class="badge b-blue slot-exp-badge" title="${esc(sl.leased_exp_id)}">${esc(sl.leased_exp_id)}</span>` : '<span class="muted">Idle</span>'}</span>
+      <span class="mono slot-right">${sl.games_per_min} g/m ${sl.model_iter != null ? `· @${sl.model_iter}` : ''}</span>
     </div>`).join('');
     const allocTxt = w.sp_threads != null
       ? `${w.num_slots > 1 ? `${w.num_slots}×` : ''}${w.sp_threads}T` + (w.sp_batch != null ? ` · batch ${w.sp_batch}` : '')
       : `${w.cpu_count}T host`;
-    const memTxt = sys.vram_used_mb != null
-      ? ` · VRAM ${(sys.vram_used_mb/1024).toFixed(1)}/${(sys.vram_total_mb/1024).toFixed(1)} GB`
-      : (sys.rss_mb != null ? ` · RAM ${sys.rss_mb >= 1024 ? (sys.rss_mb/1024).toFixed(1) + ' GB' : Math.round(sys.rss_mb) + ' MB'}` : '');
+    const statLine1 = `${allocTxt} · ${w.games_uploaded} games sent`;
+    const stat2Parts = [];
+    if (sys.gpu_util != null) stat2Parts.push(`GPU ${sys.gpu_util}%`);
+    if (sys.vram_used_mb != null) {
+      stat2Parts.push(`VRAM ${(sys.vram_used_mb/1024).toFixed(1)}/${(sys.vram_total_mb/1024).toFixed(1)} GB`);
+    } else if (sys.rss_mb != null) {
+      stat2Parts.push(`RAM ${sys.rss_mb >= 1024 ? (sys.rss_mb/1024).toFixed(1) + ' GB' : Math.round(sys.rss_mb) + ' MB'}`);
+    }
+    const statLine2 = stat2Parts.length ? stat2Parts.join(' · ') : '—';
     cards.push(`<div class="vm-card">
       <div class="vm-head">
-        <div><b>${esc(w.worker_id)}</b> <span class="badge b-muted">${esc(w.accelerator)}</span></div>
-        <span class="badge b-green" title="Last heartbeat received ${w.last_seen_s}s ago">Online · hb ${w.last_seen_s}s</span>
+        <div class="vm-title"><b class="trunc" title="${esc(w.worker_id)}">${esc(w.worker_id)}</b> <span class="badge b-muted" style="flex-shrink:0;">${esc(w.accelerator)}</span></div>
+        <span class="badge b-green" style="flex-shrink:0;" title="Last heartbeat received ${w.last_seen_s}s ago">Online · hb ${w.last_seen_s}s</span>
       </div>
-      <div class="mono muted">${esc(allocTxt)}${esc(memTxt)} · ${w.games_uploaded} games sent${sys.gpu_util != null ? ` · GPU ${sys.gpu_util}%` : ''}</div>
+      <div class="mono muted vm-stat-line" title="${esc(statLine1)}">${esc(statLine1)}</div>
+      <div class="mono muted vm-stat-line" title="${esc(statLine2)}">${esc(statLine2)}</div>
       ${slotsHtml}
-      <div style="display:flex; justify-content:flex-end;">
+      <div class="vm-foot">
         <button class="sm danger" onclick="stopWorker('${esc(w.worker_id)}')">Stop Worker</button>
       </div>
     </div>`);
