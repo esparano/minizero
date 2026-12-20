@@ -151,6 +151,10 @@ class GalconBehaviorTracker:
         self._redirects: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
         self._planet_sends: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
         self._send_frac_sum: Dict[int, float] = {PLAYER_1: 0.0, PLAYER_2: 0.0}
+        self._planet_aggression_moves: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
+        self._fleet_aggression_moves: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
+        self._turn_counted_planet_agg: Dict[int, bool] = {PLAYER_1: False, PLAYER_2: False}
+        self._turn_counted_fleet_agg: Dict[int, bool] = {PLAYER_1: False, PLAYER_2: False}
 
         self._rear_share_sum: Dict[int, float] = {PLAYER_1: 0.0, PLAYER_2: 0.0}
         self._rear_share_ticks: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
@@ -224,6 +228,8 @@ class GalconBehaviorTracker:
         if player not in (PLAYER_1, PLAYER_2):
             return
         self._pass_history[player].append(is_pass)
+        self._turn_counted_planet_agg[player] = False
+        self._turn_counted_fleet_agg[player] = False
 
         opp = PLAYER_2 if player == PLAYER_1 else PLAYER_1
         my_prod = self._prev_prod[player]
@@ -386,6 +392,14 @@ class GalconBehaviorTracker:
             self._target_neutral[player] += 1
         elif tgt_owner == opp:
             self._target_enemy[player] += 1
+            if is_redirect:
+                if not self._turn_counted_fleet_agg[player]:
+                    self._turn_counted_fleet_agg[player] = True
+                    self._fleet_aggression_moves[player] += 1
+            elif source is not None:
+                if not self._turn_counted_planet_agg[player]:
+                    self._turn_counted_planet_agg[player] = True
+                    self._planet_aggression_moves[player] += 1
         elif tgt_owner == player:
             self._target_reinforce[player] += 1
             is_under_attack = any(
@@ -597,6 +611,8 @@ class GalconBehaviorTracker:
                     m["pass_rate_mid"] = float(sum(seg_mid) / len(seg_mid))
                 if seg_late:
                     m["pass_rate_late"] = float(sum(seg_late) / len(seg_late))
+                m["planet_aggression"] = float(self._planet_aggression_moves[p] / n_turns)
+                m["fleet_aggression"] = float(self._fleet_aggression_moves[p] / n_turns)
 
             if self._ahead_turns[p] > 0:
                 m["pass_rate_when_ahead"] = float(self._ahead_pass_turns[p] / self._ahead_turns[p])
