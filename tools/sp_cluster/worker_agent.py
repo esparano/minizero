@@ -274,6 +274,7 @@ class GameUploader:
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self.games_uploaded: int = 0
+        self.games_dropped: int = 0
         self.upload_errors: int = 0
 
     def start(self) -> None:
@@ -299,7 +300,14 @@ class GameUploader:
             except queue.Full:
                 pass
 
-    def _post_batch(self, exp_id: str, items: List[Tuple[int, str]]) -> bool:
+    def _post_batch(self, exp_id: str, items: List[Tuple[int, str]]) -> str:
+        """POST a batch of games to the Hub.
+
+        Returns:
+            'ok'    : accepted (HTTP 2xx)
+            'drop'  : permanent client error (HTTP 4xx, e.g. 404 paused/removed exp) — do not retry
+            'retry' : transient network/server error (5xx, timeout, URLError) — retry with per-exp backoff
+        """
         url = f'{self.hub_url}/api/experiments/{exp_id}/games'
         payload = json.dumps({
             'worker_id': self.worker_id,
@@ -322,14 +330,32 @@ class GameUploader:
                 if 200 <= resp.status < 300:
                     with self._lock:
                         self.games_uploaded += len(items)
-                    return True
+                    return 'ok'
+                if 400 <= resp.status < 500:
+                    with self._lock:
+                        self.games_dropped += len(items)
+                    return 'drop'
+        except urllib.error.HTTPError as exc:
+            try:
+                exc.read()
+            except Exception:
+                pass
+            if 400 <= exc.code < 500:
+                with self._lock:
+                    self.games_dropped += len(items)
+                return 'drop'
+            with self._lock:
+                self.upload_errors += 1
         except Exception:
             with self._lock:
                 self.upload_errors += 1
-        return False
+        return 'retry'
 
     def _loop(self) -> None:
         pending: Dict[str, List[Tuple[int, str]]] = collections.defaultdict(list)
+        fail_counts: Dict[str, int] = {}
+        next_retry_at: Dict[str, float] = {}
+        max_consecutive_retries = 30
         last_flush = time.monotonic()
 
         while not self._stop.is_set() or not self._queue.empty() or any(pending.values()):
@@ -340,28 +366,71 @@ class GameUploader:
             except queue.Empty:
                 pass
 
-            now = time.monotonic()
-            should_flush = (
-                (now - last_flush) >= self.flush_interval_s
-                or any(len(v) >= self.max_batch for v in pending.values())
-                or self._stop.is_set()
-            )
-            if should_flush and pending:
+            if self._stop.is_set() and self._queue.empty():
                 for eid in list(pending.keys()):
+                    while pending.get(eid):
+                        batch = pending[eid][:self.max_batch]
+                        if self._post_batch(eid, batch) == 'ok':
+                            del pending[eid][:len(batch)]
+                        else:
+                            with self._lock:
+                                self.games_dropped += len(pending[eid])
+                            del pending[eid]
+                            break
+                    pending.pop(eid, None)
+                break
+
+            now = time.monotonic()
+            ready_eids = [
+                eid for eid, items in pending.items()
+                if items and now >= next_retry_at.get(eid, 0.0)
+            ]
+            should_flush = bool(ready_eids) and (
+                (now - last_flush) >= self.flush_interval_s
+                or any(len(pending[eid]) >= self.max_batch for eid in ready_eids)
+            )
+            if should_flush:
+                for eid in ready_eids:
                     batch = pending[eid][:self.max_batch]
                     if not batch:
                         del pending[eid]
+                        fail_counts.pop(eid, None)
+                        next_retry_at.pop(eid, None)
                         continue
-                    ok = self._post_batch(eid, batch)
-                    if ok:
+                    status = self._post_batch(eid, batch)
+                    if status == 'ok':
                         del pending[eid][:len(batch)]
+                        fail_counts.pop(eid, None)
+                        next_retry_at.pop(eid, None)
                         if not pending[eid]:
                             del pending[eid]
+                    elif status == 'drop':
+                        # Permanent 4xx (e.g., paused/removed experiment): discard entire backlog for eid
+                        extra_dropped = max(0, len(pending[eid]) - len(batch))
+                        if extra_dropped:
+                            with self._lock:
+                                self.games_dropped += extra_dropped
+                        del pending[eid]
+                        fail_counts.pop(eid, None)
+                        next_retry_at.pop(eid, None)
                     else:
-                        # Keep batch for retry after brief backoff (cap backlog per exp)
-                        if len(pending[eid]) > 128:
-                            pending[eid] = pending[eid][-128:]
-                        time.sleep(1.0)
+                        # Transient failure: per-exp exponential backoff without blocking other experiments
+                        fails = fail_counts.get(eid, 0) + 1
+                        if fails >= max_consecutive_retries:
+                            with self._lock:
+                                self.games_dropped += len(pending[eid])
+                            del pending[eid]
+                            fail_counts.pop(eid, None)
+                            next_retry_at.pop(eid, None)
+                        else:
+                            if len(pending[eid]) > 128:
+                                overflow = len(pending[eid]) - 128
+                                with self._lock:
+                                    self.games_dropped += overflow
+                                pending[eid] = pending[eid][-128:]
+                            fail_counts[eid] = fails
+                            backoff_s = min(10.0, 0.5 * (2 ** min(fails - 1, 5)))
+                            next_retry_at[eid] = time.monotonic() + backoff_s
                 last_flush = time.monotonic()
 
 

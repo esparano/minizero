@@ -1111,3 +1111,82 @@ def test_store_elo_estimate_elo_roundtrip_and_legacy_migration(tmp_path: Path):
         assert store.get_experiment('boot_exp')['elo_estimate_elo'] == 2100.5
     finally:
         store.close()
+
+
+def test_game_uploader_drops_404_and_isolates_transient_backoff():
+    """HTTP 404 (paused/removed exp) must be dropped immediately without infinite retries
+    or sleeping, while transient 503 errors back off per-exp without blocking healthy exps."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from tools.sp_cluster.worker_agent import GameUploader
+
+    hits: Dict[str, int] = {'dead_exp': 0, 'flaky_exp': 0, 'good_exp': 0}
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get('Content-Length', '0'))
+            if length > 0:
+                self.rfile.read(length)
+            if '/dead_exp/' in self.path:
+                with lock:
+                    hits['dead_exp'] += 1
+                self.send_response(404)
+                self.end_headers()
+                self.wfile.write(b'{"ok": false, "error": "unknown experiment"}')
+            elif '/flaky_exp/' in self.path:
+                with lock:
+                    hits['flaky_exp'] += 1
+                    n = hits['flaky_exp']
+                if n == 1:
+                    self.send_response(503)
+                    self.end_headers()
+                    self.wfile.write(b'{"ok": false}')
+                else:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"ok": true}')
+            else:
+                with lock:
+                    hits['good_exp'] += 1
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok": true}')
+
+    srv = HTTPServer(('127.0.0.1', 0), Handler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+
+    uploader = GameUploader(f'http://127.0.0.1:{port}', 'w_test', max_batch=4, flush_interval_s=0.05)
+    uploader.start()
+    try:
+        # Enqueue dead (404), flaky (503 -> 200), and healthy (200) games
+        uploader.enqueue('dead_exp', 0, 'SelfPlay true 1 1 1.0 (;GM[galcon];) #')
+        uploader.enqueue('dead_exp', 0, 'SelfPlay true 1 1 1.0 (;GM[galcon];) #')
+        uploader.enqueue('flaky_exp', 0, 'SelfPlay true 1 1 1.0 (;GM[galcon];) #')
+        uploader.enqueue('good_exp', 0, 'SelfPlay true 1 1 1.0 (;GM[galcon];) #')
+
+        # Healthy game must flush quickly without being stalled by dead_exp or flaky_exp
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 2.0:
+            with lock:
+                if hits['good_exp'] >= 1 and hits['dead_exp'] >= 1 and hits['flaky_exp'] >= 2:
+                    break
+            time.sleep(0.03)
+
+        # Wait briefly to confirm dead_exp is NOT retried again
+        time.sleep(0.25)
+        with lock:
+            assert hits['dead_exp'] == 1, f"404 dead_exp was retried: {hits['dead_exp']}"
+            assert hits['good_exp'] == 1
+            assert hits['flaky_exp'] == 2
+        assert uploader.games_uploaded == 2
+        assert uploader.games_dropped == 2
+        assert uploader.upload_errors == 1
+    finally:
+        uploader.stop()
+        srv.shutdown()
+        srv.server_close()

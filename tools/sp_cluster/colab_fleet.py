@@ -22,6 +22,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -916,7 +917,14 @@ class ColabFleetManager:
             try:
                 with urllib.request.urlopen(req, timeout=20.0) as resp:
                     resp.read()
-                    return 200 <= resp.status < 300
+                    return (200 <= resp.status < 300) or (400 <= resp.status < 500)
+            except urllib.error.HTTPError as exc:
+                try:
+                    exc.read()
+                except Exception:
+                    pass
+                # Permanent 4xx (e.g. 404 paused/removed experiment): ack & delete remote spool file
+                return 400 <= exc.code < 500
             except Exception:
                 return False
 
