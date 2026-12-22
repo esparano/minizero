@@ -43,6 +43,9 @@ class ClusterStore:
                     elo_estimate_elo REAL DEFAULT NULL,
                     local_sp_slots INTEGER NOT NULL DEFAULT 0,
                     extra_conf TEXT NOT NULL DEFAULT '',
+                    learner_lr_override REAL DEFAULT NULL,
+                    auto_lr_cooldown INTEGER NOT NULL DEFAULT 0,
+                    lr_cooldown_state TEXT NOT NULL DEFAULT '{}',
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
@@ -82,6 +85,18 @@ class ClusterStore:
             if 'elo_estimate_elo' not in cols:
                 self._conn.execute(
                     'ALTER TABLE experiments ADD COLUMN elo_estimate_elo REAL DEFAULT NULL'
+                )
+            if 'learner_lr_override' not in cols:
+                self._conn.execute(
+                    'ALTER TABLE experiments ADD COLUMN learner_lr_override REAL DEFAULT NULL'
+                )
+            if 'auto_lr_cooldown' not in cols:
+                self._conn.execute(
+                    'ALTER TABLE experiments ADD COLUMN auto_lr_cooldown INTEGER NOT NULL DEFAULT 0'
+                )
+            if 'lr_cooldown_state' not in cols:
+                self._conn.execute(
+                    "ALTER TABLE experiments ADD COLUMN lr_cooldown_state TEXT NOT NULL DEFAULT '{}'"
                 )
 
     def close(self) -> None:
@@ -127,14 +142,24 @@ class ClusterStore:
         created_at = float(exp.get('created_at') or now)
         raw_est = exp.get('elo_estimate_elo')
         elo_est = float(raw_est) if raw_est is not None else None
+        raw_lr = exp.get('learner_lr_override')
+        lr_override = float(raw_lr) if raw_lr is not None else None
+        raw_cd_state = exp.get('lr_cooldown_state')
+        cd_state_str = (
+            raw_cd_state
+            if isinstance(raw_cd_state, str)
+            else json.dumps(raw_cd_state or {})
+        )
         with self._lock, self._conn:
             self._conn.execute(
                 """
                 INSERT INTO experiments (
                     exp_id, run_dir, cfg_path, repo_dir, port, end_iter,
                     priority, mode, status, enable_elo, elo_min_step_gap,
-                    elo_estimate_elo, local_sp_slots, extra_conf, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    elo_estimate_elo, local_sp_slots, extra_conf,
+                    learner_lr_override, auto_lr_cooldown, lr_cooldown_state,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(exp_id) DO UPDATE SET
                     run_dir = excluded.run_dir,
                     cfg_path = excluded.cfg_path,
@@ -149,6 +174,9 @@ class ClusterStore:
                     elo_estimate_elo = excluded.elo_estimate_elo,
                     local_sp_slots = excluded.local_sp_slots,
                     extra_conf = excluded.extra_conf,
+                    learner_lr_override = excluded.learner_lr_override,
+                    auto_lr_cooldown = excluded.auto_lr_cooldown,
+                    lr_cooldown_state = excluded.lr_cooldown_state,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -166,6 +194,9 @@ class ClusterStore:
                     elo_est,
                     int(exp.get('local_sp_slots', 0)),
                     str(exp.get('extra_conf', '')),
+                    lr_override,
+                    1 if exp.get('auto_lr_cooldown', False) else 0,
+                    cd_state_str,
                     created_at,
                     now,
                 ),
@@ -178,12 +209,17 @@ class ClusterStore:
             'run_dir', 'cfg_path', 'repo_dir', 'port', 'end_iter', 'priority',
             'mode', 'status', 'enable_elo', 'elo_min_step_gap',
             'elo_estimate_elo', 'local_sp_slots', 'extra_conf',
+            'learner_lr_override', 'auto_lr_cooldown', 'lr_cooldown_state',
         }
         filtered = {k: v for k, v in fields.items() if k in allowed}
         if not filtered:
             return False
         if 'enable_elo' in filtered:
             filtered['enable_elo'] = 1 if filtered['enable_elo'] else 0
+        if 'auto_lr_cooldown' in filtered:
+            filtered['auto_lr_cooldown'] = 1 if filtered['auto_lr_cooldown'] else 0
+        if 'lr_cooldown_state' in filtered and not isinstance(filtered['lr_cooldown_state'], str):
+            filtered['lr_cooldown_state'] = json.dumps(filtered['lr_cooldown_state'] or {})
         filtered['updated_at'] = time.time()
         cols = ', '.join(f'{k} = ?' for k in filtered)
         vals = list(filtered.values()) + [exp_id]
@@ -325,4 +361,13 @@ class ClusterStore:
     def _row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
         d = dict(row)
         d['enable_elo'] = bool(d['enable_elo'])
+        d['auto_lr_cooldown'] = bool(d.get('auto_lr_cooldown', 0))
+        raw_cd = d.get('lr_cooldown_state')
+        if isinstance(raw_cd, str):
+            try:
+                d['lr_cooldown_state'] = json.loads(raw_cd) if raw_cd else {}
+            except json.JSONDecodeError:
+                d['lr_cooldown_state'] = {}
+        elif raw_cd is None:
+            d['lr_cooldown_state'] = {}
         return d

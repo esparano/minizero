@@ -92,6 +92,7 @@ extern int learner_muzero_unrolling_step;
 extern int learner_n_step_return;
 extern std::string learner_optimizer;
 extern float learner_learning_rate;
+extern std::string learner_lr_schedule;
 extern float learner_momentum;
 extern float learner_weight_decay;
 extern float learner_value_loss_scale;

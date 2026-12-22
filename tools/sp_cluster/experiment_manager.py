@@ -23,6 +23,11 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
+from .lr_cooldown import (
+    evaluate_auto_lr_cooldown,
+    load_benchmark_history,
+    make_manual_lr_state,
+)
 from .scheduler import ExperimentDemand
 from .store import ClusterStore
 from .zero_relay import ZeroServerRelay, read_run_telemetry
@@ -36,6 +41,38 @@ def _is_port_free(port: int, host: str = '127.0.0.1') -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.settimeout(0.2)
         return s.connect_ex((host, port)) != 0
+
+
+def _read_cfg_learning_rate(cfg_path: Path, default: float = 3e-4) -> float:
+    try:
+        text = cfg_path.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return default
+    m = re.search(r'^learner_learning_rate\s*=\s*([^\s#]+)', text, flags=re.MULTILINE)
+    if not m:
+        return default
+    try:
+        return float(m.group(1))
+    except ValueError:
+        return default
+
+
+def _update_run_dir_cfg_lr(run_dir: Path, new_lr: float) -> None:
+    """Persist updated learner_learning_rate into run-private *.cfg files under run_dir."""
+    if not run_dir.is_dir():
+        return
+    pat = re.compile(r'^(learner_learning_rate\s*=\s*)([^\s#]+)(.*)$', flags=re.MULTILINE)
+    lr_str = f'{float(new_lr):g}'
+    for p in run_dir.iterdir():
+        if not (p.is_file() and p.name.endswith('.cfg')):
+            continue
+        try:
+            txt = p.read_text(encoding='utf-8')
+            if pat.search(txt):
+                new_txt = pat.sub(rf'\g<1>{lr_str}\g<3>', txt, count=1)
+                p.write_text(new_txt, encoding='utf-8')
+        except OSError:
+            pass
 
 
 def _detect_heavy_model(cfg_path: Path) -> bool:
@@ -265,6 +302,7 @@ class ExperimentManager:
         self._relays: Dict[str, ZeroServerRelay] = {}
         self._procs: Dict[str, ManagedExperimentProcs] = {}
         self._heavy_cache: Dict[str, bool] = {}
+        self._cooldown_mtime_cache: Dict[str, float] = {}
 
         # Restore previously active/attached experiments on restart.
         # For managed experiments, if ZeroServer is still listening on its port (surviving
@@ -349,6 +387,7 @@ class ExperimentManager:
         elo_min_step_gap: int = 3000,
         elo_estimate_elo: Optional[float] = None,
         extra_conf: str = '',
+        auto_lr_cooldown: bool = False,
         auto_start: bool = True,
     ) -> Dict[str, Any]:
         if not re.match(r'^[A-Za-z0-9_-]+$', exp_id):
@@ -375,6 +414,9 @@ class ExperimentManager:
             'elo_estimate_elo': float(elo_estimate_elo) if elo_estimate_elo is not None else None,
             'local_sp_slots': 0,
             'extra_conf': extra_conf.strip(),
+            'learner_lr_override': None,
+            'auto_lr_cooldown': bool(auto_lr_cooldown),
+            'lr_cooldown_state': {},
         }
         with self._lock:
             self.store.upsert_experiment(exp)
@@ -428,6 +470,9 @@ class ExperimentManager:
             conf_parts = [f'zero_server_port={port}']
             if resume and 'zero_start_iteration=' not in extra_conf:
                 conf_parts.append('zero_start_iteration=0')
+            lr_override = exp.get('learner_lr_override')
+            if lr_override is not None and 'learner_learning_rate=' not in extra_conf:
+                conf_parts.append(f'learner_learning_rate={float(lr_override):g}')
             if extra_conf:
                 conf_parts.append(extra_conf)
             conf_str = ':'.join(conf_parts)
@@ -587,6 +632,92 @@ class ExperimentManager:
                 raise KeyError(f'Unknown experiment: {exp_id}')
             return self.store.get_experiment(exp_id) or {}
 
+    def set_learning_rate(self, exp_id: str, new_lr: float) -> Dict[str, Any]:
+        """Set live learner LR override (pushed zero-restart via op_gated_worker + persisted)."""
+        lr_val = float(new_lr)
+        if not (1e-7 <= lr_val <= 1.0):
+            raise ValueError(f'Invalid learning rate {new_lr!r}; expected 1e-7 <= lr <= 1.0.')
+        with self._lock:
+            exp = self.store.get_experiment(exp_id)
+            if exp is None:
+                raise KeyError(f'Unknown experiment: {exp_id}')
+            run_dir = Path(exp['run_dir'])
+            tel = read_run_telemetry(run_dir)
+            hist, _ = load_benchmark_history(run_dir)
+            latest_step = max((int(e.get('step', -1)) for e in hist), default=-1)
+            new_cd_state = make_manual_lr_state(
+                exp.get('lr_cooldown_state') or {},
+                new_lr=lr_val,
+                current_iter=int(tel.current_iteration or 0),
+                latest_eval_step=latest_step,
+            )
+            _update_run_dir_cfg_lr(run_dir, lr_val)
+            self.store.update_experiment_fields(
+                exp_id,
+                learner_lr_override=lr_val,
+                lr_cooldown_state=new_cd_state,
+            )
+            self._cooldown_mtime_cache.pop(exp_id, None)
+            print(
+                f'[LR] {exp_id}: manual set_lr -> {lr_val:g} (iter={int(tel.current_iteration or 0)})',
+                flush=True,
+            )
+            return self.store.get_experiment(exp_id) or {}
+
+    def set_auto_lr_cooldown(self, exp_id: str, enabled: bool) -> Dict[str, Any]:
+        """Enable or disable opt-in 5-eval Elo-plateau automatic LR cooldown."""
+        with self._lock:
+            if not self.store.update_experiment_fields(exp_id, auto_lr_cooldown=bool(enabled)):
+                raise KeyError(f'Unknown experiment: {exp_id}')
+            self._cooldown_mtime_cache.pop(exp_id, None)
+            return self.store.get_experiment(exp_id) or {}
+
+    def _poll_auto_lr_cooldown_locked(self, exp: Dict[str, Any]) -> None:
+        if not exp.get('auto_lr_cooldown'):
+            return
+        exp_id = exp['exp_id']
+        run_dir = Path(exp['run_dir'])
+        state_path = run_dir / 'elo_ladder' / 'state.json'
+        if not state_path.is_file():
+            return
+        try:
+            mtime = state_path.stat().st_mtime
+        except OSError:
+            return
+        if self._cooldown_mtime_cache.get(exp_id) == mtime:
+            return
+        hist, mtime = load_benchmark_history(run_dir)
+        self._cooldown_mtime_cache[exp_id] = mtime
+        if not hist:
+            return
+        tel = read_run_telemetry(run_dir)
+        cur_iter = int(tel.current_iteration or 0)
+        cur_lr = (
+            float(exp['learner_lr_override'])
+            if exp.get('learner_lr_override') is not None
+            else _read_cfg_learning_rate(Path(exp['cfg_path'])) if exp.get('cfg_path') else 3e-4
+        )
+        bootstrapped = exp.get('elo_estimate_elo') is not None
+        prev_state = exp.get('lr_cooldown_state') or {}
+        new_state, rec_lr, reason = evaluate_auto_lr_cooldown(
+            prev_state,
+            history=hist,
+            current_iter=cur_iter,
+            current_lr=cur_lr,
+            bootstrapped=bootstrapped,
+        )
+        fields: Dict[str, Any] = {}
+        if new_state != prev_state:
+            fields['lr_cooldown_state'] = new_state
+        if rec_lr is not None:
+            fields['learner_lr_override'] = float(rec_lr)
+            _update_run_dir_cfg_lr(run_dir, float(rec_lr))
+            print(f'[AutoLR] {exp_id} (iter={cur_iter}): {reason}', flush=True)
+        elif reason == 'cooldown_complete' or (reason and 'cooldown_complete' in reason):
+            print(f'[AutoLR] {exp_id} (iter={cur_iter}): {reason}', flush=True)
+        if fields:
+            self.store.update_experiment_fields(exp_id, **fields)
+
     def get_relay(self, exp_id: str) -> Optional[ZeroServerRelay]:
         with self._lock:
             return self._relays.get(exp_id)
@@ -613,6 +744,10 @@ class ExperimentManager:
                         self.store.update_experiment_fields(exp_id, status=new_status)
                         procs.terminate_all()
                         self._procs.pop(exp_id, None)
+                    else:
+                        self._poll_auto_lr_cooldown_locked(exp)
+                else:
+                    self._poll_auto_lr_cooldown_locked(exp)
 
     def get_demands(self) -> List[ExperimentDemand]:
         self.poll_statuses()

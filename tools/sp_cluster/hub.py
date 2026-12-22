@@ -1048,7 +1048,8 @@ def create_app(hub: ClusterHub) -> Flask:
         token = hub.op_arbiter.acquire(exp_id, priority=priority, timeout_s=timeout_s)
         if token is not None and hub._pause_local_sp_during_op:
             hub.wait_for_local_gpu_sp_paused(timeout_s=3.0)
-        return jsonify({'ok': token is not None, 'token': token})
+        lr_override = exp.get('learner_lr_override') if exp else None
+        return jsonify({'ok': token is not None, 'token': token, 'learner_lr': lr_override})
 
     @app.route('/api/op_gate/release', methods=['POST'])
     def api_op_release():
@@ -1121,6 +1122,7 @@ def create_app(hub: ClusterHub) -> Flask:
                         else None
                     ),
                     extra_conf=str(data.get('extra_conf', '')),
+                    auto_lr_cooldown=bool(data.get('auto_lr_cooldown', False)),
                     auto_start=bool(data.get('auto_start', True)),
                 )
             hub.reconcile_schedule()
@@ -1139,6 +1141,10 @@ def create_app(hub: ClusterHub) -> Flask:
                 exp = hub.experiments.pause_experiment(exp_id)
             elif action == 'priority':
                 exp = hub.experiments.set_priority(exp_id, float(data['priority']))
+            elif action == 'set_lr':
+                exp = hub.experiments.set_learning_rate(exp_id, float(data['lr']))
+            elif action == 'auto_lr_cooldown':
+                exp = hub.experiments.set_auto_lr_cooldown(exp_id, bool(data.get('enabled', True)))
             elif action == 'delete':
                 hub.experiments.stop_and_remove(exp_id)
                 hub.reconcile_schedule()

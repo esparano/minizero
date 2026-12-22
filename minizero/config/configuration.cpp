@@ -99,6 +99,7 @@ int learner_muzero_unrolling_step = 5;
 int learner_n_step_return = 0;
 std::string learner_optimizer = "AdamW";
 float learner_learning_rate = 0.0003f;
+std::string learner_lr_schedule = "";
 float learner_momentum = 0.9;
 float learner_weight_decay = 0.01f;
 float learner_value_loss_scale = 1.0f;
@@ -280,6 +281,7 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("learner_n_step_return", learner_n_step_return, "the number of steps to calculate the n-step value; usually 0 for board games, 10 for atari games", "Learner"); // ref: MZ
     cl.addParameter("learner_optimizer", learner_optimizer, "the type of optimizer, support SGD, Adam, AdamW", "Learner");
     cl.addParameter("learner_learning_rate", learner_learning_rate, "hyperparameter for learning rate; usually 0.02 for sgd, 0.001 for adam and adamw", "Learner");
+    cl.addParameter("learner_lr_schedule", learner_lr_schedule, "optional piecewise-constant LR schedule (e.g. 'iter/1600@1e-4,2000@3e-5' or 'step/160000@1e-4,200000@3e-5'; empty = constant learner_learning_rate)", "Learner");
     cl.addParameter("learner_momentum", learner_momentum, "hyperparameter for momentum; only for sgd", "Learner");
     cl.addParameter("learner_weight_decay", learner_weight_decay, "hyperparameter for weight decay; usually 0.0001 for sgd, 0 for adam, 0.01 for adamw", "Learner");
     cl.addParameter("learner_value_loss_scale", learner_value_loss_scale, "hyperparameter for scaling of the value loss", "Learner");

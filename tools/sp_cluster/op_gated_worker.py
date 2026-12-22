@@ -44,20 +44,22 @@ def _http_json(url: str, payload: dict, timeout_s: float = 35.0) -> Optional[dic
         return None
 
 
-def _acquire_gate(hub_url: Optional[str], exp_id: str, stop_ev: threading.Event) -> Optional[str]:
+def _acquire_gate(hub_url: Optional[str], exp_id: str, stop_ev: threading.Event) -> tuple[Optional[str], Optional[float]]:
     if not hub_url:
-        return None
+        return None, None
     url = hub_url.rstrip('/') + '/api/op_gate/acquire'
     while not stop_ev.is_set():
         res = _http_json(url, {'exp_id': exp_id, 'timeout_s': 20.0}, timeout_s=25.0)
         if res is None:
             # Hub unreachable: fall through after brief wait so training isn't deadlocked if hub restarts
-            return None
+            return None, None
         token = res.get('token')
         if token:
-            return str(token)
+            raw_lr = res.get('learner_lr')
+            lr_val = float(raw_lr) if raw_lr is not None else None
+            return str(token), lr_val
         time.sleep(0.5)
-    return None
+    return None, None
 
 
 def _release_gate(hub_url: Optional[str], token: Optional[str]) -> None:
@@ -91,6 +93,7 @@ def run_gated_op_worker(
         proc: Optional[subprocess.Popen] = None
         op_log_fh = None
         active_token: Optional[str] = None
+        last_applied_lr: Optional[float] = None
         token_lock = threading.Lock()
 
         try:
@@ -169,12 +172,15 @@ def run_gated_op_worker(
                         continue
 
                     if line.startswith('train '):
-                        tok = _acquire_gate(hub_url, exp_id, stop_ev)
+                        tok, lr_override = _acquire_gate(hub_url, exp_id, stop_ev)
                         if stop_ev.is_set():
                             _release_gate(hub_url, tok)
                             break
                         with token_lock:
                             active_token = tok
+                        if lr_override is not None and lr_override != last_applied_lr:
+                            proc.stdin.write(f'update_config learner_learning_rate={lr_override:g}\n'.encode('utf-8'))
+                            last_applied_lr = lr_override
                         proc.stdin.write((line + '\n').encode('utf-8'))
                         proc.stdin.flush()
                     elif line == 'quit':

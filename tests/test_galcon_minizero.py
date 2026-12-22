@@ -4305,6 +4305,40 @@ def test_categorical_hl_gauss_value_head():
         assert math.isfinite(v_cpp) and -1.0 <= v_cpp <= 1.0
 
 
+def test_learner_lr_schedule_parsing_and_resolution():
+    """Verify learner_lr_schedule config binding and iter/step piecewise-constant LR resolution."""
+    import minizero.learner.train as train_mod
+
+    # Default empty schedule leaves base LR unchanged
+    assert mz_py.load_config_string("learner_learning_rate=0.0003:learner_lr_schedule=")
+    assert mz_py.get_learner_lr_schedule() == ""
+    assert abs(train_mod.resolve_scheduled_lr(3e-4, "", training_step=500000, current_iter=5000) - 3e-4) < 1e-12
+
+    # Iteration-keyed schedule (conf_str safe: no ':' or '=' inside value)
+    sched_iter = "iter/1600@1e-4,2000@3e-5"
+    assert mz_py.load_config_string(f"learner_learning_rate=0.0003:learner_lr_schedule={sched_iter}")
+    assert mz_py.get_learner_lr_schedule() == sched_iter
+    assert abs(train_mod.resolve_scheduled_lr(3e-4, sched_iter, training_step=999999, current_iter=1599) - 3e-4) < 1e-12
+    assert abs(train_mod.resolve_scheduled_lr(3e-4, sched_iter, training_step=0, current_iter=1600) - 1e-4) < 1e-12
+    assert abs(train_mod.resolve_scheduled_lr(3e-4, sched_iter, training_step=0, current_iter=1999) - 1e-4) < 1e-12
+    assert abs(train_mod.resolve_scheduled_lr(3e-4, sched_iter, training_step=0, current_iter=2000) - 3e-5) < 1e-12
+
+    # Step-keyed schedule (explicit and bare forms)
+    for sched_step in ("step/160000@1e-4,200000@3e-5", "160000@1e-4,200000@3e-5", "160000s@1e-4,200000s@3e-5"):
+        assert abs(train_mod.resolve_scheduled_lr(3e-4, sched_step, training_step=159999, current_iter=9999) - 3e-4) < 1e-12
+        assert abs(train_mod.resolve_scheduled_lr(3e-4, sched_step, training_step=160000, current_iter=0) - 1e-4) < 1e-12
+        assert abs(train_mod.resolve_scheduled_lr(3e-4, sched_step, training_step=200000, current_iter=0) - 3e-5) < 1e-12
+
+    # Malformed schedules raise loudly
+    for bad in ("bad/100@1e-4", "100=1e-4", "100i@1e-4,200s@3e-5", "iter/100@-0.001"):
+        with pytest.raises(ValueError):
+            train_mod.parse_lr_schedule(bad)
+
+    # Restore empty default for downstream tests
+    assert mz_py.load_config_string("learner_lr_schedule=")
+
+
+
 
 
 

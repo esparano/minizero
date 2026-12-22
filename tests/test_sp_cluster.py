@@ -1190,3 +1190,128 @@ def test_game_uploader_drops_404_and_isolates_transient_backoff():
         uploader.stop()
         srv.shutdown()
         srv.server_close()
+
+
+def test_auto_lr_cooldown_five_eval_patience_and_anchor_shift_guard():
+    """Verify 5-consecutive-eval plateau rule, steady creep non-trigger, anchor-shift reset,
+    min-iter / buffer-turnover guards, and full 3e-4 -> 1e-4 -> 3e-5 progression."""
+    from tools.sp_cluster.lr_cooldown import evaluate_auto_lr_cooldown
+
+    def mk_eval(step, elo, anchor_elo=2349.0):
+        return {
+            'step': step,
+            'elo': elo,
+            'opponents': [{'rung_id': 'gz_0.7.4_mcts50', 'elo': anchor_elo}],
+        }
+
+    # 1. Steady +10 Elo creep across 6 evals (+50 total) must NOT falsely trigger a drop
+    hist = [mk_eval(100000 + i * 3000, 2200.0 + i * 10.0) for i in range(6)]
+    st, rec_lr, reason = evaluate_auto_lr_cooldown({}, history=hist, current_iter=1200, current_lr=3e-4)
+    assert rec_lr is None
+    assert st['stage_idx'] == 0
+    assert st['stale_evals'] < 5
+
+    # 2. Exactly 4 stale evals must NOT trigger; the 5th stale eval drops 3e-4 -> 1e-4
+    hist4 = [mk_eval(100000, 2250.0)] + [mk_eval(103000 + i * 3000, 2255.0) for i in range(4)]
+    st, rec_lr, _ = evaluate_auto_lr_cooldown({}, history=hist4, current_iter=1200, current_lr=3e-4)
+    assert rec_lr is None
+    assert st['stale_evals'] == 4
+
+    # Min-iter guard: even with 5 stale evals, iter < 1000 must hold at 3e-4
+    hist5 = hist4 + [mk_eval(115000, 2248.0)]
+    st_early, rec_lr_early, _ = evaluate_auto_lr_cooldown({}, history=hist5, current_iter=800, current_lr=3e-4)
+    assert rec_lr_early is None
+    assert st_early['stale_evals'] == 5
+
+    # Once iter >= 1000 with 5 stale evals -> drops 3e-4 -> 1e-4
+    st1, rec_lr1, reason1 = evaluate_auto_lr_cooldown(st, history=hist5, current_iter=1200, current_lr=3e-4)
+    assert rec_lr1 == pytest.approx(1e-4)
+    assert st1['stage_idx'] == 1
+    assert st1['stale_evals'] == 0
+    assert '5 consecutive stale evals' in (reason1 or '')
+
+    # 3. Anchor recalibration mid-stage resets stale_evals (must NOT trigger false drop!)
+    hist_shift = hist5 + [
+        mk_eval(118000, 2320.0, anchor_elo=2349.0),
+        mk_eval(121000, 2310.0, anchor_elo=2349.0),
+        mk_eval(124000, 2315.0, anchor_elo=2349.0),
+        mk_eval(127000, 2312.0, anchor_elo=2349.0),
+        # Ladder recalibrated down by ~100 Elo -> candidate drops 2312 -> 2210
+        mk_eval(130000, 2210.0, anchor_elo=2245.0),
+    ]
+    st_shift, rec_shift, _ = evaluate_auto_lr_cooldown(st1, history=hist_shift, current_iter=1450, current_lr=1e-4)
+    assert rec_shift is None
+    assert st_shift['stage_idx'] == 1
+    assert st_shift['stale_evals'] == 0
+    assert st_shift['anchor_resets'] == 1
+
+    # 4. Five stale evals after the anchor shift + >=200 iters in Stage 1 -> drops 1e-4 -> 3e-5
+    hist_s2 = hist_shift + [mk_eval(133000 + i * 3000, 2215.0, anchor_elo=2245.0) for i in range(5)]
+    # Check buffer turnover guard (< 200 iters in stage 1 does not drop yet)
+    st_wait, rec_wait, _ = evaluate_auto_lr_cooldown(st_shift, history=hist_s2, current_iter=1350, current_lr=1e-4)
+    assert rec_wait is None
+    assert st_wait['stale_evals'] == 5
+
+    st2, rec_lr2, _ = evaluate_auto_lr_cooldown(st_wait, history=hist_s2, current_iter=1450, current_lr=1e-4)
+    assert rec_lr2 == pytest.approx(3e-5)
+    assert st2['stage_idx'] == 2
+
+    # 5. Final Stage 2 (3e-5) marks cooldown_complete=True after +200 iters & 5 stale evals (no further LR drop)
+    hist_done = hist_s2 + [mk_eval(150000, 2300.0, anchor_elo=2245.0)] + [
+        mk_eval(153000 + i * 3000, 2305.0, anchor_elo=2245.0) for i in range(5)
+    ]
+    st_done, rec_done, reason_done = evaluate_auto_lr_cooldown(st2, history=hist_done, current_iter=1700, current_lr=3e-5)
+    assert rec_done is None
+    assert st_done['cooldown_complete'] is True
+    assert 'cooldown_complete' in (reason_done or '')
+
+
+def test_hub_set_lr_and_op_gate_live_override(tmp_path):
+    """Verify Hub set_lr action persists LR override to SQLite + run_dir cfg and returns
+    learner_lr in /api/op_gate/acquire for zero-restart op_gated_worker injection."""
+    run_dir = tmp_path / 'exp_lr_run'
+    run_dir.mkdir()
+    cfg_file = run_dir / 'exp_lr_run.cfg'
+    cfg_file.write_text('learner_learning_rate=0.0003 # base\nzero_server_port=9988\n', encoding='utf-8')
+
+    hub = ClusterHub(
+        host='127.0.0.1',
+        port=18996,
+        state_dir=tmp_path / 'state',
+        start_background=False,
+    )
+    app = create_app(hub)
+    client = app.test_client()
+    try:
+        hub.store.upsert_experiment({
+            'exp_id': 'exp_lr_test',
+            'run_dir': str(run_dir),
+            'cfg_path': str(cfg_file),
+            'repo_dir': str(tmp_path),
+            'port': 9988,
+            'status': 'paused',
+        })
+
+        # Toggle auto_lr_cooldown on
+        r_cd = client.post('/api/experiments/exp_lr_test/action', json={'action': 'auto_lr_cooldown', 'enabled': True})
+        assert r_cd.status_code == 200
+        assert r_cd.get_json()['experiment']['auto_lr_cooldown'] is True
+
+        # Manual set_lr -> 1e-4
+        r_lr = client.post('/api/experiments/exp_lr_test/action', json={'action': 'set_lr', 'lr': 0.0001})
+        assert r_lr.status_code == 200
+        exp_after = r_lr.get_json()['experiment']
+        assert exp_after['learner_lr_override'] == pytest.approx(1e-4)
+        assert exp_after['lr_cooldown_state']['stage_idx'] == 1
+        assert 'learner_learning_rate=0.0001' in cfg_file.read_text(encoding='utf-8')
+
+        # /api/op_gate/acquire returns learner_lr so op_gated_worker injects update_config live
+        r_acq = client.post('/api/op_gate/acquire', json={'exp_id': 'exp_lr_test', 'timeout_s': 2.0})
+        assert r_acq.status_code == 200
+        acq = r_acq.get_json()
+        assert acq['ok'] is True
+        assert acq['learner_lr'] == pytest.approx(1e-4)
+        client.post('/api/op_gate/release', json={'token': acq['token']})
+    finally:
+        hub.stop()
+

@@ -898,9 +898,8 @@ class Model:
                     pg["weight_decay"] = wd
                 sched_state = dict(snapshot['scheduler'])
                 n_groups = len(self.optimizer.param_groups)
-                if len(sched_state.get("base_lrs", [])) != n_groups:
-                    sched_state["base_lrs"] = [py.get_learning_rate()] * n_groups
-                if "_last_lr" in sched_state and len(sched_state["_last_lr"]) != n_groups:
+                sched_state["base_lrs"] = [py.get_learning_rate()] * n_groups
+                if "_last_lr" in sched_state:
                     sched_state["_last_lr"] = [py.get_learning_rate()] * n_groups
                 self.scheduler.load_state_dict(sched_state)
                 if migrated:
@@ -1207,6 +1206,77 @@ def calculate_ms_loss_and_diagnostics(base_net, ms_feat, ms_batch, loss_scale, p
     }
 
 
+def parse_lr_schedule(spec):
+    """Parse piecewise-constant LR schedule string.
+
+    Supported formats (all -conf_str safe without ':' or '='):
+      - '' -> ('step', [])
+      - 'iter/1600@1e-4,2000@3e-5'
+      - 'step/160000@1e-4,200000@3e-5'
+      - '1600i@1e-4,2000i@3e-5' or '160000s@1e-4,200000s@3e-5' or '160000@1e-4,200000@3e-5'
+    """
+    raw = str(spec or "").strip()
+    if not raw:
+        return "step", []
+    mode = None
+    body = raw
+    if "/" in raw:
+        prefix, rest = raw.split("/", 1)
+        p = prefix.strip().lower()
+        if p in ("iter", "iters", "i"):
+            mode = "iter"
+            body = rest
+        elif p in ("step", "steps", "s"):
+            mode = "step"
+            body = rest
+        else:
+            raise ValueError(f"Unsupported learner_lr_schedule prefix {prefix!r} in {spec!r}; use 'iter/' or 'step/'")
+
+    milestones = []
+    for part in body.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if "@" not in tok:
+            raise ValueError(f"Invalid learner_lr_schedule entry {tok!r} in {spec!r}; expected '<threshold>@<lr>'")
+        th_s, lr_s = tok.split("@", 1)
+        th_s = th_s.strip().lower()
+        entry_mode = mode
+        if th_s.endswith("i"):
+            if entry_mode is not None and entry_mode != "iter":
+                raise ValueError(f"Mixed iter/step units in learner_lr_schedule {spec!r}")
+            entry_mode = "iter"
+            th_s = th_s[:-1]
+        elif th_s.endswith("s"):
+            if entry_mode is not None and entry_mode != "step":
+                raise ValueError(f"Mixed iter/step units in learner_lr_schedule {spec!r}")
+            entry_mode = "step"
+            th_s = th_s[:-1]
+        if mode is None:
+            mode = entry_mode or "step"
+        threshold = int(th_s)
+        lr_val = float(lr_s.strip())
+        if threshold < 0 or not (lr_val > 0.0 and math.isfinite(lr_val)):
+            raise ValueError(f"Invalid threshold/lr in learner_lr_schedule entry {tok!r}")
+        milestones.append((threshold, lr_val))
+
+    milestones.sort(key=lambda pair: pair[0])
+    return (mode or "step"), milestones
+
+
+def resolve_scheduled_lr(base_lr, spec, training_step, current_iter):
+    """Return active LR given base_lr, schedule string, training_step, and current_iter."""
+    lr = float(base_lr)
+    mode, milestones = parse_lr_schedule(spec)
+    if not milestones:
+        return lr
+    progress = int(current_iter) if mode == "iter" else int(training_step)
+    for threshold, target_lr in milestones:
+        if progress >= threshold:
+            lr = float(target_lr)
+    return lr
+
+
 def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
     if start_iter == -1:
         model.save_model(training_dir)
@@ -1227,7 +1297,9 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
     entity_p_max = int(getattr(base_net, "max_planets", 64))
     cfg_use_bf16 = bool(py.get_nn_use_bf16() if hasattr(py, "get_nn_use_bf16") else False) and (model.device.type == "cuda")
     base_lr = float(py.get_learning_rate())
+    lr_schedule_spec = str(py.get_learner_lr_schedule() if hasattr(py, "get_learner_lr_schedule") else "").strip()
     warmup_steps = 1500 if is_entity_net else 0
+    prev_target_lr = float(model.optimizer.param_groups[0]["lr"])
     for i, batch in enumerate(
         data_loader.iter_batches(py.get_training_step(), model.device, prefetch=use_prefetch),
         start=1,
@@ -1236,13 +1308,29 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
         active_compile = "" if model.nan_guard_disable_compile else model.compile_mode
         use_cg_mark = (active_compile == "reduce-overhead") and hasattr(torch, "compiler") and hasattr(torch.compiler, "cudagraph_mark_step_begin")
 
+        target_lr = resolve_scheduled_lr(base_lr, lr_schedule_spec, model.training_step, end_iter)
         if warmup_steps > 0 and model.training_step < warmup_steps:
             frac = 0.1 + 0.9 * (float(model.training_step + 1) / float(warmup_steps))
-            for pg in model.optimizer.param_groups:
-                pg["lr"] = base_lr * frac
-        elif warmup_steps > 0 and model.training_step == warmup_steps:
-            for pg in model.optimizer.param_groups:
-                pg["lr"] = base_lr
+            active_lr = target_lr * frac
+        else:
+            active_lr = target_lr
+            if abs(active_lr - prev_target_lr) > 1e-12:
+                eprint(
+                    "[{}] [LR] step={} iter={} lr: {:.6g} -> {:.6g} (base={:.6g}, schedule={!r})".format(
+                        time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+                        model.training_step,
+                        end_iter,
+                        prev_target_lr,
+                        active_lr,
+                        base_lr,
+                        lr_schedule_spec,
+                    )
+                )
+                prev_target_lr = active_lr
+        for pg in model.optimizer.param_groups:
+            pg["lr"] = active_lr
+        if model.scheduler is not None and hasattr(model.scheduler, "base_lrs"):
+            model.scheduler.base_lrs = [target_lr] * len(model.optimizer.param_groups)
         features, action_features, label_policy, label_value, label_reward, loss_scale, sampled_index, pct_batch, entity_counts, aux_batch, ms_batch = batch
 
         if entity_counts is not None and entity_counts not in model.seen_entity_shapes:
