@@ -721,6 +721,219 @@ class MultiselectPctHead(nn.Module):
         }
 
 
+def _make_modern_norm(d: int, use_rmsnorm: bool) -> nn.Module:
+    return nn.RMSNorm(d, eps=1e-6) if use_rmsnorm else nn.LayerNorm(d)
+
+
+class SwiGLUFFN(nn.Module):
+    def __init__(self, d_model: int, hidden_dim: int, use_rmsnorm: bool = True):
+        super().__init__()
+        self.norm = _make_modern_norm(d_model, use_rmsnorm)
+        self.w12 = nn.Linear(d_model, 2 * hidden_dim, bias=False)
+        self.w3 = nn.Linear(hidden_dim, d_model, bias=False)
+        nn.init.zeros_(self.w3.weight)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        a, b = self.w12(self.norm(x)).chunk(2, dim=-1)
+        return self.w3(F.silu(a) * b)
+
+
+class QKNormPrecomputedAttention(nn.Module):
+    """Fused SDPA with per-head QK-RMSNorm for stable high-LR / BF16 attention."""
+
+    def __init__(self, d_model: int, num_heads: int, is_self: bool = False):
+        super().__init__()
+        assert d_model % num_heads == 0
+        self.d_model = int(d_model)
+        self.num_heads = int(num_heads)
+        self.head_dim = self.d_model // self.num_heads
+        self.is_self = bool(is_self)
+
+        if self.is_self:
+            self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+            self.q_proj = nn.Identity()
+            self.kv_proj = nn.Identity()
+        else:
+            self.qkv = nn.Identity()
+            self.q_proj = nn.Linear(d_model, d_model, bias=False)
+            self.kv_proj = nn.Linear(d_model, 2 * d_model, bias=False)
+
+        self.q_norm = nn.RMSNorm(self.head_dim, eps=1e-6)
+        self.k_norm = nn.RMSNorm(self.head_dim, eps=1e-6)
+        self.out_proj = nn.Linear(d_model, d_model)
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def forward(
+        self,
+        q_in: torch.Tensor,
+        kv_in: torch.Tensor,
+        attn_bias: torch.Tensor,
+        has_any: torch.Tensor,
+    ) -> torch.Tensor:
+        bsz, nq, _ = q_in.shape
+        nk = kv_in.shape[1]
+        h = self.num_heads
+        hd = self.head_dim
+
+        if self.is_self:
+            qkv = self.qkv(q_in).reshape(bsz, nq, 3, h, hd).permute(2, 0, 3, 1, 4)
+            q, k, v = qkv[0], qkv[1], qkv[2]
+        else:
+            q = self.q_proj(q_in).reshape(bsz, nq, h, hd).transpose(1, 2)
+            kv = self.kv_proj(kv_in).reshape(bsz, nk, 2, h, hd).permute(2, 0, 3, 1, 4)
+            k, v = kv[0], kv[1]
+
+        q = self.q_norm(q)
+        k = self.k_norm(k)
+        ctx = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias.to(q.dtype))
+        ctx = (ctx * has_any.to(ctx.dtype)).transpose(1, 2).reshape(bsz, nq, self.d_model)
+        return self.out_proj(ctx)
+
+
+class ModernBipartiteLayer(nn.Module):
+    def __init__(
+        self,
+        d_model: int,
+        num_heads: int,
+        swiglu_hidden: int,
+        use_swiglu: bool = True,
+        use_qk_norm: bool = True,
+    ):
+        super().__init__()
+        use_rmsnorm = use_qk_norm
+        self.norm_p_f2p = _make_modern_norm(d_model, use_rmsnorm)
+        self.norm_f_f2p = _make_modern_norm(d_model, use_rmsnorm)
+        self.attn_f2p = (
+            QKNormPrecomputedAttention(d_model, num_heads, is_self=False)
+            if use_qk_norm else PrecomputedBiasAttention(d_model, num_heads, is_self=False)
+        )
+
+        self.norm_p_self = _make_modern_norm(d_model, use_rmsnorm)
+        self.attn_p2p = (
+            QKNormPrecomputedAttention(d_model, num_heads, is_self=True)
+            if use_qk_norm else PrecomputedBiasAttention(d_model, num_heads, is_self=True)
+        )
+        self.ffn_p = (
+            SwiGLUFFN(d_model, swiglu_hidden, use_rmsnorm=use_rmsnorm)
+            if use_swiglu else PreLNFFN(d_model, 2 * d_model)
+        )
+
+        self.norm_f_p2f = _make_modern_norm(d_model, use_rmsnorm)
+        self.norm_p_p2f = _make_modern_norm(d_model, use_rmsnorm)
+        self.attn_p2f = (
+            QKNormPrecomputedAttention(d_model, num_heads, is_self=False)
+            if use_qk_norm else PrecomputedBiasAttention(d_model, num_heads, is_self=False)
+        )
+        self.ffn_f = (
+            SwiGLUFFN(d_model, swiglu_hidden, use_rmsnorm=use_rmsnorm)
+            if use_swiglu else PreLNFFN(d_model, 2 * d_model)
+        )
+
+    def forward(
+        self,
+        h_p: torch.Tensor,
+        h_f: torch.Tensor,
+        b_pp: torch.Tensor,
+        b_pf: torch.Tensor,
+        b_fp: torch.Tensor,
+        p_valid_f: torch.Tensor,
+        f_valid_f: torch.Tensor,
+        has_any_p: torch.Tensor,
+        has_any_f: torch.Tensor,
+        has_fleets: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if has_fleets:
+            h_p = h_p + self.attn_f2p(self.norm_p_f2p(h_p), self.norm_f_f2p(h_f), b_pf, has_any_f)
+            h_p = h_p * p_valid_f
+        p_norm = self.norm_p_self(h_p)
+        h_p = h_p + self.attn_p2p(p_norm, p_norm, b_pp, has_any_p)
+        h_p = (h_p + self.ffn_p(h_p)) * p_valid_f
+        if has_fleets:
+            h_f = h_f + self.attn_p2f(self.norm_f_p2f(h_f), self.norm_p_p2f(h_p), b_fp, has_any_p)
+            h_f = (h_f + self.ffn_f(h_f)) * f_valid_f
+        return h_p, h_f
+
+
+class ModernBipartiteTrunk(nn.Module):
+    """FastBipartiteTrunk with SwiGLU and optional fused QK-RMSNorm (TorchScript-safe)."""
+
+    def __init__(
+        self,
+        num_blocks: int,
+        d_model: int,
+        num_heads: int,
+        edge_hidden: int = 64,
+        swiglu_hidden: int = 128,
+        use_swiglu: bool = True,
+        use_qk_norm: bool = True,
+    ):
+        super().__init__()
+        self.num_blocks = int(num_blocks)
+        self.num_heads = int(num_heads)
+        self.pp_bias_proj = nn.Linear(edge_hidden, self.num_blocks * self.num_heads)
+        self.pf_bias_proj = nn.Linear(edge_hidden, self.num_blocks * self.num_heads)
+        self.fp_bias_proj = nn.Linear(edge_hidden, self.num_blocks * self.num_heads)
+        self.pp_dist_slope = nn.Parameter(torch.full((self.num_blocks, 1, self.num_heads, 1, 1), -0.5))
+        self.pf_dist_slope = nn.Parameter(torch.full((self.num_blocks, 1, self.num_heads, 1, 1), -0.5))
+        self.fp_dist_slope = nn.Parameter(torch.full((self.num_blocks, 1, self.num_heads, 1, 1), -0.5))
+        self.layers = nn.ModuleList([
+            ModernBipartiteLayer(
+                d_model, self.num_heads, swiglu_hidden,
+                use_swiglu=use_swiglu, use_qk_norm=use_qk_norm,
+            )
+            for _ in range(self.num_blocks)
+        ])
+
+    def forward(
+        self,
+        h_p: torch.Tensor,
+        h_f: torch.Tensor,
+        e_pp_h: torch.Tensor,
+        d_pp: torch.Tensor,
+        e_fp_h: torch.Tensor,
+        d_fp: torch.Tensor,
+        d_pf: torch.Tensor,
+        p_valid: torch.Tensor,
+        f_valid: torch.Tensor,
+        has_fleets: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        bsz = h_p.shape[0]
+        p_act = h_p.shape[1]
+        f_act = h_f.shape[1]
+        dtype = h_p.dtype
+        neg_inf = -1.0e4
+        h = self.num_heads
+        nb = self.num_blocks
+
+        p_valid_f = p_valid.to(dtype).unsqueeze(-1)
+        f_valid_f = f_valid.to(dtype).unsqueeze(-1)
+        has_any_p = p_valid.any(dim=1).view(bsz, 1, 1, 1)
+        has_any_f = f_valid.any(dim=1).view(bsz, 1, 1, 1)
+        p_key_mask = (~p_valid).view(bsz, 1, 1, p_act).to(dtype) * neg_inf
+
+        b_pp_all = self.pp_bias_proj(e_pp_h).view(bsz, p_act, p_act, nb, h).permute(3, 0, 4, 1, 2)
+        b_pp_all = b_pp_all + self.pp_dist_slope * d_pp.view(1, bsz, 1, p_act, p_act) + p_key_mask.unsqueeze(0)
+
+        if has_fleets:
+            f_key_mask = (~f_valid).view(bsz, 1, 1, f_act).to(dtype) * neg_inf
+            b_fp_all = self.fp_bias_proj(e_fp_h).view(bsz, f_act, p_act, nb, h).permute(3, 0, 4, 1, 2)
+            b_fp_all = b_fp_all + self.fp_dist_slope * d_fp.view(1, bsz, 1, f_act, p_act) + p_key_mask.unsqueeze(0)
+            b_pf_all = self.pf_bias_proj(e_fp_h).view(bsz, f_act, p_act, nb, h).permute(3, 0, 4, 2, 1)
+            b_pf_all = b_pf_all + self.pf_dist_slope * d_pf.view(1, bsz, 1, p_act, f_act) + f_key_mask.unsqueeze(0)
+        else:
+            b_fp_all = torch.zeros((nb, bsz, h, 1, p_act), device=h_p.device, dtype=dtype)
+            b_pf_all = torch.zeros((nb, bsz, h, p_act, 1), device=h_p.device, dtype=dtype)
+
+        for i, layer in enumerate(self.layers):
+            h_p, h_f = layer(
+                h_p, h_f,
+                b_pp_all[i], b_pf_all[i], b_fp_all[i],
+                p_valid_f, f_valid_f, has_any_p, has_any_f, has_fleets,
+            )
+        return h_p, h_f
+
+
 class GalconEntityTransformerNetwork(nn.Module):
     """Size- & shape-agnostic Planet/Fleet Entity Transformer for AlphaZero Galcon.
 
@@ -728,6 +941,8 @@ class GalconEntityTransformerNetwork(nn.Module):
       - "bipartite": original BipartiteEntityLayer trunk (baseline)
       - "fast":      bipartite trunk with precomputed batched edge biases (lossless #1)
       - "unified":   unified [planets, fleets] self-attention trunk with precomputed biases (#3)
+      - "modern":    fast bipartite trunk with SwiGLU + fused QK-RMSNorm + 2L EdgeMLP(64)
+      - "swiglu":    fast bipartite trunk with SwiGLU FFN + 1L EdgeMLP(32) (low-latency CPU)
 
     Supports both forward(state) (legacy dynamic GPU->CPU sync) and
     forward_with_counts(state, p_act, f_own_act, f_ene_act) (zero-sync CPU-computed / bucketed #2).
@@ -783,14 +998,15 @@ class GalconEntityTransformerNetwork(nn.Module):
         self.has_redirect = (not self.enable_multiselect) and (self.pair_action_size > 1 + self.max_planets * self.max_planets)
         self.is_entity_transformer = True
         self.variant = str(variant).lower()
-        assert self.variant in ("bipartite", "fast", "unified"), f"Unknown entity transformer variant: {variant}"
+        assert self.variant in ("bipartite", "fast", "unified", "modern", "swiglu"), f"Unknown entity transformer variant: {variant}"
 
         d_model = self.num_hidden_channels
         num_heads = 4
         if d_model % num_heads != 0:
             num_heads = 2 if (d_model % 2 == 0) else 1
         ffn_dim = 2 * d_model
-        edge_hidden = 32
+        edge_hidden = 64 if self.variant == "modern" else 32
+        swiglu_hidden = max(16, int(round(d_model * 1.625 / 8.0)) * 8)
         embed_dim = int(policy_head_embed_dim)
         self.embed_dim = embed_dim
         self.pair_scale = 1.0 / math.sqrt(float(embed_dim))
@@ -820,13 +1036,35 @@ class GalconEntityTransformerNetwork(nn.Module):
         self.use_obs_edge = self.ent_channels >= 74
         self.obs_edge_scale: float = 1.0 if self.ent_channels == 74 else (0.25 / 3.0)
         pp_edge_dim = 9 if self.use_obs_edge else 8
-        self.pp_edge_enc = nn.Sequential(nn.Linear(pp_edge_dim, edge_hidden), nn.SiLU())
-        self.fp_edge_enc = nn.Sequential(nn.Linear(9, edge_hidden), nn.SiLU())
+        if self.variant == "modern":
+            self.pp_edge_enc = nn.Sequential(
+                nn.Linear(pp_edge_dim, edge_hidden), nn.SiLU(),
+                nn.Linear(edge_hidden, edge_hidden), nn.SiLU(),
+            )
+            self.fp_edge_enc = nn.Sequential(
+                nn.Linear(9, edge_hidden), nn.SiLU(),
+                nn.Linear(edge_hidden, edge_hidden), nn.SiLU(),
+            )
+        else:
+            self.pp_edge_enc = nn.Sequential(nn.Linear(pp_edge_dim, edge_hidden), nn.SiLU())
+            self.fp_edge_enc = nn.Sequential(nn.Linear(9, edge_hidden), nn.SiLU())
 
         if self.variant == "fast":
             self.layers = nn.ModuleList()
             self.fast_trunk = FastBipartiteTrunk(
                 self.num_blocks, d_model, num_heads, ffn_dim, edge_hidden=edge_hidden
+            )
+            self.unified_trunk = None
+        elif self.variant in ("modern", "swiglu"):
+            self.layers = nn.ModuleList()
+            self.fast_trunk = ModernBipartiteTrunk(
+                self.num_blocks,
+                d_model,
+                num_heads,
+                edge_hidden=edge_hidden,
+                swiglu_hidden=swiglu_hidden,
+                use_swiglu=True,
+                use_qk_norm=(self.variant == "modern"),
             )
             self.unified_trunk = None
         elif self.variant == "unified":

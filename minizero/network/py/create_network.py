@@ -36,12 +36,16 @@ def create_network(game_name="tietactoe",
     network = None
     if network_type_name == "alphazero":
         bt = str(block_type).lower()
-        if bt in ("entity_transformer", "entity_transformer_fast", "entity_transformer_unified"):
+        if bt in ("entity_transformer", "entity_transformer_fast", "entity_transformer_unified", "entity_transformer_modern", "entity_transformer_swiglu"):
             variant = "bipartite"
             if bt == "entity_transformer_fast":
                 variant = "fast"
             elif bt == "entity_transformer_unified":
                 variant = "unified"
+            elif bt == "entity_transformer_modern":
+                variant = "modern"
+            elif bt == "entity_transformer_swiglu":
+                variant = "swiglu"
             network = GalconEntityTransformerNetwork(
                 game_name=game_name,
                 num_input_channels=num_input_channels,
