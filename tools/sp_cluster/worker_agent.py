@@ -434,6 +434,10 @@ class GameUploader:
                 last_flush = time.monotonic()
 
 
+SLOT_GPM_WINDOW_S = 1200.0  # 20-minute rolling window (covers ~1 full Colab/local GPU wave)
+SLOT_GPM_MIN_WINDOW_S = 120.0  # warmup floor so brand-new slots don't spike
+
+
 class SlotRunner:
     """Supervises one ``minizero_galcon -mode sp`` subprocess slot."""
 
@@ -471,6 +475,7 @@ class SlotRunner:
         self.last_error: Optional[str] = None
         self.games_produced: int = 0
         self._game_times: Deque[float] = collections.deque()
+        self._first_active_at: Optional[float] = None
         self.wave_active_s: float = 0.0
         self._wave_run_since: Optional[float] = None
         self.wave_games: int = 0
@@ -571,6 +576,8 @@ class SlotRunner:
                     if not self.running:
                         self._send_stdin_locked('start')
                         self.running = True
+                        if self._first_active_at is None:
+                            self._first_active_at = time.time()
                         self._wave_run_since = time.monotonic()
                 self.last_error = None
                 return
@@ -625,6 +632,8 @@ class SlotRunner:
             self.model_iter = target_model_int
             self.updated_conf_str = target_conf
             self.running = not target_paused
+            if self.running and self._first_active_at is None:
+                self._first_active_at = time.time()
             self.last_error = None
             self.wave_active_s = 0.0
             self.wave_games = 0
@@ -661,8 +670,10 @@ class SlotRunner:
                 mono = time.monotonic()
                 with self._lock:
                     self.games_produced += 1
+                    if self._first_active_at is None:
+                        self._first_active_at = now
                     self._game_times.append(now)
-                    cutoff = now - 120.0
+                    cutoff = now - SLOT_GPM_WINDOW_S
                     while self._game_times and self._game_times[0] < cutoff:
                         self._game_times.popleft()
                     self._flush_wave_timer_locked(mono)
@@ -692,10 +703,14 @@ class SlotRunner:
         now = time.time()
         mono = time.monotonic()
         with self._lock:
-            cutoff = now - 120.0
+            cutoff = now - SLOT_GPM_WINDOW_S
             while self._game_times and self._game_times[0] < cutoff:
                 self._game_times.popleft()
-            gpm = len(self._game_times) * 0.5  # 120s window -> per minute
+            if self._first_active_at is None:
+                window_s = SLOT_GPM_MIN_WINDOW_S
+            else:
+                window_s = min(SLOT_GPM_WINDOW_S, max(SLOT_GPM_MIN_WINDOW_S, now - self._first_active_at))
+            gpm = len(self._game_times) * (60.0 / window_s)
             alive = self._proc is not None and self._proc.poll() is None
             if alive:
                 self._flush_wave_timer_locked(mono)

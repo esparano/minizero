@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import gzip
 import json
@@ -12,7 +13,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional
 
 from flask import Flask, Response, jsonify, request, send_file
 
@@ -205,6 +206,10 @@ def _sample_local_cpu() -> Dict[str, Any]:
     return out
 
 
+SLOT_GPM_WINDOW_S = 1200.0  # 20-minute rolling window (covers ~1 full Colab/local GPU wave)
+SLOT_GPM_MIN_SPAN_S = 120.0  # require >=2m of hub-side history before overriding worker-reported g/m
+
+
 @dataclasses.dataclass
 class RegisteredWorker:
     worker_id: str
@@ -225,6 +230,8 @@ class RegisteredWorker:
     reported_slots: List[Dict[str, Any]] = dataclasses.field(default_factory=list)
     # Hub's desired assignment per slot_idx: (exp_id, assigned_since)
     slot_leases: Dict[int, tuple] = dataclasses.field(default_factory=dict)
+    # Hub-side rolling (ts, games_produced) samples per slot_idx for smoothed g/m
+    slot_game_history: Dict[int, Deque[tuple]] = dataclasses.field(default_factory=dict)
     has_received_heartbeat: bool = False
     shutdown_requested: bool = False
 
@@ -396,10 +403,13 @@ class ClusterHub:
                 last_heartbeat_at=now,
                 reported_slots=reported_slots,
                 slot_leases=existing.slot_leases if existing else {},
+                slot_game_history=existing.slot_game_history if existing else {},
                 has_received_heartbeat=existing.has_received_heartbeat if existing else False,
             )
-            if reported_slots and not existing:
-                self._seed_leases_from_reported_slots_locked(w, now)
+            if reported_slots:
+                self._record_slot_game_history_locked(w, now)
+                if not existing:
+                    self._seed_leases_from_reported_slots_locked(w, now)
             self._workers[wid] = w
         self.reconcile_schedule()
         return {'ok': True, 'worker_id': wid}
@@ -474,6 +484,38 @@ class ClusterHub:
         with self._lock:
             self._cumulative_games += int(count)
 
+    def _record_slot_game_history_locked(self, w: RegisteredWorker, now: float) -> None:
+        cutoff = now - SLOT_GPM_WINDOW_S
+        for rep in w.reported_slots:
+            sidx = int(rep.get('slot_idx', -1))
+            if sidx < 0:
+                continue
+            gp = int(rep.get('games_produced') or 0)
+            hist = w.slot_game_history.setdefault(sidx, collections.deque())
+            if hist and gp < hist[-1][1]:
+                hist.clear()
+            if not hist or (gp != hist[-1][1] and (now - hist[-1][0]) >= 1.0) or (now - hist[-1][0]) >= 10.0:
+                hist.append((now, gp))
+            while len(hist) >= 2 and hist[1][0] <= cutoff:
+                hist.popleft()
+
+    def _slot_games_per_min_locked(
+        self,
+        w: RegisteredWorker,
+        sidx: int,
+        rep: Dict[str, Any],
+        now: float,
+    ) -> float:
+        hist = w.slot_game_history.get(sidx)
+        if hist and len(hist) >= 2:
+            t0, g0 = hist[0]
+            dt = now - t0
+            if dt >= SLOT_GPM_MIN_SPAN_S:
+                gp_now = int(rep.get('games_produced') if rep.get('games_produced') is not None else hist[-1][1])
+                if gp_now >= g0:
+                    return (gp_now - g0) * (60.0 / dt)
+        return float(rep.get('games_per_min') or 0.0)
+
     def sample_sp_rate_history(self, *, force: bool = False) -> None:
         now = time.time()
         with self._lock:
@@ -485,7 +527,10 @@ class ClusterHub:
             local_gpm = 0.0
             active_slots = 0
             for w in self._workers.values():
-                wgpm = sum(float(s.get('games_per_min') or 0.0) for s in w.reported_slots)
+                wgpm = sum(
+                    self._slot_games_per_min_locked(w, int(s.get('slot_idx', -1)), s, now)
+                    for s in w.reported_slots
+                )
                 active_slots += sum(1 for s in w.reported_slots if s.get('running'))
                 if w.session_name:
                     colab_gpm += wgpm
@@ -542,6 +587,7 @@ class ClusterHub:
             w.upload_errors = int(data.get('upload_errors') or 0)
             w.sys_stats = dict(data.get('sys') or {})
             w.reported_slots = list(data.get('slots') or [])
+            self._record_slot_game_history_locked(w, now)
             if not w.has_received_heartbeat:
                 w.has_received_heartbeat = True
                 if w.reported_slots:
@@ -776,7 +822,10 @@ class ClusterHub:
                         return (0, 0.0, 0.0, 0.0, w.uptime_s, wid)
                     best_prio = max((demands[e].priority if e in demands else 0.0) for e in exp_ids)
                     best_urg = max((demands[e].sp_urgency() if e in demands else 0.0) for e in exp_ids)
-                    gpm = sum(float(s.get('games_per_min') or 0.0) for s in w.reported_slots)
+                    gpm = sum(
+                        self._slot_games_per_min_locked(w, int(s.get('slot_idx', -1)), s, now)
+                        for s in w.reported_slots
+                    )
                     return (1, best_prio, best_urg, gpm, w.uptime_s, wid)
 
                 ranked = sorted(active_ids, key=_evict_key)
@@ -846,7 +895,7 @@ class ClusterHub:
                     if leased_exp:
                         slot_counts_by_exp[leased_exp] = slot_counts_by_exp.get(leased_exp, 0) + 1
                     rep = rep_by_idx.get(sidx, {})
-                    gpm = float(rep.get('games_per_min') or 0.0)
+                    gpm = self._slot_games_per_min_locked(w, sidx, rep, now)
                     total_gpm += gpm
                     slots_out.append({
                         'slot_idx': sidx,

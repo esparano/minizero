@@ -1315,3 +1315,87 @@ def test_hub_set_lr_and_op_gate_live_override(tmp_path):
     finally:
         hub.stop()
 
+
+def test_slot_gpm_rolling_window(tmp_path):
+    """Verify both SlotRunner and Hub compute smoothed 20-minute rolling g/m."""
+    from tools.sp_cluster.hub import RegisteredWorker, SLOT_GPM_WINDOW_S
+    from tools.sp_cluster.worker_agent import SLOT_GPM_MIN_WINDOW_S, SlotRunner
+
+    # 1) SlotRunner 20-minute sliding window with warmup normalization
+    slot = SlotRunner(
+        slot_idx=0,
+        sp_executable='/bin/true',
+        cache=None,  # type: ignore[arg-type]
+        uploader=None,  # type: ignore[arg-type]
+        gpu='cpu',
+        sp_batch=48,
+        sp_threads=4,
+    )
+    now = time.time()
+    # Warmup (<120s): 4 games in 60s uses 120s floor -> 2.0 g/m
+    slot._first_active_at = now - 60.0
+    slot._game_times.extend([now - 50.0, now - 40.0, now - 20.0, now - 5.0])
+    assert slot.snapshot()['games_per_min'] == pytest.approx(2.0, abs=0.05)
+
+    # Mid-warmup (10 min active): 20 games spread over 10 min -> 2.0 g/m (not 0 from a 2m trough!)
+    slot._game_times.clear()
+    slot._first_active_at = now - 600.0
+    for i in range(20):
+        slot._game_times.append(now - 580.0 + i * 20.0)
+    assert slot.snapshot()['games_per_min'] == pytest.approx(2.0, abs=0.05)
+
+    # Full 20m window: prune games older than 1200s
+    slot._game_times.clear()
+    slot._first_active_at = now - 3600.0
+    slot._game_times.append(now - 1500.0)  # should be pruned
+    for i in range(40):
+        slot._game_times.append(now - 1100.0 + i * 25.0)
+    assert slot.snapshot()['games_per_min'] == pytest.approx(2.0, abs=0.05)
+
+    # 2) Hub-side rolling (ts, games_produced) delta window
+    hub = ClusterHub(
+        host='127.0.0.1',
+        port=18995,
+        state_dir=tmp_path / 'state_gpm',
+        start_background=False,
+    )
+    try:
+        w = RegisteredWorker(
+            worker_id='w_test',
+            hostname='host',
+            session_name=None,
+            accelerator='L4',
+            gpu_name='L4',
+            cpu_count=12,
+            num_slots=1,
+            registered_at=1000.0,
+            last_heartbeat_at=1000.0,
+        )
+        # Warmup (<120s): falls back to worker-reported games_per_min
+        w.reported_slots = [{'slot_idx': 0, 'games_produced': 100, 'games_per_min': 3.5}]
+        hub._record_slot_game_history_locked(w, 1000.0)
+        w.reported_slots = [{'slot_idx': 0, 'games_produced': 102, 'games_per_min': 3.5}]
+        hub._record_slot_game_history_locked(w, 1060.0)
+        assert hub._slot_games_per_min_locked(w, 0, w.reported_slots[0], 1060.0) == pytest.approx(3.5)
+
+        # After 10 min (600s) with 25 new games (100 -> 125): 2.5 g/m even if worker reports 0.5 trough
+        w.reported_slots = [{'slot_idx': 0, 'games_produced': 125, 'games_per_min': 0.5}]
+        hub._record_slot_game_history_locked(w, 1600.0)
+        assert hub._slot_games_per_min_locked(w, 0, w.reported_slots[0], 1600.0) == pytest.approx(2.5, abs=0.05)
+
+        # After >20m, old samples prune and window stays ~20m
+        t_late = 1000.0 + SLOT_GPM_WINDOW_S + 600.0
+        w.reported_slots = [{'slot_idx': 0, 'games_produced': 185, 'games_per_min': 0.0}]
+        hub._record_slot_game_history_locked(w, t_late)
+        # Anchor at t=1600 (125 games), now t=2800 (185 games) -> 60 games / 20m = 3.0 g/m
+        assert hub._slot_games_per_min_locked(w, 0, w.reported_slots[0], t_late) == pytest.approx(3.0, abs=0.05)
+
+        # Worker restart (games_produced drops) resets history cleanly and falls back until >=120s
+        w.reported_slots = [{'slot_idx': 0, 'games_produced': 5, 'games_per_min': 2.5}]
+        hub._record_slot_game_history_locked(w, t_late + 10.0)
+        assert hub._slot_games_per_min_locked(w, 0, w.reported_slots[0], t_late + 10.0) == pytest.approx(2.5)
+        assert SLOT_GPM_MIN_WINDOW_S == 120.0
+    finally:
+        hub.stop()
+
+
