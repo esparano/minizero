@@ -124,6 +124,9 @@ void sim_read_fleets(
     double* out_cy,
     double* out_radius);
 
+void sim_read_units(const SimState* st, double* out_ux, double* out_uy);
+void sim_read_unit_headings(const SimState* st, double* out_uhx, double* out_uhy);
+
 int32_t sim_encode_obs_and_mask(
     const SimState* st,
     int32_t cur_player,

@@ -284,20 +284,27 @@ def _build_arena_sim(
         )
         for p in env.get_planets()
     ]
-    fleets = [
-        ArenaFleet(
-            id=int(f["id"]),
-            owner=int(f["owner"]),
-            ships=float(f["ships"]),
-            x=float(f["x"]) + mx,
-            y=float(f["y"]) + my,
-            source=int(f["source"]),
-            target=int(f["target_id"]),
-            radius=float(f["radius"]),
-            num_units=int(f["num_units"]),
+    fleets = []
+    for f in env.get_fleets():
+        raw_units = f.get("units")
+        raw_headings = f.get("unit_headings")
+        units = [[float(u[0]) + mx, float(u[1]) + my] for u in raw_units] if raw_units else None
+        unit_headings = [[float(h[0]), float(h[1])] for h in raw_headings] if raw_headings else None
+        fleets.append(
+            ArenaFleet(
+                id=int(f["id"]),
+                owner=int(f["owner"]),
+                ships=float(f["ships"]),
+                x=float(f["x"]) + mx,
+                y=float(f["y"]) + my,
+                source=int(f["source"]),
+                target=int(f["target_id"]),
+                radius=float(f["radius"]),
+                num_units=int(f["num_units"]),
+                units=units,
+                unit_headings=unit_headings,
+            )
         )
-        for f in env.get_fleets()
-    ]
     return GalconSim(
         planets,
         fleets,

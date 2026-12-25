@@ -324,7 +324,7 @@ PYBIND11_MODULE(minizero_py, m)
             }
             return out;
         })
-        .def("get_fleets", [](const Environment& env) {
+        .def("get_fleets", [](const Environment& env, bool include_units) {
             SimStateView view;
             sim_get_state_view(env.getSimState(), &view);
             py::list out;
@@ -332,6 +332,21 @@ PYBIND11_MODULE(minizero_py, m)
                 std::vector<int32_t> fid(view.n_fleets), fown(view.n_fleets), fsrc(view.n_fleets), ftgt(view.n_fleets), fus(view.n_fleets), fuc(view.n_fleets);
                 std::vector<double> fsh(view.n_fleets), fcx(view.n_fleets), fcy(view.n_fleets), frad(view.n_fleets);
                 sim_read_fleets(env.getSimState(), fid.data(), fown.data(), fsrc.data(), ftgt.data(), fus.data(), fuc.data(), fsh.data(), fcx.data(), fcy.data(), frad.data());
+                std::vector<double> ux, uy, uhx, uhy;
+                int32_t n_units = 0;
+                if (include_units) {
+                    int32_t meta[7] = {0};
+                    sim_get_meta(env.getSimState(), meta);
+                    n_units = meta[5];
+                    if (n_units > 0) {
+                        ux.resize(static_cast<size_t>(n_units));
+                        uy.resize(static_cast<size_t>(n_units));
+                        uhx.resize(static_cast<size_t>(n_units));
+                        uhy.resize(static_cast<size_t>(n_units));
+                        sim_read_units(env.getSimState(), ux.data(), uy.data());
+                        sim_read_unit_headings(env.getSimState(), uhx.data(), uhy.data());
+                    }
+                }
                 for (int32_t f = 0; f < view.n_fleets; ++f) {
                     py::dict d;
                     d["id"] = fid[f];
@@ -344,11 +359,28 @@ PYBIND11_MODULE(minizero_py, m)
                     d["y"] = fcy[f];
                     d["radius"] = frad[f];
                     d["num_units"] = fuc[f];
+                    if (include_units && fuc[f] > 0 && fus[f] >= 0 && (fus[f] + fuc[f]) <= n_units) {
+                        py::list u_list;
+                        py::list h_list;
+                        for (int32_t k = 0; k < fuc[f]; ++k) {
+                            const size_t idx = static_cast<size_t>(fus[f] + k);
+                            py::list xy;
+                            xy.append(ux[idx]);
+                            xy.append(uy[idx]);
+                            u_list.append(xy);
+                            py::list hxy;
+                            hxy.append(uhx[idx]);
+                            hxy.append(uhy[idx]);
+                            h_list.append(hxy);
+                        }
+                        d["units"] = u_list;
+                        d["unit_headings"] = h_list;
+                    }
                     out.append(d);
                 }
             }
             return out;
-        })
+        }, py::arg("include_units") = true)
 #endif
         ; // NOLINT(whitespace/semicolon)
 
