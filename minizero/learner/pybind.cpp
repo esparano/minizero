@@ -135,6 +135,7 @@ PYBIND11_MODULE(minizero_py, m)
     m.def("get_multiselect_sel_loss_scale", []() { return config::learner_multiselect_sel_loss_scale; });
     m.def("get_multiselect_pct_loss_scale", []() { return config::learner_multiselect_pct_loss_scale; });
     m.def("get_nn_multiselect_hidden_dim", []() { return config::nn_multiselect_hidden_dim; });
+    m.def("get_nn_multiselect_mix_components", []() { return config::nn_multiselect_mix_components; });
     m.def("get_game_name", []() { return getEnvInstance().name(); });
     m.def("get_nn_num_input_channels", []() { return getEnvInstance().getNumInputChannels(); });
     m.def("get_nn_input_channel_height", []() { return getEnvInstance().getInputChannelHeight(); });

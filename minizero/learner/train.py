@@ -865,6 +865,7 @@ class Model:
                                       ),
                                       enable_multiselect=bool(py.get_env_galcon_enable_multiselect()) if hasattr(py, "get_env_galcon_enable_multiselect") else False,
                                       multiselect_hidden_dim=int(py.get_nn_multiselect_hidden_dim()) if hasattr(py, "get_nn_multiselect_hidden_dim") else 80,
+                                      multiselect_mix_components=int(py.get_nn_multiselect_mix_components()) if hasattr(py, "get_nn_multiselect_mix_components") else 1,
                                       use_wdl_value_head=bool(py.get_nn_use_wdl_value_head()) if hasattr(py, "get_nn_use_wdl_value_head") else False,
                                       num_value_bins=int(py.get_nn_num_value_bins()) if hasattr(py, "get_nn_num_value_bins") else 1,
                                       margin_utility_weight=float(py.get_nn_margin_utility_weight()) if hasattr(py, "get_nn_margin_utility_weight") else 0.0)
@@ -1152,10 +1153,27 @@ def calculate_ms_loss_and_diagnostics(base_net, ms_feat, ms_batch, loss_scale, p
         f_own_u,
     ) = ms_batch
 
-    sel_logits = base_net.score_multiselect_sel(ms_feat, ms_cand_tgt, p_act_u, f_own_u)  # (B, K, E_act)
-    bce = nn.functional.binary_cross_entropy_with_logits(sel_logits, sel_target, reduction="none")
     legal_cnt = sel_legal.sum(dim=-1).clamp_min(1.0)
-    per_cand_sel = (bce * sel_legal).sum(dim=-1) / legal_cnt
+    mix_m = int(getattr(base_net, "multiselect_mix_components", 1))
+    if mix_m > 1 and hasattr(base_net, "score_multiselect_mix"):
+        sel_logits_m, mix_logits = base_net.score_multiselect_mix(ms_feat, ms_cand_tgt, p_act_u, f_own_u)  # (B, K, E, M), (B, K, M)
+        log_pi = nn.functional.log_softmax(mix_logits, dim=-1)  # (B, K, M)
+        lp_on = nn.functional.logsigmoid(sel_logits_m)
+        lp_off = nn.functional.logsigmoid(-sel_logits_m)
+        legal_f = sel_legal.unsqueeze(-1)
+        sel_t = (sel_target > 0.5).unsqueeze(-1)
+        log_p_raw = (torch.where(sel_t, lp_on, lp_off) * legal_f).sum(dim=2)  # (B, K, M)
+        log_p_empty = (lp_off * legal_f).sum(dim=2).clamp(max=-1e-7)
+        log_p_nonempty = torch.log((-torch.expm1(log_p_empty)).clamp_min(1e-12))
+        log_p_mask = torch.logsumexp(log_pi + (log_p_raw - log_p_nonempty), dim=-1)  # (B, K)
+        per_cand_sel = (-log_p_mask) / legal_cnt
+        with torch.no_grad():
+            best_m = mix_logits.detach().argmax(dim=-1, keepdim=True).unsqueeze(-2).expand(-1, -1, sel_logits_m.shape[2], 1)
+            sel_logits = torch.gather(sel_logits_m.detach(), -1, best_m).squeeze(-1)
+    else:
+        sel_logits = base_net.score_multiselect_sel(ms_feat, ms_cand_tgt, p_act_u, f_own_u)  # (B, K, E_act)
+        bce = nn.functional.binary_cross_entropy_with_logits(sel_logits, sel_target, reduction="none")
+        per_cand_sel = (bce * sel_legal).sum(dim=-1) / legal_cnt
 
     pct_logits = base_net.score_multiselect_pct(ms_feat, ms_cand_tgt, pmask_bits)  # (B, K, num_pcts)
     num_pcts = pct_logits.shape[-1]

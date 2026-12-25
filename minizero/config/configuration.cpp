@@ -126,6 +126,7 @@ std::string nn_policy_head_type = "flat";
 int nn_policy_head_embed_dim = 32;
 int nn_pct_head_hidden_dim = 64;
 int nn_multiselect_hidden_dim = 80;
+int nn_multiselect_mix_components = 1;
 std::string nn_entity_slice_mode = "legacy";
 bool nn_use_bf16 = false;
 bool nn_use_wdl_value_head = false;
@@ -308,6 +309,7 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("nn_policy_head_embed_dim", nn_policy_head_embed_dim, "embedding dim for factored_spatial policy head", "Network");
     cl.addParameter("nn_pct_head_hidden_dim", nn_pct_head_hidden_dim, "hidden dim for conditional send-percentage policy head", "Network");
     cl.addParameter("nn_multiselect_hidden_dim", nn_multiselect_hidden_dim, "hidden dim for multiselect target/selection/pct policy MLPs", "Network");
+    cl.addParameter("nn_multiselect_mix_components", nn_multiselect_mix_components, "number of per-target Bernoulli mixture components for multiselect mask head (1=unimodal, 2=tf_mix2, 4=tf_mix4)", "Network");
     cl.addParameter("nn_entity_slice_mode", nn_entity_slice_mode, "entity transformer slicing mode: legacy (GPU->CPU sync), exact (CPU zero-sync), or bucket (CPU zero-sync bucketed shapes)", "Network");
     cl.addParameter("nn_use_bf16", nn_use_bf16, "enable CUDA BF16 autocast for SP inference and OP forward pass (CPU stays FP32)", "Network");
     cl.addParameter("nn_use_wdl_value_head", nn_use_wdl_value_head, "use 3-class Win/Draw/Loss cross-entropy value head (outputs [loss, draw, win] logits; scalar value = P(W) - P(L))", "Network");

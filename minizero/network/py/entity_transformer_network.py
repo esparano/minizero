@@ -580,34 +580,49 @@ class MultiselectTargetHead(nn.Module):
 
 
 class MultiselectMaskHead(nn.Module):
-    """Per-entity Bernoulli selection head conditioned on chosen target planet t and pairwise geometry."""
+    """Per-entity Bernoulli (or M-component Bernoulli mixture) selection head conditioned on target planet t."""
 
-    def __init__(self, d_model: int, hidden_dim: int, max_planets: int, max_fleets_per_side: int):
+    def __init__(self, d_model: int, hidden_dim: int, max_planets: int, max_fleets_per_side: int, num_components: int = 1):
         super(MultiselectMaskHead, self).__init__()
         self.d_model = int(d_model)
         self.hidden_dim = int(hidden_dim)
         self.max_planets = int(max_planets)
         self.max_fleets_per_side = int(max_fleets_per_side)
+        self.num_components = max(1, int(num_components))
 
         self.own_fc = nn.Linear(self.d_model, self.hidden_dim, bias=False)
         self.tgt_fc = nn.Linear(self.d_model, self.hidden_dim, bias=True)
         self.prod_fc = nn.Linear(self.d_model, self.hidden_dim, bias=False)
         self.extra_fc = nn.Linear(4, self.hidden_dim, bias=False)
-        self.out_fc = nn.Linear(self.hidden_dim, 1, bias=True)
-        # Sparse negative init: planets start at -1.2 (p~0.23, ~0.31 at temp=1.5),
-        # fleets start at -2.7 (p~0.06, ~0.14 at temp=1.5) to prevent early 50%-fleet redirect storms.
-        self.fleet_bias = nn.Parameter(torch.full((1,), -1.5))
+        self.out_fc = nn.Linear(self.hidden_dim, self.num_components, bias=True)
 
-        nn.init.zeros_(self.out_fc.weight)
-        nn.init.constant_(self.out_fc.bias, -1.2)
+        if self.num_components > 1:
+            self.fleet_bias = nn.Parameter(torch.linspace(-2.2, -0.6, self.num_components))
+            nn.init.normal_(self.out_fc.weight, mean=0.0, std=0.02)
+            with torch.no_grad():
+                self.out_fc.bias.copy_(torch.linspace(-2.4, -0.4, self.num_components))
+            self.mix_p_fc: Optional[nn.Linear] = nn.Linear(self.d_model, self.hidden_dim, bias=False)
+            self.mix_g_fc: Optional[nn.Linear] = nn.Linear(self.d_model, self.hidden_dim, bias=True)
+            self.mix_out: Optional[nn.Linear] = nn.Linear(self.hidden_dim, self.num_components, bias=True)
+            nn.init.zeros_(self.mix_out.weight)
+            nn.init.zeros_(self.mix_out.bias)
+        else:
+            # Sparse negative init: planets start at -1.2 (p~0.23, ~0.31 at temp=1.5),
+            # fleets start at -2.7 (p~0.06, ~0.14 at temp=1.5) to prevent early 50%-fleet redirect storms.
+            self.fleet_bias = nn.Parameter(torch.full((1,), -1.5))
+            nn.init.zeros_(self.out_fc.weight)
+            nn.init.constant_(self.out_fc.bias, -1.2)
+            self.mix_p_fc = None
+            self.mix_g_fc = None
+            self.mix_out = None
 
-    def forward(
+    def forward_mix(
         self,
         ms_feat: torch.Tensor,
         tgt_idx: torch.Tensor,
         p_act: int,
         f_own_act: int,
-    ) -> torch.Tensor:
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         bsz = ms_feat.shape[0]
         k_cands = tgt_idx.shape[1]
         d = self.d_model
@@ -653,11 +668,32 @@ class MultiselectMaskHead(nn.Module):
             + self.prod_fc(h_ent.unsqueeze(1) * h_tgt.unsqueeze(2))
             + self.extra_fc(extra)
         )
-        return self.out_fc(h).squeeze(-1).float() + is_fleet.float() * self.fleet_bias.float()
+        sel_logits = self.out_fc(h).float() + is_fleet.float().unsqueeze(-1) * self.fleet_bias.float().view(1, 1, 1, self.num_components)
+
+        if self.mix_p_fc is not None and self.mix_g_fc is not None and self.mix_out is not None:
+            h_glob = ms_feat[:, 0, :d]
+            mix_h = F.relu(self.mix_p_fc(h_tgt) + self.mix_g_fc(h_glob).unsqueeze(1))
+            mix_logits = self.mix_out(mix_h).float()
+        else:
+            mix_logits = torch.zeros((bsz, k_cands, self.num_components), dtype=torch.float32, device=ms_feat.device)
+        return sel_logits, mix_logits
+
+    def forward(
+        self,
+        ms_feat: torch.Tensor,
+        tgt_idx: torch.Tensor,
+        p_act: int,
+        f_own_act: int,
+    ) -> torch.Tensor:
+        sel_logits, mix_logits = self.forward_mix(ms_feat, tgt_idx, p_act, f_own_act)
+        if self.num_components == 1:
+            return sel_logits.squeeze(-1)
+        best_m = mix_logits.argmax(dim=-1, keepdim=True).unsqueeze(-2).expand(-1, -1, sel_logits.shape[2], 1)
+        return torch.gather(sel_logits, -1, best_m).squeeze(-1)
 
     @torch.jit.export
     def get_weights(self) -> Dict[str, torch.Tensor]:
-        return {
+        out: Dict[str, torch.Tensor] = {
             "sel_own_w": self.own_fc.weight.detach(),
             "sel_tgt_w": self.tgt_fc.weight.detach(),
             "sel_tgt_b": self.tgt_fc.bias.detach(),
@@ -667,6 +703,13 @@ class MultiselectMaskHead(nn.Module):
             "sel_out_b": self.out_fc.bias.detach(),
             "sel_fleet_bias": self.fleet_bias.detach(),
         }
+        if self.mix_p_fc is not None and self.mix_g_fc is not None and self.mix_out is not None:
+            out["mix_p_w"] = self.mix_p_fc.weight.detach()
+            out["mix_g_w"] = self.mix_g_fc.weight.detach()
+            out["mix_g_b"] = self.mix_g_fc.bias.detach()
+            out["mix_out_w"] = self.mix_out.weight.detach()
+            out["mix_out_b"] = self.mix_out.bias.detach()
+        return out
 
 
 class MultiselectPctHead(nn.Module):
@@ -971,6 +1014,7 @@ class GalconEntityTransformerNetwork(nn.Module):
         use_aux_heads: bool = False,
         enable_multiselect: bool = False,
         multiselect_hidden_dim: int = 80,
+        multiselect_mix_components: int = 1,
         use_wdl_value_head: bool = False,
         num_value_bins: int = 1,
         margin_utility_weight: float = 0.0,
@@ -994,6 +1038,7 @@ class GalconEntityTransformerNetwork(nn.Module):
         self.pair_action_size = int(pair_action_size) if int(pair_action_size) > 0 else int(action_size)
         self.enable_multiselect = bool(enable_multiselect)
         self.multiselect_hidden_dim = int(multiselect_hidden_dim) if int(multiselect_hidden_dim) > 0 else int(num_hidden_channels)
+        self.multiselect_mix_components = max(1, int(multiselect_mix_components))
         self.has_pct_head = (self.num_send_pcts > 1) and (not self.enable_multiselect)
         self.has_redirect = (not self.enable_multiselect) and (self.pair_action_size > 1 + self.max_planets * self.max_planets)
         self.is_entity_transformer = True
@@ -1166,6 +1211,7 @@ class GalconEntityTransformerNetwork(nn.Module):
                 hidden_dim=self.multiselect_hidden_dim,
                 max_planets=self.max_planets,
                 max_fleets_per_side=self.max_fleets_per_side,
+                num_components=self.multiselect_mix_components,
             )
             self.ms_pct_head: Optional[MultiselectPctHead] = MultiselectPctHead(
                 d_model=d_model,
@@ -1287,6 +1333,10 @@ class GalconEntityTransformerNetwork(nn.Module):
         return self.enable_multiselect
 
     @torch.jit.export
+    def get_multiselect_mix_components(self) -> int:
+        return self.multiselect_mix_components
+
+    @torch.jit.export
     def get_multiselect_head_weights(self) -> Dict[str, torch.Tensor]:
         out: Dict[str, torch.Tensor] = {}
         if self.ms_sel_head is not None:
@@ -1308,6 +1358,20 @@ class GalconEntityTransformerNetwork(nn.Module):
         if self.ms_sel_head is not None:
             return self.ms_sel_head(ms_feat, tgt_idx, p_act, f_own_act)
         return torch.zeros((ms_feat.shape[0], tgt_idx.shape[1], max(1, p_act + f_own_act)), dtype=torch.float32, device=ms_feat.device)
+
+    @torch.jit.export
+    def score_multiselect_mix(
+        self,
+        ms_feat: torch.Tensor,
+        tgt_idx: torch.Tensor,
+        p_act: int,
+        f_own_act: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if self.ms_sel_head is not None:
+            return self.ms_sel_head.forward_mix(ms_feat, tgt_idx, p_act, f_own_act)
+        z_sel = torch.zeros((ms_feat.shape[0], tgt_idx.shape[1], max(1, p_act + f_own_act), 1), dtype=torch.float32, device=ms_feat.device)
+        z_mix = torch.zeros((ms_feat.shape[0], tgt_idx.shape[1], 1), dtype=torch.float32, device=ms_feat.device)
+        return z_sel, z_mix
 
     @torch.jit.export
     def score_multiselect_pct(

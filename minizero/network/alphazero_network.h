@@ -155,6 +155,7 @@ public:
         is_multiselect_ = false;
         ms_d_model_ = 0;
         ms_hidden_dim_ = 0;
+        ms_mix_components_ = 1;
         ms_sel_fleet_bias_ = 0.0f;
         has_forward_with_counts_ = false;
         entity_max_planets_ = 0;
@@ -205,6 +206,7 @@ public:
         is_multiselect_ = false;
         ms_d_model_ = 0;
         ms_hidden_dim_ = 0;
+        ms_mix_components_ = 1;
         ms_sel_own_w_.clear();
         ms_sel_tgt_w_.clear();
         ms_sel_tgt_b_.clear();
@@ -213,6 +215,12 @@ public:
         ms_sel_out_w_.clear();
         ms_sel_out_b_.clear();
         ms_sel_fleet_bias_ = 0.0f;
+        ms_sel_fleet_bias_vec_.clear();
+        ms_mix_p_w_.clear();
+        ms_mix_g_w_.clear();
+        ms_mix_g_b_.clear();
+        ms_mix_out_w_.clear();
+        ms_mix_out_b_.clear();
         ms_pct_glob_w_.clear();
         ms_pct_tgt_w_.clear();
         ms_pct_tgt_b_.clear();
@@ -264,10 +272,24 @@ public:
                 copy_vec(wdict.at("sel_extra_w").toTensor(), ms_sel_extra_w_);
                 copy_vec(wdict.at("sel_out_w").toTensor(), ms_sel_out_w_);
                 copy_vec(wdict.at("sel_out_b").toTensor(), ms_sel_out_b_);
+                ms_mix_components_ = std::max(1, static_cast<int>(ms_sel_out_b_.size()));
                 ms_sel_fleet_bias_ = 0.0f;
+                ms_sel_fleet_bias_vec_.assign(static_cast<size_t>(ms_mix_components_), 0.0f);
                 if (wdict.contains("sel_fleet_bias")) {
                     torch::Tensor fb = wdict.at("sel_fleet_bias").toTensor().to(at::kCPU).to(torch::kFloat32).contiguous();
-                    if (fb.numel() > 0) { ms_sel_fleet_bias_ = fb.data_ptr<float>()[0]; }
+                    if (fb.numel() > 0) {
+                        ms_sel_fleet_bias_ = fb.data_ptr<float>()[0];
+                        for (int m = 0; m < ms_mix_components_; ++m) {
+                            ms_sel_fleet_bias_vec_[static_cast<size_t>(m)] = fb.data_ptr<float>()[std::min<int64_t>(m, fb.numel() - 1)];
+                        }
+                    }
+                }
+                if (ms_mix_components_ > 1 && wdict.contains("mix_p_w")) {
+                    copy_vec(wdict.at("mix_p_w").toTensor(), ms_mix_p_w_);
+                    copy_vec(wdict.at("mix_g_w").toTensor(), ms_mix_g_w_);
+                    copy_vec(wdict.at("mix_g_b").toTensor(), ms_mix_g_b_);
+                    copy_vec(wdict.at("mix_out_w").toTensor(), ms_mix_out_w_);
+                    copy_vec(wdict.at("mix_out_b").toTensor(), ms_mix_out_b_);
                 }
                 copy_vec(wdict.at("pct_glob_w").toTensor(), ms_pct_glob_w_);
                 copy_vec(wdict.at("pct_tgt_w").toTensor(), ms_pct_tgt_w_);
@@ -300,6 +322,7 @@ public:
 
     inline bool hasPctHead() const { return !is_multiselect_ && num_send_pcts_ > 1; }
     inline bool isMultiselect() const { return is_multiselect_; }
+    inline int getMultiselectMixComponents() const { return ms_mix_components_; }
     inline int getNumSendPcts() const { return num_send_pcts_; }
     inline int getPairActionSize() const { return (is_multiselect_ || num_send_pcts_ > 1) ? pair_action_size_ : getActionSize(); }
     inline int getPctFeatChannels() const { return pct_feat_channels_; }
@@ -482,6 +505,127 @@ public:
             if ((legal_fmask & (1ULL << static_cast<unsigned>(s))) == 0ULL) { continue; }
             const float* e_row = base + static_cast<size_t>(1 + p_max + s) * static_cast<size_t>(stride);
             out_f_logits[static_cast<size_t>(s)] = score_entity(e_row, 1.0f);
+        }
+    }
+
+    void evalMultiselectMixLogits(FloatView ms_feat,
+                                  int target_idx,
+                                  uint64_t legal_pmask,
+                                  uint64_t legal_fmask,
+                                  std::vector<double>& out_mix_logpi,
+                                  std::vector<float>& out_p_logits_m,
+                                  std::vector<float>& out_f_logits_m) const
+    {
+        const int d = ms_d_model_;
+        const int h_dim = ms_hidden_dim_;
+        const int M = ms_mix_components_;
+        const int stride = d + 4;
+        const int p_max = entity_max_planets_;
+        const int f_side = entity_max_fleets_per_side_;
+        assert(d <= 256 && h_dim <= 256 && M >= 1 && M <= 16);
+        assert(target_idx >= 0 && target_idx < p_max);
+
+        out_p_logits_m.assign(static_cast<size_t>(M * p_max), 0.0f);
+        out_f_logits_m.assign(static_cast<size_t>(M * f_side), 0.0f);
+        out_mix_logpi.assign(static_cast<size_t>(M), 0.0);
+
+        const float* base = ms_feat.data();
+        const float* g_row = base;
+        const float* t_row = base + static_cast<size_t>(1 + target_idx) * static_cast<size_t>(stride);
+        const float tx = t_row[d + 1];
+        const float ty = t_row[d + 2];
+        const float tr = t_row[d + 3];
+
+        // 1. Per-target mixture weights log pi(m | d, h_global)
+        if (M > 1 && !ms_mix_p_w_.empty()) {
+            float mix_h[256];
+            for (int h = 0; h < h_dim; ++h) {
+                const float* pw = ms_mix_p_w_.data() + static_cast<size_t>(h) * static_cast<size_t>(d);
+                const float* gw = ms_mix_g_w_.data() + static_cast<size_t>(h) * static_cast<size_t>(d);
+                float acc = ms_mix_g_b_[static_cast<size_t>(h)];
+                for (int c = 0; c < d; ++c) {
+                    acc += pw[c] * t_row[c] + gw[c] * g_row[c];
+                }
+                mix_h[h] = (acc > 0.0f) ? acc : 0.0f;
+            }
+            double raw_m[16];
+            double max_m = -std::numeric_limits<double>::infinity();
+            for (int m = 0; m < M; ++m) {
+                const float* ow = ms_mix_out_w_.data() + static_cast<size_t>(m) * static_cast<size_t>(h_dim);
+                double acc = static_cast<double>(ms_mix_out_b_[static_cast<size_t>(m)]);
+                for (int h = 0; h < h_dim; ++h) { acc += static_cast<double>(ow[h]) * static_cast<double>(mix_h[h]); }
+                raw_m[m] = acc;
+                if (acc > max_m) { max_m = acc; }
+            }
+            double sum_e = 0.0;
+            for (int m = 0; m < M; ++m) { sum_e += std::exp(raw_m[m] - max_m); }
+            const double log_z = max_m + std::log(sum_e);
+            for (int m = 0; m < M; ++m) { out_mix_logpi[static_cast<size_t>(m)] = raw_m[m] - log_z; }
+        }
+
+        // 2. Shared target projection & per-entity scoring into M components
+        float tgt_proj[256];
+        float exw0[256], exw1[256], exw2[256], exw3[256];
+        float eff_w_T[256 * 256];
+        for (int h = 0; h < h_dim; ++h) {
+            const float* tw = ms_sel_tgt_w_.data() + static_cast<size_t>(h) * static_cast<size_t>(d);
+            const float* ow = ms_sel_own_w_.data() + static_cast<size_t>(h) * static_cast<size_t>(d);
+            const float* pw = ms_sel_prod_w_.data() + static_cast<size_t>(h) * static_cast<size_t>(d);
+            const float* exw = ms_sel_extra_w_.data() + static_cast<size_t>(h) * 4;
+            exw0[h] = exw[0];
+            exw1[h] = exw[1];
+            exw2[h] = exw[2];
+            exw3[h] = exw[3];
+            float acc = ms_sel_tgt_b_[static_cast<size_t>(h)];
+            for (int c = 0; c < d; ++c) {
+                const float tc = t_row[c];
+                acc += tw[c] * tc;
+                eff_w_T[static_cast<size_t>(c) * static_cast<size_t>(h_dim) + static_cast<size_t>(h)] = ow[c] + pw[c] * tc;
+            }
+            tgt_proj[h] = acc;
+        }
+
+        auto score_entity_m = [&](const float* e_row, float is_fleet, float* dst_base, int entity_idx, int entity_stride) {
+            const float dx = e_row[d + 1] - tx;
+            const float dy = e_row[d + 2] - ty;
+            const float dist = std::sqrt(dx * dx + dy * dy + 1e-12f);
+            const float flight = std::max(0.0f, 4.0f * dist - e_row[d + 3] - tr);
+            const float log_eta = std::log1p(flight) / 3.0f;
+            const float inv_eta = 1.0f / (1.0f + 0.5f * flight);
+
+            float acc[256];
+            for (int h = 0; h < h_dim; ++h) {
+                acc[h] = tgt_proj[h] + exw0[h] * dist + exw1[h] * log_eta + exw2[h] * inv_eta + exw3[h] * is_fleet;
+            }
+            for (int c = 0; c < d; ++c) {
+                const float ec = e_row[c];
+                const float* col = eff_w_T + static_cast<size_t>(c) * static_cast<size_t>(h_dim);
+                for (int h = 0; h < h_dim; ++h) {
+                    acc[h] += col[h] * ec;
+                }
+            }
+            for (int h = 0; h < h_dim; ++h) {
+                if (acc[h] < 0.0f) { acc[h] = 0.0f; }
+            }
+            for (int m = 0; m < M; ++m) {
+                const float* ow = ms_sel_out_w_.data() + static_cast<size_t>(m) * static_cast<size_t>(h_dim);
+                float out_val = ms_sel_out_b_[static_cast<size_t>(m)] + is_fleet * ms_sel_fleet_bias_vec_[static_cast<size_t>(m)];
+                for (int h = 0; h < h_dim; ++h) { out_val += ow[h] * acc[h]; }
+                dst_base[static_cast<size_t>(m * entity_stride + entity_idx)] = out_val;
+            }
+        };
+
+        const int p_limit = std::min(p_max, 64);
+        for (int i = 0; i < p_limit; ++i) {
+            if ((legal_pmask & (1ULL << static_cast<unsigned>(i))) == 0ULL) { continue; }
+            const float* e_row = base + static_cast<size_t>(1 + i) * static_cast<size_t>(stride);
+            score_entity_m(e_row, 0.0f, out_p_logits_m.data(), i, p_max);
+        }
+        const int f_limit = std::min(f_side, 64);
+        for (int s = 0; s < f_limit; ++s) {
+            if ((legal_fmask & (1ULL << static_cast<unsigned>(s))) == 0ULL) { continue; }
+            const float* e_row = base + static_cast<size_t>(1 + p_max + s) * static_cast<size_t>(stride);
+            score_entity_m(e_row, 1.0f, out_f_logits_m.data(), s, f_side);
         }
     }
 
@@ -919,6 +1063,7 @@ protected:
     bool is_multiselect_;
     int ms_d_model_;
     int ms_hidden_dim_;
+    int ms_mix_components_;
     bool has_forward_with_counts_;
     int entity_max_planets_;
     int entity_max_fleets_per_side_;
@@ -938,6 +1083,12 @@ protected:
     std::vector<float> ms_sel_out_w_;
     std::vector<float> ms_sel_out_b_;
     float ms_sel_fleet_bias_;
+    std::vector<float> ms_sel_fleet_bias_vec_;
+    std::vector<float> ms_mix_p_w_;
+    std::vector<float> ms_mix_g_w_;
+    std::vector<float> ms_mix_g_b_;
+    std::vector<float> ms_mix_out_w_;
+    std::vector<float> ms_mix_out_b_;
     std::vector<float> ms_pct_glob_w_;
     std::vector<float> ms_pct_tgt_w_;
     std::vector<float> ms_pct_tgt_b_;
