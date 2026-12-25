@@ -5,7 +5,7 @@
   3. modern_fused_4l80_tfmix2   (4L x 80d modern, M=2, cat21)
   4. modern_fused_6l128_tfmix4  (6L x 128d modern, M=4, cat21)
 
-Trains all 4 arms from scratch on GalconZero 1.0.0's final 10,000-game Stage-3 buffer
+Trains all 4 arms from scratch on GalconZero 0.9.0's final 10,000-game Stage-3 buffer
 (iters 3660..3859 train, 3860..3888 fixed 16,384-pos val) using exact train.py losses
 (including exact non-empty Bernoulli mixture log-likelihood for tf_mix2/tf_mix4 and HL-Gauss cat21),
 saving both .pkl (ready for Step 2 RL warm-start!) and TorchScript .pt checkpoints.
