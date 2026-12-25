@@ -580,34 +580,49 @@ class MultiselectTargetHead(nn.Module):
 
 
 class MultiselectMaskHead(nn.Module):
-    """Per-entity Bernoulli selection head conditioned on chosen target planet t and pairwise geometry."""
+    """Per-entity Bernoulli (or M-component Bernoulli mixture) selection head conditioned on target planet t."""
 
-    def __init__(self, d_model: int, hidden_dim: int, max_planets: int, max_fleets_per_side: int):
+    def __init__(self, d_model: int, hidden_dim: int, max_planets: int, max_fleets_per_side: int, num_components: int = 1):
         super(MultiselectMaskHead, self).__init__()
         self.d_model = int(d_model)
         self.hidden_dim = int(hidden_dim)
         self.max_planets = int(max_planets)
         self.max_fleets_per_side = int(max_fleets_per_side)
+        self.num_components = max(1, int(num_components))
 
         self.own_fc = nn.Linear(self.d_model, self.hidden_dim, bias=False)
         self.tgt_fc = nn.Linear(self.d_model, self.hidden_dim, bias=True)
         self.prod_fc = nn.Linear(self.d_model, self.hidden_dim, bias=False)
         self.extra_fc = nn.Linear(4, self.hidden_dim, bias=False)
-        self.out_fc = nn.Linear(self.hidden_dim, 1, bias=True)
-        # Sparse negative init: planets start at -1.2 (p~0.23, ~0.31 at temp=1.5),
-        # fleets start at -2.7 (p~0.06, ~0.14 at temp=1.5) to prevent early 50%-fleet redirect storms.
-        self.fleet_bias = nn.Parameter(torch.full((1,), -1.5))
+        self.out_fc = nn.Linear(self.hidden_dim, self.num_components, bias=True)
 
-        nn.init.zeros_(self.out_fc.weight)
-        nn.init.constant_(self.out_fc.bias, -1.2)
+        if self.num_components > 1:
+            self.fleet_bias = nn.Parameter(torch.linspace(-2.2, -0.6, self.num_components))
+            nn.init.normal_(self.out_fc.weight, mean=0.0, std=0.02)
+            with torch.no_grad():
+                self.out_fc.bias.copy_(torch.linspace(-2.4, -0.4, self.num_components))
+            self.mix_p_fc: Optional[nn.Linear] = nn.Linear(self.d_model, self.hidden_dim, bias=False)
+            self.mix_g_fc: Optional[nn.Linear] = nn.Linear(self.d_model, self.hidden_dim, bias=True)
+            self.mix_out: Optional[nn.Linear] = nn.Linear(self.hidden_dim, self.num_components, bias=True)
+            nn.init.zeros_(self.mix_out.weight)
+            nn.init.zeros_(self.mix_out.bias)
+        else:
+            # Sparse negative init: planets start at -1.2 (p~0.23, ~0.31 at temp=1.5),
+            # fleets start at -2.7 (p~0.06, ~0.14 at temp=1.5) to prevent early 50%-fleet redirect storms.
+            self.fleet_bias = nn.Parameter(torch.full((1,), -1.5))
+            nn.init.zeros_(self.out_fc.weight)
+            nn.init.constant_(self.out_fc.bias, -1.2)
+            self.mix_p_fc = None
+            self.mix_g_fc = None
+            self.mix_out = None
 
-    def forward(
+    def forward_mix(
         self,
         ms_feat: torch.Tensor,
         tgt_idx: torch.Tensor,
         p_act: int,
         f_own_act: int,
-    ) -> torch.Tensor:
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         bsz = ms_feat.shape[0]
         k_cands = tgt_idx.shape[1]
         d = self.d_model
@@ -653,11 +668,32 @@ class MultiselectMaskHead(nn.Module):
             + self.prod_fc(h_ent.unsqueeze(1) * h_tgt.unsqueeze(2))
             + self.extra_fc(extra)
         )
-        return self.out_fc(h).squeeze(-1).float() + is_fleet.float() * self.fleet_bias.float()
+        sel_logits = self.out_fc(h).float() + is_fleet.float().unsqueeze(-1) * self.fleet_bias.float().view(1, 1, 1, self.num_components)
+
+        if self.mix_p_fc is not None and self.mix_g_fc is not None and self.mix_out is not None:
+            h_glob = ms_feat[:, 0, :d]
+            mix_h = F.relu(self.mix_p_fc(h_tgt) + self.mix_g_fc(h_glob).unsqueeze(1))
+            mix_logits = self.mix_out(mix_h).float()
+        else:
+            mix_logits = torch.zeros((bsz, k_cands, self.num_components), dtype=torch.float32, device=ms_feat.device)
+        return sel_logits, mix_logits
+
+    def forward(
+        self,
+        ms_feat: torch.Tensor,
+        tgt_idx: torch.Tensor,
+        p_act: int,
+        f_own_act: int,
+    ) -> torch.Tensor:
+        sel_logits, mix_logits = self.forward_mix(ms_feat, tgt_idx, p_act, f_own_act)
+        if self.num_components == 1:
+            return sel_logits.squeeze(-1)
+        best_m = mix_logits.argmax(dim=-1, keepdim=True).unsqueeze(-2).expand(-1, -1, sel_logits.shape[2], 1)
+        return torch.gather(sel_logits, -1, best_m).squeeze(-1)
 
     @torch.jit.export
     def get_weights(self) -> Dict[str, torch.Tensor]:
-        return {
+        out: Dict[str, torch.Tensor] = {
             "sel_own_w": self.own_fc.weight.detach(),
             "sel_tgt_w": self.tgt_fc.weight.detach(),
             "sel_tgt_b": self.tgt_fc.bias.detach(),
@@ -667,6 +703,13 @@ class MultiselectMaskHead(nn.Module):
             "sel_out_b": self.out_fc.bias.detach(),
             "sel_fleet_bias": self.fleet_bias.detach(),
         }
+        if self.mix_p_fc is not None and self.mix_g_fc is not None and self.mix_out is not None:
+            out["mix_p_w"] = self.mix_p_fc.weight.detach()
+            out["mix_g_w"] = self.mix_g_fc.weight.detach()
+            out["mix_g_b"] = self.mix_g_fc.bias.detach()
+            out["mix_out_w"] = self.mix_out.weight.detach()
+            out["mix_out_b"] = self.mix_out.bias.detach()
+        return out
 
 
 class MultiselectPctHead(nn.Module):
@@ -721,6 +764,219 @@ class MultiselectPctHead(nn.Module):
         }
 
 
+def _make_modern_norm(d: int, use_rmsnorm: bool) -> nn.Module:
+    return nn.RMSNorm(d, eps=1e-6) if use_rmsnorm else nn.LayerNorm(d)
+
+
+class SwiGLUFFN(nn.Module):
+    def __init__(self, d_model: int, hidden_dim: int, use_rmsnorm: bool = True):
+        super().__init__()
+        self.norm = _make_modern_norm(d_model, use_rmsnorm)
+        self.w12 = nn.Linear(d_model, 2 * hidden_dim, bias=False)
+        self.w3 = nn.Linear(hidden_dim, d_model, bias=False)
+        nn.init.zeros_(self.w3.weight)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        a, b = self.w12(self.norm(x)).chunk(2, dim=-1)
+        return self.w3(F.silu(a) * b)
+
+
+class QKNormPrecomputedAttention(nn.Module):
+    """Fused SDPA with per-head QK-RMSNorm for stable high-LR / BF16 attention."""
+
+    def __init__(self, d_model: int, num_heads: int, is_self: bool = False):
+        super().__init__()
+        assert d_model % num_heads == 0
+        self.d_model = int(d_model)
+        self.num_heads = int(num_heads)
+        self.head_dim = self.d_model // self.num_heads
+        self.is_self = bool(is_self)
+
+        if self.is_self:
+            self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+            self.q_proj = nn.Identity()
+            self.kv_proj = nn.Identity()
+        else:
+            self.qkv = nn.Identity()
+            self.q_proj = nn.Linear(d_model, d_model, bias=False)
+            self.kv_proj = nn.Linear(d_model, 2 * d_model, bias=False)
+
+        self.q_norm = nn.RMSNorm(self.head_dim, eps=1e-6)
+        self.k_norm = nn.RMSNorm(self.head_dim, eps=1e-6)
+        self.out_proj = nn.Linear(d_model, d_model)
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def forward(
+        self,
+        q_in: torch.Tensor,
+        kv_in: torch.Tensor,
+        attn_bias: torch.Tensor,
+        has_any: torch.Tensor,
+    ) -> torch.Tensor:
+        bsz, nq, _ = q_in.shape
+        nk = kv_in.shape[1]
+        h = self.num_heads
+        hd = self.head_dim
+
+        if self.is_self:
+            qkv = self.qkv(q_in).reshape(bsz, nq, 3, h, hd).permute(2, 0, 3, 1, 4)
+            q, k, v = qkv[0], qkv[1], qkv[2]
+        else:
+            q = self.q_proj(q_in).reshape(bsz, nq, h, hd).transpose(1, 2)
+            kv = self.kv_proj(kv_in).reshape(bsz, nk, 2, h, hd).permute(2, 0, 3, 1, 4)
+            k, v = kv[0], kv[1]
+
+        q = self.q_norm(q)
+        k = self.k_norm(k)
+        ctx = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias.to(q.dtype))
+        ctx = (ctx * has_any.to(ctx.dtype)).transpose(1, 2).reshape(bsz, nq, self.d_model)
+        return self.out_proj(ctx)
+
+
+class ModernBipartiteLayer(nn.Module):
+    def __init__(
+        self,
+        d_model: int,
+        num_heads: int,
+        swiglu_hidden: int,
+        use_swiglu: bool = True,
+        use_qk_norm: bool = True,
+    ):
+        super().__init__()
+        use_rmsnorm = use_qk_norm
+        self.norm_p_f2p = _make_modern_norm(d_model, use_rmsnorm)
+        self.norm_f_f2p = _make_modern_norm(d_model, use_rmsnorm)
+        self.attn_f2p = (
+            QKNormPrecomputedAttention(d_model, num_heads, is_self=False)
+            if use_qk_norm else PrecomputedBiasAttention(d_model, num_heads, is_self=False)
+        )
+
+        self.norm_p_self = _make_modern_norm(d_model, use_rmsnorm)
+        self.attn_p2p = (
+            QKNormPrecomputedAttention(d_model, num_heads, is_self=True)
+            if use_qk_norm else PrecomputedBiasAttention(d_model, num_heads, is_self=True)
+        )
+        self.ffn_p = (
+            SwiGLUFFN(d_model, swiglu_hidden, use_rmsnorm=use_rmsnorm)
+            if use_swiglu else PreLNFFN(d_model, 2 * d_model)
+        )
+
+        self.norm_f_p2f = _make_modern_norm(d_model, use_rmsnorm)
+        self.norm_p_p2f = _make_modern_norm(d_model, use_rmsnorm)
+        self.attn_p2f = (
+            QKNormPrecomputedAttention(d_model, num_heads, is_self=False)
+            if use_qk_norm else PrecomputedBiasAttention(d_model, num_heads, is_self=False)
+        )
+        self.ffn_f = (
+            SwiGLUFFN(d_model, swiglu_hidden, use_rmsnorm=use_rmsnorm)
+            if use_swiglu else PreLNFFN(d_model, 2 * d_model)
+        )
+
+    def forward(
+        self,
+        h_p: torch.Tensor,
+        h_f: torch.Tensor,
+        b_pp: torch.Tensor,
+        b_pf: torch.Tensor,
+        b_fp: torch.Tensor,
+        p_valid_f: torch.Tensor,
+        f_valid_f: torch.Tensor,
+        has_any_p: torch.Tensor,
+        has_any_f: torch.Tensor,
+        has_fleets: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if has_fleets:
+            h_p = h_p + self.attn_f2p(self.norm_p_f2p(h_p), self.norm_f_f2p(h_f), b_pf, has_any_f)
+            h_p = h_p * p_valid_f
+        p_norm = self.norm_p_self(h_p)
+        h_p = h_p + self.attn_p2p(p_norm, p_norm, b_pp, has_any_p)
+        h_p = (h_p + self.ffn_p(h_p)) * p_valid_f
+        if has_fleets:
+            h_f = h_f + self.attn_p2f(self.norm_f_p2f(h_f), self.norm_p_p2f(h_p), b_fp, has_any_p)
+            h_f = (h_f + self.ffn_f(h_f)) * f_valid_f
+        return h_p, h_f
+
+
+class ModernBipartiteTrunk(nn.Module):
+    """FastBipartiteTrunk with SwiGLU and optional fused QK-RMSNorm (TorchScript-safe)."""
+
+    def __init__(
+        self,
+        num_blocks: int,
+        d_model: int,
+        num_heads: int,
+        edge_hidden: int = 64,
+        swiglu_hidden: int = 128,
+        use_swiglu: bool = True,
+        use_qk_norm: bool = True,
+    ):
+        super().__init__()
+        self.num_blocks = int(num_blocks)
+        self.num_heads = int(num_heads)
+        self.pp_bias_proj = nn.Linear(edge_hidden, self.num_blocks * self.num_heads)
+        self.pf_bias_proj = nn.Linear(edge_hidden, self.num_blocks * self.num_heads)
+        self.fp_bias_proj = nn.Linear(edge_hidden, self.num_blocks * self.num_heads)
+        self.pp_dist_slope = nn.Parameter(torch.full((self.num_blocks, 1, self.num_heads, 1, 1), -0.5))
+        self.pf_dist_slope = nn.Parameter(torch.full((self.num_blocks, 1, self.num_heads, 1, 1), -0.5))
+        self.fp_dist_slope = nn.Parameter(torch.full((self.num_blocks, 1, self.num_heads, 1, 1), -0.5))
+        self.layers = nn.ModuleList([
+            ModernBipartiteLayer(
+                d_model, self.num_heads, swiglu_hidden,
+                use_swiglu=use_swiglu, use_qk_norm=use_qk_norm,
+            )
+            for _ in range(self.num_blocks)
+        ])
+
+    def forward(
+        self,
+        h_p: torch.Tensor,
+        h_f: torch.Tensor,
+        e_pp_h: torch.Tensor,
+        d_pp: torch.Tensor,
+        e_fp_h: torch.Tensor,
+        d_fp: torch.Tensor,
+        d_pf: torch.Tensor,
+        p_valid: torch.Tensor,
+        f_valid: torch.Tensor,
+        has_fleets: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        bsz = h_p.shape[0]
+        p_act = h_p.shape[1]
+        f_act = h_f.shape[1]
+        dtype = h_p.dtype
+        neg_inf = -1.0e4
+        h = self.num_heads
+        nb = self.num_blocks
+
+        p_valid_f = p_valid.to(dtype).unsqueeze(-1)
+        f_valid_f = f_valid.to(dtype).unsqueeze(-1)
+        has_any_p = p_valid.any(dim=1).view(bsz, 1, 1, 1)
+        has_any_f = f_valid.any(dim=1).view(bsz, 1, 1, 1)
+        p_key_mask = (~p_valid).view(bsz, 1, 1, p_act).to(dtype) * neg_inf
+
+        b_pp_all = self.pp_bias_proj(e_pp_h).view(bsz, p_act, p_act, nb, h).permute(3, 0, 4, 1, 2)
+        b_pp_all = b_pp_all + self.pp_dist_slope * d_pp.view(1, bsz, 1, p_act, p_act) + p_key_mask.unsqueeze(0)
+
+        if has_fleets:
+            f_key_mask = (~f_valid).view(bsz, 1, 1, f_act).to(dtype) * neg_inf
+            b_fp_all = self.fp_bias_proj(e_fp_h).view(bsz, f_act, p_act, nb, h).permute(3, 0, 4, 1, 2)
+            b_fp_all = b_fp_all + self.fp_dist_slope * d_fp.view(1, bsz, 1, f_act, p_act) + p_key_mask.unsqueeze(0)
+            b_pf_all = self.pf_bias_proj(e_fp_h).view(bsz, f_act, p_act, nb, h).permute(3, 0, 4, 2, 1)
+            b_pf_all = b_pf_all + self.pf_dist_slope * d_pf.view(1, bsz, 1, p_act, f_act) + f_key_mask.unsqueeze(0)
+        else:
+            b_fp_all = torch.zeros((nb, bsz, h, 1, p_act), device=h_p.device, dtype=dtype)
+            b_pf_all = torch.zeros((nb, bsz, h, p_act, 1), device=h_p.device, dtype=dtype)
+
+        for i, layer in enumerate(self.layers):
+            h_p, h_f = layer(
+                h_p, h_f,
+                b_pp_all[i], b_pf_all[i], b_fp_all[i],
+                p_valid_f, f_valid_f, has_any_p, has_any_f, has_fleets,
+            )
+        return h_p, h_f
+
+
 class GalconEntityTransformerNetwork(nn.Module):
     """Size- & shape-agnostic Planet/Fleet Entity Transformer for AlphaZero Galcon.
 
@@ -728,6 +984,8 @@ class GalconEntityTransformerNetwork(nn.Module):
       - "bipartite": original BipartiteEntityLayer trunk (baseline)
       - "fast":      bipartite trunk with precomputed batched edge biases (lossless #1)
       - "unified":   unified [planets, fleets] self-attention trunk with precomputed biases (#3)
+      - "modern":    fast bipartite trunk with SwiGLU + fused QK-RMSNorm + 2L EdgeMLP(64)
+      - "swiglu":    fast bipartite trunk with SwiGLU FFN + 1L EdgeMLP(32) (low-latency CPU)
 
     Supports both forward(state) (legacy dynamic GPU->CPU sync) and
     forward_with_counts(state, p_act, f_own_act, f_ene_act) (zero-sync CPU-computed / bucketed #2).
@@ -756,6 +1014,7 @@ class GalconEntityTransformerNetwork(nn.Module):
         use_aux_heads: bool = False,
         enable_multiselect: bool = False,
         multiselect_hidden_dim: int = 80,
+        multiselect_mix_components: int = 1,
         use_wdl_value_head: bool = False,
         num_value_bins: int = 1,
         margin_utility_weight: float = 0.0,
@@ -779,18 +1038,20 @@ class GalconEntityTransformerNetwork(nn.Module):
         self.pair_action_size = int(pair_action_size) if int(pair_action_size) > 0 else int(action_size)
         self.enable_multiselect = bool(enable_multiselect)
         self.multiselect_hidden_dim = int(multiselect_hidden_dim) if int(multiselect_hidden_dim) > 0 else int(num_hidden_channels)
+        self.multiselect_mix_components = max(1, int(multiselect_mix_components))
         self.has_pct_head = (self.num_send_pcts > 1) and (not self.enable_multiselect)
         self.has_redirect = (not self.enable_multiselect) and (self.pair_action_size > 1 + self.max_planets * self.max_planets)
         self.is_entity_transformer = True
         self.variant = str(variant).lower()
-        assert self.variant in ("bipartite", "fast", "unified"), f"Unknown entity transformer variant: {variant}"
+        assert self.variant in ("bipartite", "fast", "unified", "modern", "swiglu"), f"Unknown entity transformer variant: {variant}"
 
         d_model = self.num_hidden_channels
         num_heads = 4
         if d_model % num_heads != 0:
             num_heads = 2 if (d_model % 2 == 0) else 1
         ffn_dim = 2 * d_model
-        edge_hidden = 32
+        edge_hidden = 64 if self.variant == "modern" else 32
+        swiglu_hidden = max(16, int(round(d_model * 1.625 / 8.0)) * 8)
         embed_dim = int(policy_head_embed_dim)
         self.embed_dim = embed_dim
         self.pair_scale = 1.0 / math.sqrt(float(embed_dim))
@@ -820,13 +1081,35 @@ class GalconEntityTransformerNetwork(nn.Module):
         self.use_obs_edge = self.ent_channels >= 74
         self.obs_edge_scale: float = 1.0 if self.ent_channels == 74 else (0.25 / 3.0)
         pp_edge_dim = 9 if self.use_obs_edge else 8
-        self.pp_edge_enc = nn.Sequential(nn.Linear(pp_edge_dim, edge_hidden), nn.SiLU())
-        self.fp_edge_enc = nn.Sequential(nn.Linear(9, edge_hidden), nn.SiLU())
+        if self.variant == "modern":
+            self.pp_edge_enc = nn.Sequential(
+                nn.Linear(pp_edge_dim, edge_hidden), nn.SiLU(),
+                nn.Linear(edge_hidden, edge_hidden), nn.SiLU(),
+            )
+            self.fp_edge_enc = nn.Sequential(
+                nn.Linear(9, edge_hidden), nn.SiLU(),
+                nn.Linear(edge_hidden, edge_hidden), nn.SiLU(),
+            )
+        else:
+            self.pp_edge_enc = nn.Sequential(nn.Linear(pp_edge_dim, edge_hidden), nn.SiLU())
+            self.fp_edge_enc = nn.Sequential(nn.Linear(9, edge_hidden), nn.SiLU())
 
         if self.variant == "fast":
             self.layers = nn.ModuleList()
             self.fast_trunk = FastBipartiteTrunk(
                 self.num_blocks, d_model, num_heads, ffn_dim, edge_hidden=edge_hidden
+            )
+            self.unified_trunk = None
+        elif self.variant in ("modern", "swiglu"):
+            self.layers = nn.ModuleList()
+            self.fast_trunk = ModernBipartiteTrunk(
+                self.num_blocks,
+                d_model,
+                num_heads,
+                edge_hidden=edge_hidden,
+                swiglu_hidden=swiglu_hidden,
+                use_swiglu=True,
+                use_qk_norm=(self.variant == "modern"),
             )
             self.unified_trunk = None
         elif self.variant == "unified":
@@ -928,6 +1211,7 @@ class GalconEntityTransformerNetwork(nn.Module):
                 hidden_dim=self.multiselect_hidden_dim,
                 max_planets=self.max_planets,
                 max_fleets_per_side=self.max_fleets_per_side,
+                num_components=self.multiselect_mix_components,
             )
             self.ms_pct_head: Optional[MultiselectPctHead] = MultiselectPctHead(
                 d_model=d_model,
@@ -1049,6 +1333,10 @@ class GalconEntityTransformerNetwork(nn.Module):
         return self.enable_multiselect
 
     @torch.jit.export
+    def get_multiselect_mix_components(self) -> int:
+        return self.multiselect_mix_components
+
+    @torch.jit.export
     def get_multiselect_head_weights(self) -> Dict[str, torch.Tensor]:
         out: Dict[str, torch.Tensor] = {}
         if self.ms_sel_head is not None:
@@ -1070,6 +1358,20 @@ class GalconEntityTransformerNetwork(nn.Module):
         if self.ms_sel_head is not None:
             return self.ms_sel_head(ms_feat, tgt_idx, p_act, f_own_act)
         return torch.zeros((ms_feat.shape[0], tgt_idx.shape[1], max(1, p_act + f_own_act)), dtype=torch.float32, device=ms_feat.device)
+
+    @torch.jit.export
+    def score_multiselect_mix(
+        self,
+        ms_feat: torch.Tensor,
+        tgt_idx: torch.Tensor,
+        p_act: int,
+        f_own_act: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if self.ms_sel_head is not None:
+            return self.ms_sel_head.forward_mix(ms_feat, tgt_idx, p_act, f_own_act)
+        z_sel = torch.zeros((ms_feat.shape[0], tgt_idx.shape[1], max(1, p_act + f_own_act), 1), dtype=torch.float32, device=ms_feat.device)
+        z_mix = torch.zeros((ms_feat.shape[0], tgt_idx.shape[1], 1), dtype=torch.float32, device=ms_feat.device)
+        return z_sel, z_mix
 
     @torch.jit.export
     def score_multiselect_pct(

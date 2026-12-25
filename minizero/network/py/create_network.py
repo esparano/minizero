@@ -29,6 +29,7 @@ def create_network(game_name="tietactoe",
                    use_aux_heads=False,
                    enable_multiselect=False,
                    multiselect_hidden_dim=80,
+                   multiselect_mix_components=1,
                    use_wdl_value_head=False,
                    num_value_bins=1,
                    margin_utility_weight=0.0):
@@ -36,12 +37,16 @@ def create_network(game_name="tietactoe",
     network = None
     if network_type_name == "alphazero":
         bt = str(block_type).lower()
-        if bt in ("entity_transformer", "entity_transformer_fast", "entity_transformer_unified"):
+        if bt in ("entity_transformer", "entity_transformer_fast", "entity_transformer_unified", "entity_transformer_modern", "entity_transformer_swiglu"):
             variant = "bipartite"
             if bt == "entity_transformer_fast":
                 variant = "fast"
             elif bt == "entity_transformer_unified":
                 variant = "unified"
+            elif bt == "entity_transformer_modern":
+                variant = "modern"
+            elif bt == "entity_transformer_swiglu":
+                variant = "swiglu"
             network = GalconEntityTransformerNetwork(
                 game_name=game_name,
                 num_input_channels=num_input_channels,
@@ -64,6 +69,7 @@ def create_network(game_name="tietactoe",
                 use_aux_heads=use_aux_heads,
                 enable_multiselect=enable_multiselect,
                 multiselect_hidden_dim=multiselect_hidden_dim,
+                multiselect_mix_components=multiselect_mix_components,
                 use_wdl_value_head=use_wdl_value_head,
                 num_value_bins=num_value_bins,
                 margin_utility_weight=margin_utility_weight,

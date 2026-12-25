@@ -119,6 +119,7 @@ extern std::string nn_policy_head_type;
 extern int nn_policy_head_embed_dim;
 extern int nn_pct_head_hidden_dim;
 extern int nn_multiselect_hidden_dim;
+extern int nn_multiselect_mix_components;
 extern std::string nn_entity_slice_mode;
 extern bool nn_use_bf16;
 extern bool nn_use_wdl_value_head;
