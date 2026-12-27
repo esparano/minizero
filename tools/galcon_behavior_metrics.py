@@ -26,6 +26,7 @@ PLAYER_2 = 2
 _SD_RE = re.compile(r"SD\[(\d+)\]")
 _MOVE_RE = re.compile(r";([BW])\[([^\]]+)\]")
 _MOVE_VAL_RE = re.compile(r";([BW])\[[^\]]*\](?:P\[[^\]]*\])?V\[([^\]]+)\]")
+_MOVE_WITH_VAL_RE = re.compile(r";([BW])\[([^\]]+)\](?:P\[[^\]]*\])?(?:V\[([^\]]+)\])?")
 
 
 @dataclass(frozen=True)
@@ -166,6 +167,35 @@ class GalconBehaviorTracker:
         self._prev_ships: Dict[int, float] = {PLAYER_1: 0.0, PLAYER_2: 0.0}
         self._p1_alive_last: bool = True
         self._p2_alive_last: bool = True
+
+        # Surplus-pressure & stalling diagnostics (unified condition: v > 0.50, ship_surplus >= 10, prod_surplus >= 1)
+        self._sustained_ticks: int = max(1, int(round(1.0 / tick_s)))
+        self._last_val: Dict[int, Optional[float]] = {PLAYER_1: None, PLAYER_2: None}
+
+        # Belief-triggered (v > 0.50 & ship_surplus >= 10 & prod_surplus >= 1 & opp_planets > 0)
+        self._win_ticks: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
+        self._win_surplus_atk_sum: Dict[int, float] = {PLAYER_1: 0.0, PLAYER_2: 0.0}
+        self._win_zero_atk_ticks: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
+        self._win_cur_zero_streak: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
+        self._win_max_zero_streak: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
+        self._win_consec_ticks: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
+        self._win_first_sustained_step: Dict[int, Optional[int]] = {PLAYER_1: None, PLAYER_2: None}
+
+        # Model-independent objective companion (ship_surplus >= 10 & prod_surplus >= 1 & opp_planets > 0)
+        self._obj_ticks: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
+        self._obj_surplus_atk_sum: Dict[int, float] = {PLAYER_1: 0.0, PLAYER_2: 0.0}
+        self._obj_zero_atk_ticks: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
+        self._obj_cur_zero_streak: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
+        self._obj_max_zero_streak: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
+        self._obj_consec_ticks: Dict[int, int] = {PLAYER_1: 0, PLAYER_2: 0}
+        self._obj_first_sustained_step: Dict[int, Optional[int]] = {PLAYER_1: None, PLAYER_2: None}
+
+    def record_value(self, player: int, value_own: Optional[float]) -> None:
+        """Record the player's latest value estimate in ``[-1, +1]`` (own perspective)."""
+        if player not in (PLAYER_1, PLAYER_2):
+            return
+        if value_own is not None and math.isfinite(value_own):
+            self._last_val[player] = float(value_own)
 
     def reset(self, env) -> None:
         """Initialize counters from a freshly-reset minizero_py.Environment."""
@@ -449,9 +479,11 @@ class GalconBehaviorTracker:
 
         first_cap = self._first_capturer
         first_step = self._first_capture_step
+        planet_owner: Dict[int, int] = {}
         for p in planets:
             own = int(p["owner"])
             pid = int(p["id"])
+            planet_owner[pid] = own
             if own == PLAYER_1:
                 p1_alive = True
                 p1_prod += float(p["production"])
@@ -471,14 +503,22 @@ class GalconBehaviorTracker:
 
         p1_f_ships = 0.0
         p2_f_ships = 0.0
+        p1_atk_ships = 0.0
+        p2_atk_ships = 0.0
         for fl in fleets:
             own = int(fl["owner"])
+            sh = float(fl["ships"])
+            tgt_own = planet_owner.get(int(fl["target_id"]), PLAYER_NEUTRAL)
             if own == PLAYER_1:
                 p1_alive = True
-                p1_f_ships += float(fl["ships"])
+                p1_f_ships += sh
+                if tgt_own == PLAYER_2:
+                    p1_atk_ships += sh
             elif own == PLAYER_2:
                 p2_alive = True
-                p2_f_ships += float(fl["ships"])
+                p2_f_ships += sh
+                if tgt_own == PLAYER_1:
+                    p2_atk_ships += sh
 
         self._p1_alive_last = p1_alive
         self._p2_alive_last = p2_alive
@@ -538,6 +578,61 @@ class GalconBehaviorTracker:
         self._prev_prod[PLAYER_2] = p2_prod
         self._prev_ships[PLAYER_1] = p1_tot
         self._prev_ships[PLAYER_2] = p2_tot
+
+        # Surplus attack utilization & zero-pressure stall tracking
+        # Unified trigger: ship_surplus >= 10, prod_surplus >= 1, opp_planets > 0 (plus v > 0.50 for belief metrics)
+        for p, my_tot, opp_tot, my_prod, opp_prod, opp_planets, atk_ships in (
+            (PLAYER_1, p1_tot, p2_tot, p1_prod, p2_prod, p2_planets, p1_atk_ships),
+            (PLAYER_2, p2_tot, p1_tot, p2_prod, p1_prod, p1_planets, p2_atk_ships),
+        ):
+            if not opp_planets:
+                self._win_cur_zero_streak[p] = 0
+                self._win_consec_ticks[p] = 0
+                self._obj_cur_zero_streak[p] = 0
+                self._obj_consec_ticks[p] = 0
+                continue
+
+            surplus = my_tot - opp_tot
+            prod_surplus = my_prod - opp_prod
+            v_own = self._last_val[p]
+            obj_ahead = (surplus >= 10.0) and (prod_surplus >= 1.0 - 1e-6)
+            win_ahead = obj_ahead and (v_own is not None and v_own > 0.50)
+            surplus_ratio = min(1.0, atk_ships / surplus) if obj_ahead else 0.0
+            zero_atk = atk_ships <= 1e-6
+
+            if win_ahead:
+                self._win_ticks[p] += 1
+                self._win_surplus_atk_sum[p] += surplus_ratio
+                self._win_consec_ticks[p] += 1
+                if self._win_first_sustained_step[p] is None and self._win_consec_ticks[p] >= self._sustained_ticks:
+                    self._win_first_sustained_step[p] = max(0, step_count - self._sustained_ticks + 1)
+                if zero_atk:
+                    self._win_zero_atk_ticks[p] += 1
+                    self._win_cur_zero_streak[p] += 1
+                    if self._win_cur_zero_streak[p] > self._win_max_zero_streak[p]:
+                        self._win_max_zero_streak[p] = self._win_cur_zero_streak[p]
+                else:
+                    self._win_cur_zero_streak[p] = 0
+            else:
+                self._win_cur_zero_streak[p] = 0
+                self._win_consec_ticks[p] = 0
+
+            if obj_ahead:
+                self._obj_ticks[p] += 1
+                self._obj_surplus_atk_sum[p] += surplus_ratio
+                self._obj_consec_ticks[p] += 1
+                if self._obj_first_sustained_step[p] is None and self._obj_consec_ticks[p] >= self._sustained_ticks:
+                    self._obj_first_sustained_step[p] = max(0, step_count - self._sustained_ticks + 1)
+                if zero_atk:
+                    self._obj_zero_atk_ticks[p] += 1
+                    self._obj_cur_zero_streak[p] += 1
+                    if self._obj_cur_zero_streak[p] > self._obj_max_zero_streak[p]:
+                        self._obj_max_zero_streak[p] = self._obj_cur_zero_streak[p]
+                else:
+                    self._obj_cur_zero_streak[p] = 0
+            else:
+                self._obj_cur_zero_streak[p] = 0
+                self._obj_consec_ticks[p] = 0
 
     def finalize(self, env) -> Tuple[Dict[int, Dict[str, float]], Dict[str, float]]:
         """Finalize and return (metrics_by_player, selfplay_summary)."""
@@ -638,12 +733,33 @@ class GalconBehaviorTracker:
             m["prod_share_at_10s"] = p1_share_10s if p == PLAYER_1 else (1.0 - p1_share_10s)
             m["prod_share_at_half"] = p1_share_half if p == PLAYER_1 else (1.0 - p1_share_half)
 
-            # D. Game Decisiveness
+            # D. Game Decisiveness & Endgame Pressure / Stalling
             m["timeout_rate"] = 1.0 if ended_by_timeout else 0.0
             if winner == p:
                 m["avg_win_steps"] = float(final_step)
             elif winner != -1:
                 m["avg_loss_steps"] = float(final_step)
+
+            tick_s = max(float(self.cfg.tick_seconds), 1e-6)
+            if self._win_ticks[p] > 0:
+                m["surplus_attack_frac"] = float(self._win_surplus_atk_sum[p] / self._win_ticks[p])
+                m["win_zero_attack_frac"] = float(self._win_zero_atk_ticks[p] / self._win_ticks[p])
+            if self._win_first_sustained_step[p] is not None:
+                max_streak_s = float(self._win_max_zero_streak[p]) * tick_s
+                m["win_max_zero_attack_streak_s"] = max_streak_s
+                m["win_stall_game_rate"] = 1.0 if (max_streak_s >= 6.0 or ended_by_timeout) else 0.0
+                m["win_timeout_rate"] = 1.0 if ended_by_timeout else 0.0
+                m["win_time_to_convert_s"] = float(max(0, final_step - self._win_first_sustained_step[p])) * tick_s
+
+            if self._obj_ticks[p] > 0:
+                m["obj_surplus_attack_frac"] = float(self._obj_surplus_atk_sum[p] / self._obj_ticks[p])
+                m["obj_zero_attack_frac"] = float(self._obj_zero_atk_ticks[p] / self._obj_ticks[p])
+            if self._obj_first_sustained_step[p] is not None:
+                obj_streak_s = float(self._obj_max_zero_streak[p]) * tick_s
+                m["obj_max_zero_attack_streak_s"] = obj_streak_s
+                m["obj_stall_game_rate"] = 1.0 if (obj_streak_s >= 6.0 or ended_by_timeout) else 0.0
+                m["obj_timeout_rate"] = 1.0 if ended_by_timeout else 0.0
+                m["obj_time_to_convert_s"] = float(max(0, final_step - self._obj_first_sustained_step[p])) * tick_s
 
             by_player[p] = m
 
@@ -815,11 +931,23 @@ def analyze_sgf_file(
 
     total_moves = 0
     action0_moves = 0
-    replayable: List[Tuple[int, List[Tuple[int, str]]]] = []
+    replayable: List[Tuple[int, List[Tuple[int, str, Optional[float]]]]] = []
     for ln in lines:
-        moves = [(PLAYER_1 if m.group(1) == "B" else PLAYER_2, m.group(2).strip()) for m in _MOVE_RE.finditer(ln)]
+        moves: List[Tuple[int, str, Optional[float]]] = []
+        for m in _MOVE_WITH_VAL_RE.finditer(ln):
+            pl = PLAYER_1 if m.group(1) == "B" else PLAYER_2
+            tok = m.group(2).strip()
+            val_p1: Optional[float] = None
+            if m.group(3) is not None:
+                try:
+                    vf = float(m.group(3))
+                    if math.isfinite(vf):
+                        val_p1 = vf
+                except ValueError:
+                    pass
+            moves.append((pl, tok, val_p1))
         total_moves += len(moves)
-        action0_moves += sum(1 for _, tok in moves if tok == "0" or tok.upper() == "PASS")
+        action0_moves += sum(1 for _, tok, _ in moves if tok == "0" or tok.upper() == "PASS")
         sd_m = _SD_RE.search(ln)
         if sd_m is not None and moves:
             replayable.append((int(sd_m.group(1)), moves))
@@ -842,10 +970,12 @@ def analyze_sgf_file(
     for map_seed, moves in selected:
         env.reset_seed(map_seed)
         tracker.reset(env)
-        for _player_hint, tok in moves:
+        for _player_hint, tok, val_p1 in moves:
             if env.is_terminal():
                 break
             cur = int(env.turn())
+            if val_p1 is not None:
+                tracker.record_value(cur, val_p1 if cur == PLAYER_1 else -val_p1)
             if tok.isdigit():
                 act_id = int(tok)
                 tracker.before_action(env, cur, act_id)

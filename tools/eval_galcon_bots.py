@@ -690,14 +690,25 @@ class MiniZeroPolicyPlayer:
             torch.set_num_threads(1)
         self.net = torch.jit.load(str(model_pt), map_location=self.device)
         self.net.eval()
+        self.last_value_own: Optional[float] = None
+
+    def _capture_value(self, out: Dict[str, torch.Tensor], player: int) -> None:
+        val_t = out.get("value")
+        if val_t is not None:
+            v_p1 = float(val_t[0].reshape(-1)[0].item())
+            self.last_value_own = v_p1 if int(player) == 1 else -v_p1
+        else:
+            self.last_value_own = None
 
     def pick_action(self, env: mz_py.Environment) -> int:
         legal = env.legal_actions()
         if len(legal) <= 1:
+            self.last_value_own = None
             return legal[0] if legal else 0
         feat = torch.from_numpy(np.array(env.features(0), dtype=np.float32)).unsqueeze(0).to(self.device)
         with torch.no_grad():
             out = self.net(feat)
+            self._capture_value(out, int(env.turn()))
             if "pct_feat" in out:
                 pair_logits = out["policy_logit"][0]
                 pct_feat = out["pct_feat"]
@@ -754,10 +765,12 @@ class MiniZeroPolicyPlayer:
         if hasattr(env, "is_multiselect") and env.is_multiselect():
             legal_targets = env.legal_pair_actions()
             if len(legal_targets) <= 1:
+                self.last_value_own = None
                 return "PASS"
             feat = torch.from_numpy(np.array(env.features(0), dtype=np.float32)).unsqueeze(0).to(self.device)
             with torch.no_grad():
                 out = self.net(feat)
+                self._capture_value(out, int(env.turn()))
                 tgt_logits = out["policy_logit"][0].cpu().numpy()
                 best_tid = max(legal_targets, key=lambda tid: float(tgt_logits[tid]))
                 if best_tid == 0:
@@ -840,6 +853,12 @@ def evaluate(
     assert mz_py.load_config_file(str(cfg_path))
     env = mz_py.Environment()
     sim_spec = ArenaSimSpec.from_cfg(cfg_path)
+    from tools.galcon_behavior_metrics import (
+        GalconBehaviorTracker,
+        GalconMetricsConfig,
+        _record_ms_token_in_tracker,
+    )
+    tracker = GalconBehaviorTracker(GalconMetricsConfig.from_cfg_file(cfg_path))
 
     console_player: Optional[MiniZeroConsolePlayer] = None
     policy_player: Optional[MiniZeroPolicyPlayer] = None
@@ -853,6 +872,7 @@ def evaluate(
         for opp_name in opponents:
             wins = draws = losses = 0
             total_steps = 0
+            behavior_pools: Dict[str, List[float]] = {}
             for s_idx in range(num_seeds):
                 map_seed = base_seed + s_idx
                 for mz_player in (1, 2):
@@ -862,6 +882,7 @@ def evaluate(
                     rng = np.random.RandomState(map_seed * 17 + mz_player)
 
                     env.reset_seed(map_seed)
+                    tracker.reset(env)
                     if console_player is not None:
                         console_player.reset_seed(map_seed)
 
@@ -869,32 +890,54 @@ def evaluate(
                         if sim_spec.simultaneous_moves:
                             if console_player is not None:
                                 mz_tok = console_player.reg_genmove_token(mz_player)
+                                lv = console_player.last_value()
+                                if lv is not None:
+                                    tracker.record_value(mz_player, lv[0])
                             else:
                                 assert policy_player is not None
                                 env.set_turn(mz_player)
                                 mz_tok = policy_player.pick_token(env, sim_spec)
+                                tracker.record_value(mz_player, policy_player.last_value_own)
                             opp_player = 2 if mz_player == 1 else 1
                             opp_toks = _bot_pick_native_tokens(bot, opp_name, env, opp_player, rng, sim_spec=sim_spec)
                             mz_toks = [] if (not mz_tok or mz_tok.upper() == "PASS" or mz_tok == "0") else [mz_tok]
+                            if mz_toks and mz_toks[0][:2].upper() == "MS":
+                                _record_ms_token_in_tracker(tracker, env, mz_player, mz_toks[0])
+                            else:
+                                tracker.before_action(
+                                    env, mz_player, 0 if not mz_toks else token_to_action_id(mz_toks[0], sim_spec)
+                                )
                             p1_toks, p2_toks = (mz_toks, opp_toks) if mz_player == 1 else (opp_toks, mz_toks)
                             if console_player is not None:
                                 console_player.step_simultaneous(p1_toks, p2_toks)
                             assert env.step_simultaneous(p1_toks, p2_toks), (
                                 f"Failed simultaneous step p1={p1_toks} p2={p2_toks}"
                             )
+                            tracker.after_step(env)
                         else:
                             cur = env.turn()
                             if cur == mz_player:
                                 if console_player is not None:
                                     act_id = console_player.genmove(cur)
+                                    lv = console_player.last_value()
+                                    if lv is not None:
+                                        tracker.record_value(cur, lv[0])
                                 else:
                                     assert policy_player is not None
                                     act_id = policy_player.pick_action(env)
+                                    tracker.record_value(cur, policy_player.last_value_own)
                             else:
                                 act_id = _bot_pick_action(bot, opp_name, env, cur, rng, sim_spec=sim_spec)
                                 if console_player is not None:
                                     console_player.play(cur, act_id)
+                            tracker.before_action(env, cur, act_id)
                             assert env.act(act_id), f"Illegal action {act_id} by player {cur}"
+                            tracker.after_step(env)
+
+                    by_player, _ = tracker.finalize(env)
+                    for bk, bv in by_player.get(mz_player, {}).items():
+                        if math.isfinite(bv):
+                            behavior_pools.setdefault(bk, []).append(float(bv))
 
                     score_p1 = float(env.eval_score(False))
                     mz_score = score_p1 if mz_player == 1 else -score_p1
@@ -909,6 +952,7 @@ def evaluate(
             n_games = wins + draws + losses
             mean_ret = (wins - losses) / max(1, n_games)
             win_rate = (wins + 0.5 * draws) / max(1, n_games)
+            beh_means = {k: float(sum(vs) / len(vs)) for k, vs in behavior_pools.items() if vs}
             results[opp_name] = {
                 "games": n_games,
                 "wins": wins,
@@ -917,11 +961,24 @@ def evaluate(
                 "win_rate": win_rate,
                 "mean_return": mean_ret,
                 "avg_steps": total_steps / max(1, n_games),
+                **beh_means,
             }
+            extra_parts = []
+            if "surplus_attack_frac" in beh_means:
+                extra_parts.append(f"surplus_atk={beh_means['surplus_attack_frac'] * 100:4.1f}%")
+            if "win_zero_attack_frac" in beh_means:
+                extra_parts.append(f"zero_atk={beh_means['win_zero_attack_frac'] * 100:4.1f}%")
+            if "win_max_zero_attack_streak_s" in beh_means:
+                extra_parts.append(f"max_streak={beh_means['win_max_zero_attack_streak_s']:4.1f}s")
+            if "win_stall_game_rate" in beh_means:
+                extra_parts.append(f"stall={beh_means['win_stall_game_rate'] * 100:4.1f}%")
+            if "win_time_to_convert_s" in beh_means:
+                extra_parts.append(f"ttc={beh_means['win_time_to_convert_s']:4.1f}s")
+            extra_s = ("  " + " ".join(extra_parts)) if extra_parts else ""
             print(
                 f"[vs {opp_name:10s}] {wins}W/{draws}D/{losses}L  "
                 f"win_rate={win_rate * 100:5.1f}%  mean_return={mean_ret:+.3f}  "
-                f"avg_steps={total_steps / max(1, n_games):.1f}",
+                f"avg_steps={total_steps / max(1, n_games):.1f}{extra_s}",
                 flush=True,
             )
     finally:

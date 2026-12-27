@@ -282,6 +282,10 @@ def _play_single_game(
             if p1_kind == "console":
                 if tick_idx % p1_stride == 0:
                     tok1 = p1_obj.reg_genmove_token(1)
+                    if tracker is not None:
+                        lv1 = p1_obj.last_value()
+                        if lv1 is not None:
+                            tracker.record_value(1, lv1[0])
                     if tok1 and tok1[:2].upper() == "MS":
                         p1_act_id = None
                     else:
@@ -293,6 +297,8 @@ def _play_single_game(
             elif p1_kind == "policy":
                 env.set_turn(1)
                 tok1 = p1_obj.pick_token(env, spec)
+                if tracker is not None:
+                    tracker.record_value(1, getattr(p1_obj, "last_value_own", None))
                 p1_act_id = None if (tok1 and tok1[:2].upper() == "MS") else token_to_action_id(tok1, spec)
                 p1_tokens = [] if (not tok1 or tok1.upper() == "PASS" or tok1 == "0") else [tok1]
             else:
@@ -301,6 +307,10 @@ def _play_single_game(
             if p2_kind == "console":
                 if tick_idx % p2_stride == 0:
                     tok2 = p2_obj.reg_genmove_token(2)
+                    if tracker is not None:
+                        lv2 = p2_obj.last_value()
+                        if lv2 is not None:
+                            tracker.record_value(2, lv2[0])
                     if tok2 and tok2[:2].upper() == "MS":
                         p2_act_id = None
                     else:
@@ -312,6 +322,8 @@ def _play_single_game(
             elif p2_kind == "policy":
                 env.set_turn(2)
                 tok2 = p2_obj.pick_token(env, spec)
+                if tracker is not None:
+                    tracker.record_value(2, getattr(p2_obj, "last_value_own", None))
                 p2_act_id = None if (tok2 and tok2[:2].upper() == "MS") else token_to_action_id(tok2, spec)
                 p2_tokens = [] if (not tok2 or tok2.upper() == "PASS" or tok2 == "0") else [tok2]
             else:
@@ -371,6 +383,10 @@ def _play_single_game(
             use_str_env = False
             if act_kind == "console":
                 move_token = act_obj.genmove_token(cur)
+                if tracker is not None:
+                    lv = act_obj.last_value()
+                    if lv is not None:
+                        tracker.record_value(cur, lv[0])
                 if act_obj.sim_spec.obs_mode != spec.obs_mode:
                     use_str_env = True
                     act_id = 0 if move_token.strip().upper() in ("PASS", "0") else 1
@@ -378,6 +394,8 @@ def _play_single_game(
                     act_id = token_to_action_id(move_token, spec)
             elif act_kind == "policy":
                 act_id = act_obj.pick_action(env)
+                if tracker is not None:
+                    tracker.record_value(cur, getattr(act_obj, "last_value_own", None))
             else:
                 act_id = _bot_pick_action(act_obj, act_name, env, cur, rng, sim_spec=spec)
 
