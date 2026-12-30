@@ -448,7 +448,7 @@ def test_end_to_end_selfplay_dataloader_and_training_step():
             check=True,
         )
         pt0 = td_path / "model" / "weight_iter_0.pt"
-        assert pt0.is_file(), res_init.stderr
+        assert pt0.is_file(), res_init.stde
 
         # 2. Generate 4 real Gumbel AlphaZero self-play games on GPU via C++ LibTorch ActorGroup (-mode sp)
         sp_stderr_path = td_path / "sp.err"
@@ -547,7 +547,7 @@ def test_end_to_end_selfplay_dataloader_and_training_step():
             check=True,
             timeout=60,
         )
-        assert "Optimization_Done 5" in res_train.stdout, res_train.stderr
+        assert "Optimization_Done 5" in res_train.stdout, res_train.stde
         assert (td_path / "model" / "weight_iter_5.pt").is_file()
 
 
@@ -603,7 +603,7 @@ def test_cpu_only_console_sp_and_train():
             timeout=60,
         )
         pt0 = td_path / "model" / "weight_iter_0.pt"
-        assert pt0.is_file(), res_init.stderr
+        assert pt0.is_file(), res_init.stde
 
         # 2. CPU console genmove
         res_con = subprocess.run(
@@ -615,7 +615,7 @@ def test_cpu_only_console_sp_and_train():
             check=True,
             timeout=30,
         )
-        assert "= " in res_con.stdout, res_con.stderr
+        assert "= " in res_con.stdout, res_con.stde
 
         # 3. CPU ActorGroup self-play (-mode sp) with parallel CPU networks
         sp_proc = subprocess.Popen(
@@ -665,7 +665,7 @@ def test_cpu_only_console_sp_and_train():
             check=True,
             timeout=60,
         )
-        assert "Optimization_Done 2" in res_train.stdout, res_train.stderr
+        assert "Optimization_Done 2" in res_train.stdout, res_train.stde
         assert (td_path / "model" / "weight_iter_2.pt").is_file()
         for expected_key in (
             "loss_total:",
@@ -1194,7 +1194,7 @@ def test_sampled_alphazero_e2e_and_variants():
             check=True,
             timeout=30,
         )
-        assert "= " in res_k1.stdout, res_k1.stderr
+        assert "= " in res_k1.stdout, res_k1.stde
 
         # 6. Train on sampled SGFs & verify finite loss and console eval
         res_train = subprocess.run(
@@ -1206,10 +1206,10 @@ def test_sampled_alphazero_e2e_and_variants():
             check=True,
             timeout=60,
         )
-        assert "Optimization_Done 2" in res_train.stdout, res_train.stderr
+        assert "Optimization_Done 2" in res_train.stdout, res_train.stde
         pt2 = td_path / "model" / "weight_iter_2.pt"
         assert pt2.is_file()
-        assert "nan" not in res_train.stderr.lower(), res_train.stderr
+        assert "nan" not in res_train.stderr.lower(), res_train.stde
 
         from tools.eval_galcon_bots import MiniZeroConsolePlayer
 
@@ -1564,7 +1564,7 @@ def test_sampled_muzero_e2e_and_variants():
             check=True,
             timeout=30,
         )
-        assert "= " in res_k1.stdout, res_k1.stderr
+        assert "= " in res_k1.stdout, res_k1.stde
 
         # 6. Verify C++ DataLoader samples unrolled MuZero batches cleanly
         assert mz_py.load_config_file(str(cfg_file))
@@ -1602,10 +1602,10 @@ def test_sampled_muzero_e2e_and_variants():
             check=True,
             timeout=60,
         )
-        assert "Optimization_Done 2" in res_train.stdout, res_train.stderr
+        assert "Optimization_Done 2" in res_train.stdout, res_train.stde
         pt2 = td_path / "model" / "weight_iter_2.pt"
         assert pt2.is_file()
-        assert "nan" not in res_train.stderr.lower(), res_train.stderr
+        assert "nan" not in res_train.stderr.lower(), res_train.stde
         for expected_key in (
             "loss_total:",
             "loss_policy:",
@@ -2161,7 +2161,7 @@ def test_rectangular_e2e_selfplay_dataloader_and_training(nn_type: str, base_cfg
             env=env_vars,
             check=True,
         )
-        assert "Optimization_Done 2" in res_train.stdout, res_train.stderr
+        assert "Optimization_Done 2" in res_train.stdout, res_train.stde
         assert (td_path / "model" / "weight_iter_2.pt").is_file()
 
 
@@ -3530,37 +3530,66 @@ def test_adamw_param_groups_exclude_norms_biases_and_dist_slopes():
 
 def test_expanding_replay_buffer_window():
     """Verify expanding replay window formula W(t) = clamp(round(offset + rate * t), W_min, W_max)
-    and permanent 7.3c defaults (W_min=40, W_max=200, wd=0.01, steps=100)."""
+    and mainlined 4L (40->600 @ 0.20x) / 6L (80->600 @ 0.25x) defaults."""
     # Explicitly disabled (zero_replay_buffer_max=0) -> constant zero_replay_buffer
     assert mz_py.load_config_string(
-        "zero_replay_buffer=60:zero_replay_buffer_max=0:zero_replay_buffer_growth_rate=0.25:zero_replay_buffer_offset=20.0"
+        "zero_replay_buffer=60:zero_replay_buffer_max=0:zero_replay_buffer_growth_rate=0.20:zero_replay_buffer_offset=20.0"
     )
     for t in (1, 40, 200, 600, 1500):
         assert mz_py.get_effective_replay_buffer(t) == 60
 
-    # Enabled (canonical 7.3c defaults): W(t) = clamp(round(20 + 0.25 * t), 40, 200)
-    assert mz_py.load_config_string(
-        "zero_replay_buffer=40:zero_replay_buffer_max=200:zero_replay_buffer_growth_rate=0.25:zero_replay_buffer_offset=20.0"
-    )
-    expected = {
+    # Canonical 4L config: W(t) = clamp(round(20 + 0.20 * t), 40, 600)
+    assert mz_py.load_config_file(str(MINIZERO_ROOT / "cfg" / "galcon_20p_standard.cfg"))
+    assert mz_py.get_zero_replay_buffer() == 40
+    assert mz_py.get_zero_replay_buffer_max() == 600
+    assert abs(mz_py.get_zero_replay_buffer_growth_rate() - 0.20) < 1e-6
+    assert abs(mz_py.get_zero_replay_buffer_offset() - 20.0) < 1e-6
+    expected_4l = {
         1: 40,
         40: 40,
-        80: 40,
-        84: 41,
-        200: 70,
-        400: 120,
-        460: 135,
-        600: 170,
-        720: 200,
-        1500: 200,
+        100: 40,
+        105: 41,
+        500: 120,
+        1000: 220,
+        1500: 320,
+        2000: 420,
+        2900: 600,
+        4000: 600,
     }
-    for t, w in expected.items():
-        assert mz_py.get_effective_replay_buffer(t) == w, f"iter={t}: expected {w}, got {mz_py.get_effective_replay_buffer(t)}"
+    for t, w in expected_4l.items():
+        assert mz_py.get_effective_replay_buffer(t) == w, f"4L iter={t}: expected {w}, got {mz_py.get_effective_replay_buffer(t)}"
     # Monotonic non-decreasing and start_iter = max(1, t - W(t) + 1) never moves backward
     prev_start = 1
-    for t in range(1, 1000):
+    for t in range(1, 3500):
         w = mz_py.get_effective_replay_buffer(t)
-        assert 40 <= w <= 200
+        assert 40 <= w <= 600
+        start = max(1, t - w + 1)
+        assert start >= prev_start
+        prev_start = start
+
+    # Canonical 6L config: W(t) = clamp(round(40 + 0.25 * t), 80, 600)
+    assert mz_py.load_config_file(str(MINIZERO_ROOT / "cfg" / "galcon_20p_standard_6l.cfg"))
+    assert mz_py.get_zero_replay_buffer() == 80
+    assert mz_py.get_zero_replay_buffer_max() == 600
+    assert abs(mz_py.get_zero_replay_buffer_growth_rate() - 0.25) < 1e-6
+    assert abs(mz_py.get_zero_replay_buffer_offset() - 40.0) < 1e-6
+    expected_6l = {
+        1: 80,
+        160: 80,
+        164: 81,
+        500: 165,
+        1000: 290,
+        1500: 415,
+        2000: 540,
+        2240: 600,
+        4000: 600,
+    }
+    for t, w in expected_6l.items():
+        assert mz_py.get_effective_replay_buffer(t) == w, f"6L iter={t}: expected {w}, got {mz_py.get_effective_replay_buffer(t)}"
+    prev_start = 1
+    for t in range(1, 3500):
+        w = mz_py.get_effective_replay_buffer(t)
+        assert 80 <= w <= 600
         start = max(1, t - w + 1)
         assert start >= prev_start
         prev_start = start
@@ -4338,13 +4367,124 @@ def test_learner_lr_schedule_parsing_and_resolution():
     assert mz_py.load_config_string("learner_lr_schedule=")
 
 
+def test_canonical_20p_modern_tfmix_configs():
+    """Verify canonical 4L and 6L 20p configs default to entity_transformer_modern + tf_mix + cat21/m005 and TorchScript cleanly."""
+    import torch
+    from minizero.network.py.create_network import create_network
+
+    cases = [
+        ("galcon_20p_standard.cfg", 4, 80, 2),
+        ("galcon_20p_standard_6l.cfg", 6, 128, 4),
+    ]
+    for cfg_name, exp_blocks, exp_dim, exp_mix in cases:
+        cfg_path = MINIZERO_ROOT / "cfg" / cfg_name
+        assert mz_py.load_config_file(str(cfg_path))
+        assert mz_py.get_nn_block_type() == "entity_transformer_modern"
+        assert mz_py.get_nn_num_blocks() == exp_blocks
+        assert mz_py.get_nn_num_hidden_channels() == exp_dim
+        assert mz_py.get_nn_multiselect_hidden_dim() == exp_dim
+        assert mz_py.get_nn_multiselect_mix_components() == exp_mix
+        assert mz_py.get_nn_num_value_bins() == 21
+        assert abs(float(mz_py.get_nn_margin_utility_weight()) - 0.05) < 1e-6
+        assert int(mz_py.get_env_galcon_feature_version()) == 7
+
+        net = create_network(
+            game_name=mz_py.get_game_name(),
+            num_input_channels=mz_py.get_nn_num_input_channels(),
+            input_channel_height=mz_py.get_nn_input_channel_height(),
+            input_channel_width=mz_py.get_nn_input_channel_width(),
+            num_hidden_channels=mz_py.get_nn_num_hidden_channels(),
+            hidden_channel_height=mz_py.get_nn_hidden_channel_height(),
+            hidden_channel_width=mz_py.get_nn_hidden_channel_width(),
+            num_action_feature_channels=mz_py.get_nn_num_action_feature_channels(),
+            num_blocks=mz_py.get_nn_num_blocks(),
+            action_size=mz_py.get_nn_action_size(),
+            num_value_hidden_channels=mz_py.get_nn_num_value_hidden_channels(),
+            discrete_value_size=1,
+            network_type_name=mz_py.get_nn_type_name(),
+            block_type=mz_py.get_nn_block_type(),
+            policy_head_embed_dim=mz_py.get_nn_policy_head_embed_dim(),
+            num_send_pcts=mz_py.get_nn_num_send_pcts(),
+            pair_action_size=mz_py.get_nn_pair_action_size(),
+            max_planets=mz_py.get_env_galcon_max_planets(),
+            max_fleets_per_side=mz_py.get_env_galcon_max_fleets_per_side(),
+            use_aux_heads=True,
+            enable_multiselect=True,
+            multiselect_hidden_dim=mz_py.get_nn_multiselect_hidden_dim(),
+            multiselect_mix_components=mz_py.get_nn_multiselect_mix_components(),
+            num_value_bins=mz_py.get_nn_num_value_bins(),
+            margin_utility_weight=float(mz_py.get_nn_margin_utility_weight()),
+            feature_version=int(mz_py.get_env_galcon_feature_version()),
+        ).eval()
+
+        env = mz_py.Environment()
+        env.reset_seed(7)
+        obs = torch.tensor(env.features(), dtype=torch.float32).view(
+            1,
+            mz_py.get_nn_num_input_channels(),
+            mz_py.get_nn_input_channel_height(),
+            mz_py.get_nn_input_channel_width(),
+        )
+        scripted = torch.jit.script(net)
+        assert int(scripted.get_multiselect_mix_components()) == exp_mix
+        assert int(scripted.get_feature_version()) == 7
+        out = scripted(obs)
+        assert torch.isfinite(out["value"]).all()
+        assert torch.isfinite(out["policy_logit"]).all()
+        z_sel, z_mix = scripted.score_multiselect_mix(out["ms_feat"], torch.tensor([[0]], dtype=torch.long), 20, 0)
+        assert z_sel.shape == (1, 1, 20, exp_mix)
+        assert z_mix.shape == (1, 1, exp_mix)
 
 
+def test_galcon_v7_symmetric_features():
+    """Verify v7 entity schema achieves exact P1<->P2 symmetry on ch 63/66/73 while preserving v6 compatibility."""
+    cfg_path = MINIZERO_ROOT / "cfg" / "galcon_20p_standard.cfg"
+    assert mz_py.load_config_file(str(cfg_path))
+    assert int(mz_py.get_env_galcon_feature_version()) == 7
+    env = mz_py.Environment()
+    env.reset_seed(404)
+    planets = env.get_planets()
+    p1_home = next(i for i, p in enumerate(planets) if p["owner"] == 1)
+    p2_home = next(i for i, p in enumerate(planets) if p["owner"] == 2)
+    neutrals = [i for i, p in enumerate(planets) if p["owner"] == 0]
+    assert env.step_simultaneous([f"MS{p2_home}_40_{1 << p1_home:x}_0"], [f"MS{p1_home}_50_{1 << p2_home:x}_0"])
+    assert env.step_simultaneous([f"MS{neutrals[0]}_30_{1 << p1_home:x}_0"], [f"MS{neutrals[1]}_35_{1 << p2_home:x}_0"])
+    for _ in range(8):
+        assert env.step_simultaneous([], [])
 
+    C, H, W = env.input_shape()
+    assert C == 76
+    P = len(planets)
+    env.set_turn(1)
+    f1 = np.array(env.features(0), dtype=np.float32).reshape(C, H, W)[:, :P, 0]
+    env.set_turn(2)
+    f2 = np.array(env.features(0), dtype=np.float32).reshape(C, H, W)[:, :P, 0]
 
+    np.testing.assert_allclose(f1[63], -f2[63], atol=1e-5)
+    np.testing.assert_allclose(f1[65], f2[65], atol=1e-5)
+    np.testing.assert_allclose(f1[66], f2[66], atol=1e-5)
+    np.testing.assert_allclose(f1[73], f2[73], atol=1e-5)
+    for i in range(P):
+        if f1[65, i] > 1e-6:  # still neutral at horizon -> negative neutral ships for both POVs
+            assert abs(float(f1[64, i] - f2[64, i])) < 1e-5
+        else:
+            assert abs(float(f1[64, i] + f2[64, i])) < 1e-5
+        for k in range(6):
+            v1, v2 = float(f1[67 + k, i]), float(f2[67 + k, i])
+            assert abs(v1 + v2) < 1e-5 or (v1 <= 1e-6 and abs(v1 - v2) < 1e-5)
+    assert abs(float(f1[73, p2_home])) > 1e-3
 
-
-
-
+    # Verify v6 compatibility remains intact
+    assert mz_py.load_config_string("env_galcon_feature_version=6")
+    e6 = mz_py.Environment()
+    e6.reset_seed(404)
+    assert e6.step_simultaneous([f"MS{p2_home}_40_{1 << p1_home:x}_0"], [f"MS{p1_home}_50_{1 << p2_home:x}_0"])
+    assert e6.step_simultaneous([f"MS{neutrals[0]}_30_{1 << p1_home:x}_0"], [f"MS{neutrals[1]}_35_{1 << p2_home:x}_0"])
+    for _ in range(8):
+        assert e6.step_simultaneous([], [])
+    e6.set_turn(1)
+    f1_v6 = np.array(e6.features(0), dtype=np.float32).reshape(C, H, W)[:, :P, 0]
+    assert abs(float(f1_v6[73, p2_home])) < 1e-6
+    np.testing.assert_allclose(f1_v6[:63], f1[:63], atol=1e-5)
 
 

@@ -118,6 +118,10 @@ std::vector<MCTSNode*> GumbelZero::selection(const std::shared_ptr<MCTS>& mcts)
     MCTSNode* root = mcts->getRootNode();
     if (mcts->getNumSimulation() == 0 || mcts->needsOppPolicy(root)) {
         node_path = mcts->select();
+    } else if (config::actor_gumbel_root_use_eq14) {
+        MCTSNode* chosen = mcts->selectChildByGumbelCompletedQ(root, nullptr);
+        node_path = mcts->selectFromNode(chosen, root);
+        node_path.insert(node_path.begin(), root);
     } else {
         assert(candidates_.size() > 0);
         sort(candidates_.begin(), candidates_.end(), [](const MCTSNode* lhs, const MCTSNode* rhs) {
@@ -142,6 +146,13 @@ int clampToPowerOfTwo(int v)
 
 void GumbelZero::sequentialHalving(const std::shared_ptr<MCTS>& mcts)
 {
+    if (config::actor_gumbel_root_use_eq14) {
+        if (mcts->getNumSimulation() == 1) {
+            candidates_.clear();
+            for (int i = 0; i < mcts->getRootNode()->getNumChildren(); ++i) { candidates_.push_back(mcts->getRootNode()->getChild(i)); }
+        }
+        return;
+    }
     const int max_sim = std::max(1, mcts->getMaxSimulation());
     // Sequential halving divides sample_size_ by 2 until 2 remain; clamping m to a
     // power of 2 guarantees exact integer halving rounds (preventing e.g. 24->12->6->3->1

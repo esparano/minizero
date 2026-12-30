@@ -725,5 +725,28 @@ def test_family_stratified_select_opponents_and_fisher_balancing():
     assert se_alloc["bot:wafflenn_im7"] > se_alloc["bot:gen8_5_search"]
 
 
+def test_acquire_run_dir_lock_prevents_concurrent_evaluators(tmp_path):
+    """Single-instance flock prevents two elo_ladder_galcon.py processes from overlapping on one run_dir."""
+    from tools.elo_ladder_galcon import acquire_run_dir_lock
+
+    run_dir = tmp_path / "run_lock_test"
+    run_dir.mkdir()
+
+    fh1 = acquire_run_dir_lock(run_dir)
+    assert fh1 is not None
+    try:
+        # Second acquisition on the same run_dir must fail immediately (non-blocking)
+        fh2 = acquire_run_dir_lock(run_dir)
+        assert fh2 is None
+    finally:
+        fh1.close()
+
+    # Once released, acquiring again must succeed
+    fh3 = acquire_run_dir_lock(run_dir)
+    assert fh3 is not None
+    fh3.close()
+
+
+
 
 

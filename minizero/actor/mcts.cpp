@@ -159,8 +159,13 @@ std::vector<MCTSNode*> MCTS::selectFromNode(MCTSNode* start_node, MCTSNode* pare
             expand(node, tree_opp_candidates_[parent->getOppCacheIdx()], /*children_are_half_ply=*/false);
         }
         if (node->isLeaf() || needsOppPolicy(node)) { break; }
+        const MCTSNode* cur_parent = parent;
         parent = node;
-        node = selectChildByPUCTScore(node);
+        if (config::actor_use_gumbel && config::actor_gumbel_use_non_root_selection) {
+            node = selectChildByGumbelCompletedQ(node, cur_parent);
+        } else {
+            node = selectChildByPUCTScore(node);
+        }
         node_path.push_back(node);
     }
     return node_path;
@@ -196,6 +201,92 @@ void MCTS::backup(const std::vector<MCTSNode*>& node_path, const float value, co
         updateTreeValueBound(old_mean, node->getReward() + discount * node->getMean());
         updated_value = node->getReward() + discount * updated_value;
     }
+}
+
+MCTSNode* MCTS::selectChildByGumbelCompletedQ(const MCTSNode* node, const MCTSNode* parent /*= nullptr*/) const
+{
+    assert(node && !node->isLeaf());
+    const int n_children = node->getNumChildren();
+    if (n_children == 1) { return node->getChild(0); }
+
+    // Node's own NN value (half-ply shares parent's exact pre-tick board state)
+    float value_pi = (node->isHalfPly() && parent != nullptr) ? parent->getValue() : node->getValue();
+    if (config::actor_mcts_value_rescale) {
+        if (tree_value_bound_.size() < 2) {
+            value_pi = 1.0f;
+        } else {
+            const float lo = tree_value_bound_.begin()->first;
+            const float hi = tree_value_bound_.rbegin()->first;
+            value_pi = (value_pi - lo) / (hi - lo);
+            value_pi = fmin(1.0f, fmax(-1.0f, 2.0f * value_pi - 1.0f));
+        }
+    }
+    const bool flip = (node->getChild(0)->getAction().getPlayer() == env::charToPlayer(config::actor_mcts_value_flipping_player));
+    if (flip) { value_pi = -value_pi; }
+
+    float sum_n = 0.0f;
+    float max_n = 0.0f;
+    float pi_sum = 0.0f;
+    float q_sum = 0.0f;
+    for (int i = 0; i < n_children; ++i) {
+        const MCTSNode* child = node->getChild(i);
+        const float n_i = child->getCountWithVirtualLoss();
+        sum_n += n_i;
+        if (n_i > max_n) { max_n = n_i; }
+        if (n_i > 0.0f) {
+            const float q_i = child->getNormalizedMean(tree_value_bound_, reward_discount_);
+            pi_sum += child->getPolicy();
+            q_sum += child->getPolicy() * q_i;
+        }
+    }
+
+    const float v_mix = (pi_sum > 1e-8f && sum_n > 0.0f)
+                            ? (value_pi + (sum_n / pi_sum) * q_sum) / (1.0f + sum_n)
+                            : value_pi;
+    const bool is_root = (node == getRootNode());
+    const float scale_c = (!is_root && config::actor_gumbel_non_root_sigma_scale_c > 0.0f)
+                              ? config::actor_gumbel_non_root_sigma_scale_c
+                              : config::actor_gumbel_sigma_scale_c;
+    const float sigma_mult = (config::actor_gumbel_sigma_visit_c + max_n) * scale_c;
+
+    // Completed-Q improved policy: pi_completed = softmax(logit + sigma(completedQ))
+    std::vector<float> scores(static_cast<size_t>(n_children));
+    float max_score = -std::numeric_limits<float>::max();
+    for (int i = 0; i < n_children; ++i) {
+        const MCTSNode* child = node->getChild(i);
+        const float n_i = child->getCountWithVirtualLoss();
+        const float completed_q = (n_i > 0.0f)
+                                      ? child->getNormalizedMean(tree_value_bound_, reward_discount_)
+                                      : v_mix;
+        const float s = child->getPolicyLogit() + sigma_mult * completed_q;
+        scores[static_cast<size_t>(i)] = s;
+        if (s > max_score) { max_score = s; }
+    }
+
+    float sum_exp = 0.0f;
+    for (int i = 0; i < n_children; ++i) {
+        const float w = std::exp(scores[static_cast<size_t>(i)] - max_score);
+        scores[static_cast<size_t>(i)] = w;
+        sum_exp += w;
+    }
+    const float inv_sum_exp = 1.0f / std::max(sum_exp, 1e-12f);
+    const float inv_denom = 1.0f / (1.0f + sum_n);
+
+    // Danihelka et al. (2022) Eq. 14: argmax_a [pi_completed(a) - N(a) / (1 + sum_b N(b))]
+    MCTSNode* selected = nullptr;
+    float best_gap = std::numeric_limits<float>::lowest();
+    float best_policy = std::numeric_limits<float>::lowest();
+    for (int i = 0; i < n_children; ++i) {
+        MCTSNode* child = node->getChild(i);
+        const float pi_c = scores[static_cast<size_t>(i)] * inv_sum_exp;
+        const float gap = pi_c - child->getCountWithVirtualLoss() * inv_denom;
+        if (gap < best_gap || (gap == best_gap && child->getPolicy() <= best_policy)) { continue; }
+        best_gap = gap;
+        best_policy = child->getPolicy();
+        selected = child;
+    }
+    assert(selected != nullptr);
+    return selected;
 }
 
 MCTSNode* MCTS::selectChildByPUCTScore(const MCTSNode* node) const

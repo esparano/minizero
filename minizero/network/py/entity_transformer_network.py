@@ -1018,6 +1018,7 @@ class GalconEntityTransformerNetwork(nn.Module):
         use_wdl_value_head: bool = False,
         num_value_bins: int = 1,
         margin_utility_weight: float = 0.0,
+        feature_version: int = 0,
     ):
         super(GalconEntityTransformerNetwork, self).__init__()
         self.game_name = game_name
@@ -1058,6 +1059,10 @@ class GalconEntityTransformerNetwork(nn.Module):
 
         # Node encoders: strictly exclude raw (x, y), raw (vx, vy), valid flag, and target_idx.
         self.ent_channels = self.num_input_channels - 2
+        if int(feature_version) > 0:
+            self.feature_version = int(feature_version)
+        else:
+            self.feature_version = {63: 2, 65: 3, 78: 4, 88: 5, 74: 6}.get(self.ent_channels, 1)
         planet_feat_dim = self.ent_channels - 3
         assert planet_feat_dim >= 13, f"Expected >= 13 planet features, got {planet_feat_dim}"
         self.planet_in = nn.Sequential(
@@ -1266,6 +1271,10 @@ class GalconEntityTransformerNetwork(nn.Module):
     @torch.jit.export
     def get_num_input_channels(self) -> int:
         return self.num_input_channels
+
+    @torch.jit.export
+    def get_feature_version(self) -> int:
+        return self.feature_version
 
     @torch.jit.export
     def get_input_channel_height(self) -> int:

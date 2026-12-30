@@ -111,6 +111,7 @@ public:
     }
     virtual MCTSNode* selectChildByMaxCount(const MCTSNode* node) const;
     virtual MCTSNode* selectChildBySoftmaxCount(const MCTSNode* node, float temperature = 1.0f, float value_threshold = 0.1f) const;
+    virtual MCTSNode* selectChildByGumbelCompletedQ(const MCTSNode* node, const MCTSNode* parent = nullptr) const;
     virtual std::string getSearchDistributionString() const;
     virtual std::vector<MCTSNode*> select() { return selectFromNode(getRootNode()); }
     virtual std::vector<MCTSNode*> selectFromNode(MCTSNode* start_node, MCTSNode* parent_node = nullptr);

@@ -168,6 +168,7 @@ PYBIND11_MODULE(minizero_py, m)
     m.def("get_nn_num_send_pcts", []() { return getEnvInstance().getNumSendPcts(); });
     m.def("get_nn_pair_action_size", []() { return getEnvInstance().getPairPolicySize(); });
     m.def("get_env_galcon_obs_mode", []() { return config::env_galcon_obs_mode; });
+    m.def("get_env_galcon_feature_version", []() { return config::env_galcon_feature_version; });
     m.def("get_env_galcon_max_planets", []() { return env::galcon::GalconEnv::computeMaxPlanets(); });
     m.def("get_env_galcon_max_fleets_per_side", []() { return env::galcon::GalconEnv::computeMaxFleetsPerSide(); });
     m.def("get_env_galcon_enable_multiselect", []() { return config::env_galcon_enable_multiselect; });
@@ -179,6 +180,7 @@ PYBIND11_MODULE(minizero_py, m)
     m.def("get_nn_num_send_pcts", []() { return 1; });
     m.def("get_nn_pair_action_size", []() { return getEnvInstance().getPolicySize(); });
     m.def("get_env_galcon_obs_mode", []() { return std::string("grid"); });
+    m.def("get_env_galcon_feature_version", []() { return 1; });
     m.def("get_env_galcon_max_planets", []() { return 64; });
     m.def("get_env_galcon_max_fleets_per_side", []() { return 50; });
     m.def("get_env_galcon_enable_multiselect", []() { return false; });

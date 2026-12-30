@@ -58,6 +58,9 @@ void Console::initialize()
     if (!actor_) {
         int effective_max_sim = config::actor_num_simulation;
         int effective_max_k = config::actor_sampled_action_size;
+        if (config::actor_sampled_root_action_size > 0) {
+            effective_max_k = std::max(effective_max_k, config::actor_sampled_root_action_size);
+        }
         if (config::actor_use_playout_cap_randomization) {
             effective_max_sim = std::max({effective_max_sim, config::actor_pcr_full_simulations, config::actor_pcr_fast_simulations});
             if (config::actor_pcr_full_sampled_action_size > 0) {

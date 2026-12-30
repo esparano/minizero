@@ -1,6 +1,6 @@
 # MiniZero Galcon Training & Final Checkpoint Playbook
 
-Validated recipe for taking a Galcon Entity Transformer (`entity_transformer_fast`, v6 multiselect) from launch through final **50-sim**, **50ms (`14`-sim)**, and **0-sim / Pure-VEX** production checkpoints.
+Validates the end-to-end recipe for taking a Galcon Entity Transformer (`entity_transformer_modern` + `tf_mix`, v6 multiselect) from launch through final **50-sim**, **50ms (`14`-sim)**, and **0-sim / Pure-VEX** production checkpoints.
 
 > **Units & Guidelines Note (`cfg/galcon_20p_standard.cfg`):** `1 iter = 50 games = 100 learner steps` (`W_max = 200` iters = `10,000` games = `20,000` steps per full buffer turnover). Iteration counts, EMA decay, and diagnostic numbers below are **rough starting guidelines from current 20p data** — trigger transitions from actual Elo/loss plateaus and sweep checkpoint-specific thresholds empirically rather than hardcoding them.
 
@@ -13,7 +13,7 @@ Validated recipe for taking a Galcon Entity Transformer (`entity_transformer_fas
   - Expanding replay window (mainlined defaults):
     - **4L (`cfg/galcon_20p_standard.cfg`):** `W(t) = clamp(round(20 + 0.20·t), 40, 600)` (hits `600` at iter `2,900`; `W_min = 150–200` + `lr = 1e-4` when warm-starting from distilled BC).
     - **6L (`cfg/galcon_20p_standard_6l.cfg`):** `W(t) = clamp(round(40 + 0.25·t), 80, 600)` (`steps=60`, `wd=0.02`; hits `600` at iter `2,240`, or raise `zero_replay_buffer_max=1000` for a solo flagship to grow smoothly to `1,000` at iter `3,840`).
-  - 2-group AdamW (`learner_weight_decay=0.01`, `grad_clip=0.5`), paired simultaneous-tick sampling ON, BF16 OP (`nn_use_bf16=true`), FP32 SP.
+  - 2-group AdamW (`learner_weight_decay=0.01`, `grad_clip=2.5`), paired simultaneous-tick sampling ON, BF16 OP (`nn_use_bf16=true`), FP32 SP.
   - Deep PCR: `p_full = 0.40`, `full = 128` (`m=16, K_root=24`), `fast = 8` (`K=4, m=4`), aux ownership/prod heads ON (`0.2 / 0.05`).
 - **Exploration Noise:** **Keep ON throughout Stages 1–3** (`actor_use_gumbel_noise=true`, `root_temp=1.25`, `mask_temp=1.5`, `pct_temp=2.5`, `flip_on_collision=true`). Never disable SP noise during RL — noise is what drives discovery of stronger lines.
 - **EMA Shadow Weights (merged into `main` @ `b4db73c`):**
@@ -74,7 +74,8 @@ Validated recipe for taking a Galcon Entity Transformer (`entity_transformer_fas
   - **100% full-search plies**, **aux heads OFF**, `val_scale = 0.1` (using MCTS200 backed-up root values `V_mcts` on relabeled states).
   - **Top-1 clean mode targets** on the relabeled MCTS200 moves (eliminates competing-mask mean-field averaging so `logit > 0.0` is natively calibrated without needing a negative mask-threshold workaround).
   - **Mix ratio:** If relabeled set is small (`<20k` plies), mix **50/50** with recent Stage 2/3 SP plies (sharpened `T=0.5` target, top-1 mask/pct) to keep entropy healthy (`H(π) ≈ 1.21` vs. `1.26` baseline) and prevent overfitting. With **`50k–200k+` MCTS200 relabeled plies**, you can run **70–100% relabeled** (optionally keeping 10–25% soft SP targets if preserving broader entropy for MCTS50).
-  - **LR & Epochs:** `lr = 1e-4` → `3e-5` cosine decay, `bs = 128–256`, **`1.5–2.5` epochs max** (do NOT overfit a static buffer!).
+  - **LR & Epochs:** `lr = 1e-4` → `3e-5` cosine decay, `bs = 128–256`, **`1.25–2.5` epochs max** (do NOT overfit a static buffer!).
+  - **`4L` Student Distillation Antisymmetry Check (`nnarcade` Step 4):** Keep **`--antisym-lambda 0.0` for `6L` models** (`λ=0.02` hurt `6L128` at both `0-sim` and `50ms`). When distilling a **`4L` student** (`modern_4l80 + tf_mix2`, standard 2-group AdamW `wd_excl=False`) from a `6L` teacher dataset, run a quick 2-arm A/B with `distill_mcts200.py --antisym-lambda 0.0` vs `--antisym-lambda 0.02` (zero architectural difference; `λ=0.02` gained `+31.7` `0-sim` / `+24.4` `50-sim` on `4L80` in Step 2.5b) and promote at `>= 95%` LOS.
 
 ### Step 4c — Fork Promotion Matrix (Empirical Results + Verification Rules)
 

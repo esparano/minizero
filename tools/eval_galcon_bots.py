@@ -57,6 +57,7 @@ class ArenaSimSpec:
     obs_mode: str = "grid"
     max_planets: int = 64
     max_fleets_per_side: int = 50
+    sampled_action_size: int = 8
 
     @property
     def grid_cells(self) -> int:
@@ -138,6 +139,7 @@ class ArenaSimSpec:
             obs_mode=obs_mode,
             max_planets=max_planets,
             max_fleets_per_side=max_fleets_per_side,
+            sampled_action_size=max(1, _i("actor_sampled_action_size", 8)),
         )
 
 
@@ -531,7 +533,16 @@ def _bot_pick_native_tokens(
 class MiniZeroConsolePlayer:
     """Persistent C++ LibTorch MiniZero console worker."""
 
-    def __init__(self, model_pt: Path, cfg_path: Path, simulations: int, gpu_id: int = 0) -> None:
+    def __init__(
+        self,
+        model_pt: Path,
+        cfg_path: Path,
+        simulations: int,
+        gpu_id: int = 0,
+        root_use_eq14: Optional[bool] = None,
+        sample_k: Optional[int] = None,
+        prop_draw_mode: Optional[int] = None,
+    ) -> None:
         self.sim_spec = ArenaSimSpec.from_cfg(cfg_path)
         exe = MINIZERO_ROOT / "build" / "galcon" / "minizero_galcon"
         env_vars = os.environ.copy()
@@ -539,11 +550,19 @@ class MiniZeroConsolePlayer:
         if gpu_id < 0:
             env_vars.setdefault("OMP_NUM_THREADS", "1")
             env_vars.setdefault("MKL_NUM_THREADS", "1")
+        use_eq14 = (0 < int(simulations) <= 50) if root_use_eq14 is None else bool(root_use_eq14)
+        eff_k = int(sample_k) if sample_k is not None else int(self.sim_spec.sampled_action_size)
+        eff_prop_mode = (1 if (0 < int(simulations) and eff_k <= 4) else 0) if prop_draw_mode is None else int(prop_draw_mode)
+        k_override = f"actor_sampled_action_size={eff_k}:" if sample_k is not None else ""
         conf_str = (
             f"nn_file_name={model_pt}:"
             f"actor_num_simulation={simulations}:"
+            f"{k_override}"
             f"actor_use_gumbel_noise=false:"
             f"actor_use_dirichlet_noise=false:"
+            f"actor_gumbel_root_use_eq14={'true' if use_eq14 else 'false'}:"
+            f"actor_gumbel_use_non_root_selection=false:"
+            f"actor_multiselect_prop_draw_mode={eff_prop_mode}:"
             f"actor_select_action_by_count=true:actor_select_action_by_softmax_count=false:"
             f"actor_resign_threshold=-1.0:program_quiet=true"
         )

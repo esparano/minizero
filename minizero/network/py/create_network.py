@@ -32,7 +32,8 @@ def create_network(game_name="tietactoe",
                    multiselect_mix_components=1,
                    use_wdl_value_head=False,
                    num_value_bins=1,
-                   margin_utility_weight=0.0):
+                   margin_utility_weight=0.0,
+                   feature_version=0):
 
     network = None
     if network_type_name == "alphazero":
@@ -73,6 +74,7 @@ def create_network(game_name="tietactoe",
                 use_wdl_value_head=use_wdl_value_head,
                 num_value_bins=num_value_bins,
                 margin_utility_weight=margin_utility_weight,
+                feature_version=feature_version,
             )
         else:
             network = AlphaZeroNetwork(game_name,

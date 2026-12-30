@@ -27,6 +27,7 @@ from .lr_cooldown import (
     evaluate_auto_lr_cooldown,
     load_benchmark_history,
     make_manual_lr_state,
+    read_cfg_effective_replay_buffer,
 )
 from .scheduler import ExperimentDemand
 from .store import ClusterStore
@@ -665,7 +666,7 @@ class ExperimentManager:
             return self.store.get_experiment(exp_id) or {}
 
     def set_auto_lr_cooldown(self, exp_id: str, enabled: bool) -> Dict[str, Any]:
-        """Enable or disable opt-in 5-eval Elo-plateau automatic LR cooldown."""
+        """Enable or disable opt-in 8-eval rolling-3 Elo-plateau automatic LR cooldown."""
         with self._lock:
             if not self.store.update_experiment_fields(exp_id, auto_lr_cooldown=bool(enabled)):
                 raise KeyError(f'Unknown experiment: {exp_id}')
@@ -698,6 +699,11 @@ class ExperimentManager:
             else _read_cfg_learning_rate(Path(exp['cfg_path'])) if exp.get('cfg_path') else 3e-4
         )
         bootstrapped = exp.get('elo_estimate_elo') is not None
+        run_cfg_path = run_dir / f'{run_dir.name}.cfg'
+        effective_rb = read_cfg_effective_replay_buffer(
+            run_cfg_path if run_cfg_path.is_file() else (Path(exp['cfg_path']) if exp.get('cfg_path') else None),
+            cur_iter,
+        )
         prev_state = exp.get('lr_cooldown_state') or {}
         new_state, rec_lr, reason = evaluate_auto_lr_cooldown(
             prev_state,
@@ -705,6 +711,7 @@ class ExperimentManager:
             current_iter=cur_iter,
             current_lr=cur_lr,
             bootstrapped=bootstrapped,
+            effective_replay_buffer=effective_rb,
         )
         fields: Dict[str, Any] = {}
         if new_state != prev_state:

@@ -17,6 +17,10 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace as dc_replace
 from datetime import datetime
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 import json
 import math
 import os
@@ -1661,9 +1665,9 @@ class MiniZeroEloDaemon:
         try:
             while not self._stop:
                 self.step_once()
-                if self._stop:
-                    break
-                time.sleep(self.poll_interval)
+                deadline = time.monotonic() + self.poll_interval
+                while not self._stop and time.monotonic() < deadline:
+                    time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
         finally:
             self.close()
 
@@ -1672,6 +1676,44 @@ class MiniZeroEloDaemon:
         self.learner_tb.close()
         self.eval_tb.close()
         self.elo_tb.close()
+
+
+def acquire_run_dir_lock(run_dir: Path):
+    """Acquire a non-blocking exclusive flock for ``run_dir`` to prevent duplicate evaluators.
+
+    Returns an open file handle that must stay open for the lifetime of the process,
+    or ``None`` if another live process already holds the lock.
+    """
+    if fcntl is None:
+        return None
+    elo_dir = run_dir / "elo_ladder"
+    elo_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = elo_dir / ".elo_ladder.lock"
+    fh = open(lock_path, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        try:
+            fh.seek(0)
+            holder = fh.read().strip()
+        except OSError:
+            holder = ""
+        fh.close()
+        holder_desc = f" (pid={holder})" if holder else ""
+        print(
+            f"[EloLadder] Another elo_ladder_galcon.py instance{holder_desc} already holds "
+            f"{lock_path}; exiting to prevent duplicate TensorBoard events.",
+            flush=True,
+        )
+        return None
+    try:
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"{os.getpid()}\n")
+        fh.flush()
+    except OSError:
+        pass
+    return fh
 
 
 def main() -> None:
@@ -1748,59 +1790,75 @@ def main() -> None:
     args = parser.parse_args()
 
     run_dir = args.run_dir.resolve()
-    cfg_path = args.cfg
-    if cfg_path is None:
-        # Wait up to 60s for train-galcon.sh to create <run_dir>/<name>.cfg
-        for _ in range(120):
-            cfgs = sorted(run_dir.glob("*.cfg"))
-            if cfgs:
-                cfg_path = cfgs[0]
-                break
-            time.sleep(0.5)
+    lock_fh = None
+    if fcntl is not None:
+        lock_fh = acquire_run_dir_lock(run_dir)
+        if lock_fh is None:
+            sys.exit(0)
+    try:
+        cfg_path = args.cfg
         if cfg_path is None:
-            raise FileNotFoundError(f"No .cfg file found in {run_dir}")
+            # Wait up to 60s for train-galcon.sh to create <run_dir>/<name>.cfg
+            for _ in range(120):
+                cfgs = sorted(run_dir.glob("*.cfg"))
+                if cfgs:
+                    cfg_path = cfgs[0]
+                    break
+                time.sleep(0.5)
+            if cfg_path is None:
+                raise FileNotFoundError(f"No .cfg file found in {run_dir}")
 
-    from tools.eval_galcon_bots import resolve_arena_bots
+        from tools.eval_galcon_bots import resolve_arena_bots
 
-    eval_tick_dt = float(args.eval_tick_dt) if args.eval_tick_dt and args.eval_tick_dt > 0.0 else None
-    pool_path = resolve_benchmark_pool_arg(args.benchmark_pool, cfg_path=cfg_path, eval_tick_dt=eval_tick_dt)
-    enable_self_play = bool(args.enable_self_play_elo) or (pool_path is None)
-    anchors = resolve_arena_bots(args.anchor_bots)
-    daemon = MiniZeroEloDaemon(
-        run_dir=run_dir,
-        cfg_path=cfg_path,
-        simulations=args.simulations,
-        gpu_id=args.gpu,
-        anchor_bots=anchors,
-        games_per_opponent=args.games_per_opponent,
-        opponents_per_eval=args.opponents_per_eval,
-        allocation_mode=args.allocation_mode,
-        min_games_per_opponent=args.min_games_per_opponent,
-        max_ladder_size=args.max_ladder_size,
-        promotion_win_rate=args.promotion_win_rate,
-        promotion_elo_margin=args.promotion_elo_margin,
-        prior_draws=args.prior_draws,
-        min_step_gap=args.min_step_gap,
-        eval_random_games=args.eval_random_games,
-        poll_interval=args.poll_interval,
-        benchmark_pool_path=pool_path,
-        enable_self_play_elo=enable_self_play,
-        eval_tick_dt=eval_tick_dt,
-        estimate_elo=args.estimate_elo,
-        refresh_benchmark_snapshot=args.refresh_benchmark_snapshot,
-    )
-    if args.mirror_only:
-        try:
-            daemon.mirror_learner_logs()
-        finally:
-            daemon.close()
-    elif args.once:
-        try:
-            daemon.step_once()
-        finally:
-            daemon.close()
-    else:
-        daemon.run_forever()
+        eval_tick_dt = float(args.eval_tick_dt) if args.eval_tick_dt and args.eval_tick_dt > 0.0 else None
+        pool_path = resolve_benchmark_pool_arg(args.benchmark_pool, cfg_path=cfg_path, eval_tick_dt=eval_tick_dt)
+        enable_self_play = bool(args.enable_self_play_elo) or (pool_path is None)
+        anchors = resolve_arena_bots(args.anchor_bots)
+        daemon = MiniZeroEloDaemon(
+            run_dir=run_dir,
+            cfg_path=cfg_path,
+            simulations=args.simulations,
+            gpu_id=args.gpu,
+            anchor_bots=anchors,
+            games_per_opponent=args.games_per_opponent,
+            opponents_per_eval=args.opponents_per_eval,
+            allocation_mode=args.allocation_mode,
+            min_games_per_opponent=args.min_games_per_opponent,
+            max_ladder_size=args.max_ladder_size,
+            promotion_win_rate=args.promotion_win_rate,
+            promotion_elo_margin=args.promotion_elo_margin,
+            prior_draws=args.prior_draws,
+            min_step_gap=args.min_step_gap,
+            eval_random_games=args.eval_random_games,
+            poll_interval=args.poll_interval,
+            benchmark_pool_path=pool_path,
+            enable_self_play_elo=enable_self_play,
+            eval_tick_dt=eval_tick_dt,
+            estimate_elo=args.estimate_elo,
+            refresh_benchmark_snapshot=args.refresh_benchmark_snapshot,
+        )
+        if args.mirror_only:
+            try:
+                daemon.mirror_learner_logs()
+            finally:
+                daemon.close()
+        elif args.once:
+            try:
+                daemon.step_once()
+            finally:
+                daemon.close()
+        else:
+            daemon.run_forever()
+    finally:
+        if lock_fh is not None:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                lock_fh.close()
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

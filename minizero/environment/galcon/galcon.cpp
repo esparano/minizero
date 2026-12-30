@@ -782,6 +782,8 @@ void GalconEnv::initConfig()
         //   v3 (v2_dfull):             65 (v2_core + 2ch 0.25*asinh DiscreteFlow FullAttack [min_net, end_net])
         //   v4 (v4):                   78 (v2_dfull + E1/E2 6-bin PlanetTimeline [65..74] + I localFA 3s/6s & safe_surplus [75..77]; pairs with K obs edge in PyTorch)
         //   v5 (v5):                   88 (v4 + 12-bucket DiscreteFlow 0.5s FullAttack timeline [76..87], safe_surplus at [75]; pairs with K obs edge)
+        //   v6 (v6):                   74 (v2_core [0..62] + 1.0x PlanetTimeline [63..72] + cur_player safe_surplus [73]; pairs with 1.0x K obs edge)
+        //   v7 (v7):                   74 (v6 with 100% player-symmetric owner-relative ch 63 tl_min, ch 66 first_hostile_eta, ch 73 safe_surplus)
         if (feature_version_ == 2) {
             obs_channels_ = 63;
         } else if (feature_version_ == 3) {
@@ -790,7 +792,7 @@ void GalconEnv::initConfig()
             obs_channels_ = 78;
         } else if (feature_version_ == 5) {
             obs_channels_ = 88;
-        } else if (feature_version_ == 6) {
+        } else if (feature_version_ == 6 || feature_version_ == 7) {
             obs_channels_ = 74;
         } else {
             obs_channels_ = std::max(20, 16 + 2 * static_cast<int>(bucket_lowers_.size()));
@@ -3386,10 +3388,12 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
         }
     }
 
-    const bool is_v2_plus = (feature_version_ >= 2 && feature_version_ <= 6);
-    const bool is_v4_plus = (feature_version_ >= 4 && feature_version_ <= 6);
+    const bool is_v2_plus = (feature_version_ >= 2 && feature_version_ <= 7);
+    const bool is_v4_plus = (feature_version_ >= 4 && feature_version_ <= 7);
     const bool is_v5 = (feature_version_ == 5);
     const bool is_v6 = (feature_version_ == 6);
+    const bool is_v7 = (feature_version_ == 7);
+    const bool is_v6_or_7 = (is_v6 || is_v7);
     const int n_buckets = is_v2_plus ? 0 : static_cast<int>(bucket_lowers_.size());
     std::vector<double> inc_fr(static_cast<size_t>(np) * static_cast<size_t>(n_buckets), 0.0);
     std::vector<double> inc_en(static_cast<size_t>(np) * static_cast<size_t>(n_buckets), 0.0);
@@ -3513,6 +3517,7 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
         double near_p_fr[64 * 6];
         double near_p_en[64 * 6];
         double en_2s_threat[64];
+        double fr_2s_threat[64];
         std::memset(inc4_fr, 0, static_cast<size_t>(np) * 7 * sizeof(double));
         std::memset(inc4_en, 0, static_cast<size_t>(np) * 7 * sizeof(double));
         std::memset(near_f_fr, 0, static_cast<size_t>(np) * 7 * sizeof(double));
@@ -3520,6 +3525,7 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
         std::memset(near_p_fr, 0, static_cast<size_t>(np) * 6 * sizeof(double));
         std::memset(near_p_en, 0, static_cast<size_t>(np) * 6 * sizeof(double));
         std::memset(en_2s_threat, 0, static_cast<size_t>(np) * sizeof(double));
+        std::memset(fr_2s_threat, 0, static_cast<size_t>(np) * sizeof(double));
 
         const bool has_cache = (cached_dist_np_ == np && cached_raw_dist_.size() == static_cast<size_t>(np) * static_cast<size_t>(np));
         auto get_raw_d = [&](int32_t i, int32_t j) -> float {
@@ -3581,7 +3587,10 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
                     }
                     const double raw_eta_mid = std::max(0.0, d - view.p_radius[j] - kShipRadius) * inv_speed;
                     const double eff_mid_eta = raw_eta_mid + turn_dt * std::min(1.0, raw_eta_mid * 2.0);
-                    if (!is_fr && eff_mid_eta < 2.0 && (!is_v6 || f.tgt_idx != j)) { en_2s_threat[static_cast<size_t>(j)] += f.ships; }
+                    if (eff_mid_eta < 2.0 && (!is_v6_or_7 || f.tgt_idx != j)) {
+                        if (is_fr) { fr_2s_threat[static_cast<size_t>(j)] += f.ships; }
+                        else { en_2s_threat[static_cast<size_t>(j)] += f.ships; }
+                    }
                     if (multi) {
                         for (int s = 0; s < 4; ++s) {
                             const double raw_e = std::max(0.0, raw_eta_mid + kSliceOff[s] * r_t);
@@ -3992,13 +4001,18 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
                 auto& arr = tl_by_planet[static_cast<size_t>(t)];
                 std::sort(arr.begin(), arr.end(), [](const TlArr& a, const TlArr& b) { return a.eta < b.eta; });
                 const int32_t t_own_raw = view.p_owner[t];
-                int cur_owner = (t_own_raw == cur_player) ? 1 : (t_own_raw == opp_player ? -1 : 0);
+                const int init_owner = (t_own_raw == cur_player) ? 1 : (t_own_raw == opp_player ? -1 : 0);
+                int cur_owner = init_owner;
                 float cur_ships = static_cast<float>(std::max(0.0, view.p_ships[t]));
                 const float prod_ps = static_cast<float>(std::max(0.0, view.p_prod[t])) * kProdPerSecScale;
                 float cur_t = 0.0f;
                 bool ever_my = (cur_owner == 1);
                 float min_net = ever_my ? cur_ships : std::numeric_limits<float>::infinity();
+                bool ever_en = (cur_owner == -1);
+                float min_net_en = ever_en ? cur_ships : std::numeric_limits<float>::infinity();
+                int first_cap_owner = init_owner;
                 float first_en = 1e9f;
+                float first_fr = 1e9f;
                 float traj[6] = {0, 0, 0, 0, 0, 0};
                 int next_k = 0;
 
@@ -4012,6 +4026,16 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
                     } else if (ever_my) {
                         const float neg = -cur_ships;
                         if (neg < min_net) { min_net = neg; }
+                    }
+                    if (cur_owner == -1) {
+                        ever_en = true;
+                        if (cur_ships < min_net_en) { min_net_en = cur_ships; }
+                    } else if (ever_en) {
+                        const float neg = -cur_ships;
+                        if (neg < min_net_en) { min_net_en = neg; }
+                    }
+                    if (first_cap_owner == 0 && cur_owner != 0) {
+                        first_cap_owner = cur_owner;
                     }
                 };
                 auto adv_to = [&](float target_t) {
@@ -4029,6 +4053,7 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
 
                 for (const auto& a : arr) {
                     if (a.owner == -1 && a.eta < first_en) { first_en = a.eta; }
+                    if (a.owner == 1 && a.eta < first_fr) { first_fr = a.eta; }
                     adv_to(a.eta);
                     if (cur_owner == 0) {
                         if (a.ships >= cur_ships) {
@@ -4052,7 +4077,21 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
                 const float end_t_sim = cur_t;
                 const float neu_rem = (cur_owner == 0) ? cur_ships : 0.0f;
                 const float end_net = (cur_owner == 1) ? cur_ships : -cur_ships;
-                const float tl_min = ever_my ? min_net : end_net;
+                float tl_min = ever_my ? min_net : end_net;
+                float first_hostile = first_en;
+                if (is_v7) {
+                    // 100% player-symmetric owner-relative timeline min & hostile ETA
+                    if (init_owner == 1) {
+                        tl_min = min_net;
+                        first_hostile = first_en;
+                    } else if (init_owner == -1) {
+                        tl_min = -min_net_en;
+                        first_hostile = first_fr;
+                    } else {
+                        tl_min = (first_cap_owner == 1) ? min_net : ((first_cap_owner == -1) ? -min_net_en : 0.0f);
+                        first_hostile = std::min(first_en, first_fr);
+                    }
+                }
                 if (next_k < 6) {
                     adv_to(std::max(end_t_sim, kTrajT[5]));
                     while (next_k < 6) {
@@ -4060,23 +4099,27 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
                         ++next_k;
                     }
                 }
-                const int tl_base = is_v6 ? 63 : 65;
-                // v6 matches ships_log / v2_core scale (1.0x); v4/v5 retain legacy 0.25x damping for checkpoint compatibility
-                const double tl_scale = is_v6 ? 1.0 : 0.25;
+                const int tl_base = is_v6_or_7 ? 63 : 65;
+                // v6/v7 match ships_log / v2_core scale (1.0x); v4/v5 retain legacy 0.25x damping for checkpoint compatibility
+                const double tl_scale = is_v6_or_7 ? 1.0 : 0.25;
                 set(tl_base + 0, t, static_cast<float>(tl_scale * std::asinh(tl_min / 25.0) / 3.0));
                 set(tl_base + 1, t, static_cast<float>(tl_scale * std::asinh(end_net / 25.0) / 3.0));
                 set(tl_base + 2, t, static_cast<float>(tl_scale * std::log1p(neu_rem / 25.0) / 3.0));
-                set(tl_base + 3, t, (first_en < 1e8f) ? static_cast<float>(tl_scale * std::exp(-first_en / 4.0)) : 0.0f);
+                set(tl_base + 3, t, (first_hostile < 1e8f) ? static_cast<float>(tl_scale * std::exp(-first_hostile / 4.0)) : 0.0f);
                 for (int k = 0; k < 6; ++k) {
                     set(tl_base + 4 + k, t, static_cast<float>(tl_scale * std::asinh(traj[k] / 25.0) / 3.0));
                 }
-                // friendly safe sendable surplus: ch 77 in v4, ch 75 in v5, ch 73 in v6
+                // safe sendable surplus: ch 77 in v4, ch 75 in v5, ch 73 in v6/v7
+                // v6: cur_player planets only; v7: owner-relative for BOTH cur_player and opp_player planets (+ = safe surplus, - = threatened deficit)
                 float surplus = 0.0f;
                 if (t_own_raw == cur_player) {
-                    const float base_safe = std::min(static_cast<float>(std::max(0.0, view.p_ships[t])), std::max(0.0f, tl_min));
+                    const float base_safe = std::min(static_cast<float>(std::max(0.0, view.p_ships[t])), std::max(0.0f, min_net));
                     surplus = static_cast<float>(tl_scale * std::asinh((base_safe - en_2s_threat[static_cast<size_t>(t)]) / 25.0) / 3.0);
+                } else if (is_v7 && t_own_raw == opp_player) {
+                    const float base_safe = std::min(static_cast<float>(std::max(0.0, view.p_ships[t])), std::max(0.0f, min_net_en));
+                    surplus = static_cast<float>(tl_scale * std::asinh((base_safe - fr_2s_threat[static_cast<size_t>(t)]) / 25.0) / 3.0);
                 }
-                const int surplus_ch = is_v6 ? 73 : (is_v5 ? 75 : 77);
+                const int surplus_ch = is_v6_or_7 ? 73 : (is_v5 ? 75 : 77);
                 set(surplus_ch, t, surplus);
             }
         }

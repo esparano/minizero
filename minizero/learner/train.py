@@ -868,7 +868,8 @@ class Model:
                                       multiselect_mix_components=int(py.get_nn_multiselect_mix_components()) if hasattr(py, "get_nn_multiselect_mix_components") else 1,
                                       use_wdl_value_head=bool(py.get_nn_use_wdl_value_head()) if hasattr(py, "get_nn_use_wdl_value_head") else False,
                                       num_value_bins=int(py.get_nn_num_value_bins()) if hasattr(py, "get_nn_num_value_bins") else 1,
-                                      margin_utility_weight=float(py.get_nn_margin_utility_weight()) if hasattr(py, "get_nn_margin_utility_weight") else 0.0)
+                                      margin_utility_weight=float(py.get_nn_margin_utility_weight()) if hasattr(py, "get_nn_margin_utility_weight") else 0.0,
+                                      feature_version=int(py.get_env_galcon_feature_version()) if hasattr(py, "get_env_galcon_feature_version") else 0)
         with _GpuProcessLock.hold(self.device):
             self.network.to(self.device)
             use_fused = (self.device.type == "cuda")

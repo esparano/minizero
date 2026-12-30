@@ -34,6 +34,9 @@ bool actor_use_gumbel_noise = false;
 int actor_gumbel_sample_size = 16;
 float actor_gumbel_sigma_visit_c = 50;
 float actor_gumbel_sigma_scale_c = 1;
+bool actor_gumbel_use_non_root_selection = false;
+float actor_gumbel_non_root_sigma_scale_c = 1.0f;
+bool actor_gumbel_root_use_eq14 = false;
 bool actor_use_sampled_actions = false;
 int actor_sampled_action_size = 8;
 int actor_sampled_root_action_size = 0;
@@ -47,6 +50,7 @@ bool actor_multiselect_greedy_first_pct = true;
 bool actor_multiselect_flip_on_collision = false;
 float actor_multiselect_mask_prior_weight = 0.35f;
 float actor_multiselect_pct_prior_weight = 0.35f;
+int actor_multiselect_prop_draw_mode = 0;
 bool actor_use_playout_cap_randomization = false;
 float actor_pcr_full_search_prob = 0.25f;
 int actor_pcr_fast_simulations = 24;
@@ -68,8 +72,8 @@ int zero_start_iteration = 0;
 int zero_end_iteration = 100;
 int zero_current_iteration = 0;
 int zero_replay_buffer = 40;
-int zero_replay_buffer_max = 200;
-float zero_replay_buffer_growth_rate = 0.25f;
+int zero_replay_buffer_max = 600;
+float zero_replay_buffer_growth_rate = 0.20f;
 float zero_replay_buffer_offset = 20.0f;
 
 int getEffectiveReplayBuffer(int iteration)
@@ -225,6 +229,9 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("actor_gumbel_sample_size", actor_gumbel_sample_size, "hyperparameter for Gumbel Zero; the number of sampled actions", "Actor");                           // ref: GZ, Sec. 3
     cl.addParameter("actor_gumbel_sigma_visit_c", actor_gumbel_sigma_visit_c, "hyperparameter for the monotonically increasing transformation sigma in Gumbel Zero", "Actor"); // ref: GZ, Sec. 3.4
     cl.addParameter("actor_gumbel_sigma_scale_c", actor_gumbel_sigma_scale_c, "hyperparameter for the monotonically increasing transformation sigma in Gumbel Zero", "Actor"); // ref: GZ, Sec. 3.4
+    cl.addParameter("actor_gumbel_use_non_root_selection", actor_gumbel_use_non_root_selection, "true to use Gumbel MuZero Eq. 14 completed-Q deterministic selection at non-root interior nodes instead of PUCT", "Actor");
+    cl.addParameter("actor_gumbel_non_root_sigma_scale_c", actor_gumbel_non_root_sigma_scale_c, "sigma scale c for non-root Gumbel Eq. 14 selection (<=0 inherits actor_gumbel_sigma_scale_c)", "Actor");
+    cl.addParameter("actor_gumbel_root_use_eq14", actor_gumbel_root_use_eq14, "true to use anytime Gumbel Eq. 14 completed-Q selection at root instead of fixed-budget Sequential Halving (ideal for noise-free eval <=50 sims & Ponder)", "Actor");
     cl.addParameter("actor_use_sampled_actions", actor_use_sampled_actions, "true for enabling Sampled MCTS (Sampled AlphaZero / Sampled MuZero: expand at most K sampled actions per node)", "Actor");
     cl.addParameter("actor_sampled_action_size", actor_sampled_action_size, "number of action draws K per expanded node when actor_use_sampled_actions is true", "Actor");
     cl.addParameter("actor_sampled_root_action_size", actor_sampled_root_action_size, "optional root action draw count K_root when root exploration noise is enabled (0 = use actor_sampled_action_size)", "Actor");
@@ -238,6 +245,7 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("actor_multiselect_flip_on_collision", actor_multiselect_flip_on_collision, "true to toggle one borderline legal entity when a repeat root draw collides with an already-sampled mask for the same target", "Actor");
     cl.addParameter("actor_multiselect_mask_prior_weight", actor_multiselect_mask_prior_weight, "weight on length-normalized Bernoulli mask log-prob in Gumbel multiselect prior", "Actor");
     cl.addParameter("actor_multiselect_pct_prior_weight", actor_multiselect_pct_prior_weight, "weight on send-percentage log-prob in Gumbel multiselect prior", "Actor");
+    cl.addParameter("actor_multiselect_prop_draw_mode", actor_multiselect_prop_draw_mode, "deterministic proportional target apportionment for noise-free multiselect draws (0=random i.i.d., 1=D'Hondt all nodes, 2=Webster all nodes, 3=D'Hondt root-only, 4=Webster root-only)", "Actor");
     cl.addParameter("actor_use_playout_cap_randomization", actor_use_playout_cap_randomization, "true for KataGo playout cap randomization (alternates deep full-search plies with fast value-only plies when exploration noise is enabled)", "Actor");
     cl.addParameter("actor_pcr_full_search_prob", actor_pcr_full_search_prob, "probability of running a full-search ply (which trains policy + pct + value + aux) under playout cap randomization", "Actor");
     cl.addParameter("actor_pcr_fast_simulations", actor_pcr_fast_simulations, "MCTS simulation count on fast (value/aux-only, policy-masked) plies under playout cap randomization", "Actor");

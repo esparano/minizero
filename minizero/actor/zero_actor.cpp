@@ -893,8 +893,34 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
         std::vector<DrawnMS> draws;
         draws.reserve(static_cast<size_t>(num_samples));
 
+        const int prop_mode = config::actor_multiselect_prop_draw_mode;
+        const bool use_prop_draw = !explore_root && !use_root_temp &&
+                                   (prop_mode == 1 || prop_mode == 2 ||
+                                    (is_root && (prop_mode == 3 || prop_mode == 4)));
+        std::vector<size_t> prop_tpos;
+        if (use_prop_draw) {
+            const bool use_webster = (prop_mode == 2 || prop_mode == 4);
+            prop_tpos.resize(static_cast<size_t>(num_samples), 0);
+            std::vector<int> alloc_cnt(num_targets, 0);
+            for (int s = 0; s < num_samples; ++s) {
+                size_t best_j = 0;
+                double best_sc = -1.0;
+                for (size_t j = 0; j < num_targets; ++j) {
+                    const double denom = use_webster ? (2.0 * static_cast<double>(alloc_cnt[j]) + 1.0)
+                                                     : (static_cast<double>(alloc_cnt[j]) + 1.0);
+                    const double sc = static_cast<double>(pi_tgt[j]) / denom;
+                    if (sc > best_sc) {
+                        best_sc = sc;
+                        best_j = j;
+                    }
+                }
+                ++alloc_cnt[best_j];
+                prop_tpos[static_cast<size_t>(s)] = best_j;
+            }
+        }
+
         for (int s = 0; s < num_samples; ++s) {
-            const size_t tgt_pos = tgt_dist(utils::Random::generator_);
+            const size_t tgt_pos = use_prop_draw ? prop_tpos[static_cast<size_t>(s)] : tgt_dist(utils::Random::generator_);
             const int tid = legal_targets[tgt_pos];
             if (tid == 0) {
                 draws.push_back({tgt_pos, -1, 0, 0ULL, 0ULL, 0.0});
@@ -978,8 +1004,10 @@ std::vector<MCTS::ActionCandidate> ZeroActor::calculateAlphaZeroActionPolicy(con
             size_t t_end = i;
             while (t_end < draws.size() && draws[t_end].tgt_pos == tpos) { ++t_end; }
             const size_t n_t = t_end - i;
-            const double log_W_t = std::log(static_cast<double>(n_t) / static_cast<double>(num_samples)) +
-                                   (use_root_temp ? (static_cast<double>(log_pi_tgt[tpos]) - static_cast<double>(log_beta_tgt[tpos])) : 0.0);
+            const double log_W_t = use_prop_draw
+                                       ? static_cast<double>(log_pi_tgt[tpos])
+                                       : (std::log(static_cast<double>(n_t) / static_cast<double>(num_samples)) +
+                                          (use_root_temp ? (static_cast<double>(log_pi_tgt[tpos]) - static_cast<double>(log_beta_tgt[tpos])) : 0.0));
 
             struct SubCand {
                 int16_t tgt_idx;

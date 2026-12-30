@@ -1192,10 +1192,13 @@ def test_game_uploader_drops_404_and_isolates_transient_backoff():
         srv.server_close()
 
 
-def test_auto_lr_cooldown_five_eval_patience_and_anchor_shift_guard():
-    """Verify 5-consecutive-eval plateau rule, steady creep non-trigger, anchor-shift reset,
-    min-iter / buffer-turnover guards, and full 3e-4 -> 1e-4 -> 3e-5 progression."""
-    from tools.sp_cluster.lr_cooldown import evaluate_auto_lr_cooldown
+def test_auto_lr_cooldown_rolling_patience_buffer_turnovers_and_anchor_guard(tmp_path):
+    """Verify 8-eval rolling-3 Elo plateau rule, single-spike immunity, steady creep non-trigger,
+    anchor-shift reset, buffer-aware Stage 1 min-iters (max(600, 2*rb)), and full 3e-4 -> 1e-4 -> 3e-5 progression."""
+    from tools.sp_cluster.lr_cooldown import (
+        evaluate_auto_lr_cooldown,
+        read_cfg_effective_replay_buffer,
+    )
 
     def mk_eval(step, elo, anchor_elo=2349.0):
         return {
@@ -1204,63 +1207,115 @@ def test_auto_lr_cooldown_five_eval_patience_and_anchor_shift_guard():
             'opponents': [{'rung_id': 'gz_0.7.4_mcts50', 'elo': anchor_elo}],
         }
 
-    # 1. Steady +10 Elo creep across 6 evals (+50 total) must NOT falsely trigger a drop
-    hist = [mk_eval(100000 + i * 3000, 2200.0 + i * 10.0) for i in range(6)]
+    # 0. Verify cfg effective replay buffer helper mirrors C++ getEffectiveReplayBuffer
+    cfg_4l = tmp_path / 'test_4l.cfg'
+    cfg_4l.write_text(
+        'zero_replay_buffer=40\nzero_replay_buffer_max=600\n'
+        'zero_replay_buffer_growth_rate=0.20\nzero_replay_buffer_offset=20.0\n',
+        encoding='utf-8',
+    )
+    assert read_cfg_effective_replay_buffer(cfg_4l, 100) == 40
+    assert read_cfg_effective_replay_buffer(cfg_4l, 1500) == 320
+    assert read_cfg_effective_replay_buffer(cfg_4l, 3000) == 600
+
+    # 1. Steady +10 Elo creep across 12 evals (+110 total) must NOT falsely trigger a drop
+    hist = [mk_eval(100000 + i * 3000, 2200.0 + i * 10.0) for i in range(12)]
     st, rec_lr, reason = evaluate_auto_lr_cooldown({}, history=hist, current_iter=1200, current_lr=3e-4)
     assert rec_lr is None
     assert st['stage_idx'] == 0
-    assert st['stale_evals'] < 5
+    assert st['stale_evals'] < 8
 
-    # 2. Exactly 4 stale evals must NOT trigger; the 5th stale eval drops 3e-4 -> 1e-4
-    hist4 = [mk_eval(100000, 2250.0)] + [mk_eval(103000 + i * 3000, 2255.0) for i in range(4)]
-    st, rec_lr, _ = evaluate_auto_lr_cooldown({}, history=hist4, current_iter=1200, current_lr=3e-4)
+    # 1b. Single noisy +60 Elo outlier spike must NOT lock stage_best_elo 60 Elo too high!
+    # Rolling-3 averages [2250, 2250, 2250]=2250, then [2250, 2250, 2310]=2270 (+20 -> new best 2270, NOT 2310),
+    # so subsequent real climb to 2290+ resets stale_evals cleanly.
+    hist_spike = [
+        mk_eval(100000, 2250.0),
+        mk_eval(103000, 2250.0),
+        mk_eval(106000, 2250.0),
+        mk_eval(109000, 2310.0),  # single noisy +60 spike
+        mk_eval(112000, 2250.0),
+        mk_eval(115000, 2295.0),
+        mk_eval(118000, 2300.0),
+        mk_eval(121000, 2300.0),  # rolling-3 = 2298.3 >= 2270 + 20 -> resets stale_evals!
+    ]
+    st_sp, rec_sp, _ = evaluate_auto_lr_cooldown({}, history=hist_spike, current_iter=1500, current_lr=3e-4)
+    assert rec_sp is None
+    assert st_sp['stale_evals'] == 0
+    assert st_sp['stage_best_elo'] == pytest.approx(2298.33, abs=0.05)
+
+    # 2. Rolling-3 warmup takes 3 evals to set initial best, then 7 stale evals must NOT trigger;
+    # the 8th stale rolling-3 eval drops 3e-4 -> 1e-4 once iter >= 1000.
+    hist7 = [mk_eval(100000 + i * 3000, 2250.0) for i in range(3)] + [
+        mk_eval(109000 + i * 3000, 2255.0) for i in range(7)
+    ]
+    st, rec_lr, _ = evaluate_auto_lr_cooldown({}, history=hist7, current_iter=1200, current_lr=3e-4)
     assert rec_lr is None
-    assert st['stale_evals'] == 4
+    assert st['stale_evals'] == 7
+    assert st['patience_evals'] == 8
+    assert st['rolling_window'] == 3
 
-    # Min-iter guard: even with 5 stale evals, iter < 1000 must hold at 3e-4
-    hist5 = hist4 + [mk_eval(115000, 2248.0)]
-    st_early, rec_lr_early, _ = evaluate_auto_lr_cooldown({}, history=hist5, current_iter=800, current_lr=3e-4)
+    # Min-iter guard: even with 8 stale evals, iter < 1000 must hold at 3e-4
+    hist8 = hist7 + [mk_eval(130000, 2248.0)]
+    st_early, rec_lr_early, _ = evaluate_auto_lr_cooldown({}, history=hist8, current_iter=800, current_lr=3e-4)
     assert rec_lr_early is None
-    assert st_early['stale_evals'] == 5
+    assert st_early['stale_evals'] == 8
 
-    # Once iter >= 1000 with 5 stale evals -> drops 3e-4 -> 1e-4
-    st1, rec_lr1, reason1 = evaluate_auto_lr_cooldown(st, history=hist5, current_iter=1200, current_lr=3e-4)
+    # Once iter >= 1000 with 8 stale rolling-3 evals -> drops 3e-4 -> 1e-4
+    st1, rec_lr1, reason1 = evaluate_auto_lr_cooldown(st, history=hist8, current_iter=1200, current_lr=3e-4)
     assert rec_lr1 == pytest.approx(1e-4)
     assert st1['stage_idx'] == 1
     assert st1['stale_evals'] == 0
-    assert '5 consecutive stale evals' in (reason1 or '')
+    assert st1['stage_recent_elos'] == []
+    assert '8 consecutive stale rolling-3 evals' in (reason1 or '')
 
-    # 3. Anchor recalibration mid-stage resets stale_evals (must NOT trigger false drop!)
-    hist_shift = hist5 + [
-        mk_eval(118000, 2320.0, anchor_elo=2349.0),
-        mk_eval(121000, 2310.0, anchor_elo=2349.0),
-        mk_eval(124000, 2315.0, anchor_elo=2349.0),
-        mk_eval(127000, 2312.0, anchor_elo=2349.0),
+    # 3. Anchor recalibration mid-stage resets stale_evals & rolling window (must NOT trigger false drop!)
+    hist_shift = hist8 + [
+        mk_eval(133000, 2320.0, anchor_elo=2349.0),
+        mk_eval(136000, 2310.0, anchor_elo=2349.0),
+        mk_eval(139000, 2315.0, anchor_elo=2349.0),
+        mk_eval(142000, 2312.0, anchor_elo=2349.0),
         # Ladder recalibrated down by ~100 Elo -> candidate drops 2312 -> 2210
-        mk_eval(130000, 2210.0, anchor_elo=2245.0),
+        mk_eval(145000, 2210.0, anchor_elo=2245.0),
     ]
-    st_shift, rec_shift, _ = evaluate_auto_lr_cooldown(st1, history=hist_shift, current_iter=1450, current_lr=1e-4)
+    st_shift, rec_shift, _ = evaluate_auto_lr_cooldown(
+        st1, history=hist_shift, current_iter=2000, current_lr=1e-4, effective_replay_buffer=450
+    )
     assert rec_shift is None
     assert st_shift['stage_idx'] == 1
     assert st_shift['stale_evals'] == 0
     assert st_shift['anchor_resets'] == 1
+    assert st_shift['stage_recent_elos'] == [2210.0]
 
-    # 4. Five stale evals after the anchor shift + >=200 iters in Stage 1 -> drops 1e-4 -> 3e-5
-    hist_s2 = hist_shift + [mk_eval(133000 + i * 3000, 2215.0, anchor_elo=2245.0) for i in range(5)]
-    # Check buffer turnover guard (< 200 iters in stage 1 does not drop yet)
-    st_wait, rec_wait, _ = evaluate_auto_lr_cooldown(st_shift, history=hist_s2, current_iter=1350, current_lr=1e-4)
+    # 4. Buffer-aware Stage 1 guard: with effective_rb=450, Stage 1 requires max(600, 2*450) = 900 iters!
+    # Anchor shift left 1 eval in window -> 2 more evals finish rolling-3 warmup, then 8 stale evals.
+    hist_s2 = hist_shift + [mk_eval(148000 + i * 3000, 2215.0, anchor_elo=2245.0) for i in range(10)]
+    # 700 iters in Stage 1 (1200 -> 1900) passes the 600 floor, but is < 2*450 = 900 -> MUST HOLD!
+    st_wait, rec_wait, _ = evaluate_auto_lr_cooldown(
+        st_shift, history=hist_s2, current_iter=1900, current_lr=1e-4, effective_replay_buffer=450
+    )
     assert rec_wait is None
-    assert st_wait['stale_evals'] == 5
+    assert st_wait['stale_evals'] == 8
+    assert st_wait['stage_req_iters'] == 900
 
-    st2, rec_lr2, _ = evaluate_auto_lr_cooldown(st_wait, history=hist_s2, current_iter=1450, current_lr=1e-4)
+    # At 900 iters in Stage 1 (1200 -> 2100) with 8 stale rolling-3 evals -> drops 1e-4 -> 3e-5
+    st2, rec_lr2, _ = evaluate_auto_lr_cooldown(
+        st_wait, history=hist_s2, current_iter=2100, current_lr=1e-4, effective_replay_buffer=450
+    )
     assert rec_lr2 == pytest.approx(3e-5)
     assert st2['stage_idx'] == 2
 
-    # 5. Final Stage 2 (3e-5) marks cooldown_complete=True after +200 iters & 5 stale evals (no further LR drop)
-    hist_done = hist_s2 + [mk_eval(150000, 2300.0, anchor_elo=2245.0)] + [
-        mk_eval(153000 + i * 3000, 2305.0, anchor_elo=2245.0) for i in range(5)
-    ]
-    st_done, rec_done, reason_done = evaluate_auto_lr_cooldown(st2, history=hist_done, current_iter=1700, current_lr=3e-5)
+    # 5. Final Stage 2 (3e-5) requires max(400, 1*rb) = 500 iters (at rb=500) & 8 stale rolling-3 evals
+    hist_done = hist_s2 + [mk_eval(180000 + i * 3000, 2300.0, anchor_elo=2245.0) for i in range(11)]
+    st_hold2, rec_hold2, _ = evaluate_auto_lr_cooldown(
+        st2, history=hist_done, current_iter=2550, current_lr=3e-5, effective_replay_buffer=500
+    )
+    assert rec_hold2 is None
+    assert st_hold2['cooldown_complete'] is False
+    assert st_hold2['stage_req_iters'] == 500
+
+    st_done, rec_done, reason_done = evaluate_auto_lr_cooldown(
+        st_hold2, history=hist_done, current_iter=2600, current_lr=3e-5, effective_replay_buffer=500
+    )
     assert rec_done is None
     assert st_done['cooldown_complete'] is True
     assert 'cooldown_complete' in (reason_done or '')
