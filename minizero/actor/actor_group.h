@@ -67,4 +67,51 @@ protected:
     std::unordered_set<std::string> ignored_commands_;
 };
 
+struct RelabelTask {
+    int game_id = -1;
+    int tick = 0;
+    int player = 1;
+    Environment env;
+};
+
+struct RelabelSlot {
+    bool active = false;
+    int game_id = -1;
+    int tick = 0;
+    int player = 1;
+};
+
+class RelabelSharedData : public ThreadSharedData {
+public:
+    bool popTaskLocked(RelabelTask& out);
+
+    std::deque<RelabelTask> pending_tasks_;
+    std::vector<RelabelSlot> slots_;
+    std::mutex out_mutex_;
+};
+
+class RelabelSlaveThread : public SlaveThread {
+public:
+    RelabelSlaveThread(int id, std::shared_ptr<utils::BaseSharedData> shared_data)
+        : SlaveThread(id, shared_data) {}
+
+protected:
+    bool doCPUJob() override;
+    inline std::shared_ptr<RelabelSharedData> getRelabelSharedData() { return std::static_pointer_cast<RelabelSharedData>(shared_data_); }
+};
+
+class RelabelGroup : public ActorGroup {
+public:
+    RelabelGroup() {}
+
+    void run();
+
+protected:
+    void enqueueSGFLine(int game_id, int stride, int min_tick, const std::string& sgf_line);
+    bool pumpStdin(size_t target_queue_size, bool& eof_reached, bool& sync_requested);
+    void createSharedData() override { shared_data_ = std::make_shared<RelabelSharedData>(); }
+    std::shared_ptr<utils::BaseSlaveThread> newSlaveThread(int id) override { return std::make_shared<RelabelSlaveThread>(id, shared_data_); }
+    inline std::shared_ptr<RelabelSharedData> getRelabelSharedData() { return std::static_pointer_cast<RelabelSharedData>(shared_data_); }
+};
+
 } // namespace minizero::actor

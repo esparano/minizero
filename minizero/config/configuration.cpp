@@ -19,6 +19,7 @@ float actor_mcts_reward_discount = 1.0f;
 int actor_mcts_think_batch_size = 1;
 float actor_mcts_think_time_limit = 0;
 bool actor_mcts_ignore_timeout = true;
+bool actor_use_simstate_cache = true;
 bool actor_mcts_value_rescale = false;
 char actor_mcts_value_flipping_player = 'W';
 bool actor_select_action_by_count = false;
@@ -186,6 +187,7 @@ std::string env_galcon_game_mode = "classic";
 std::string env_galcon_map_generator = "auto";
 float env_galcon_mode_clock = 0.0f;
 bool env_galcon_use_mode_timer = false;
+bool env_galcon_mcts_fast_spawn = false;
 float env_go_komi = 7.5;
 std::string env_go_ko_rule = "positional";
 std::string env_go_scoring_rule = "tromp_taylor";
@@ -216,6 +218,7 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("actor_mcts_think_batch_size", actor_mcts_think_batch_size, "the MCTS selection batch size; only works when running console", "Actor");
     cl.addParameter("actor_mcts_think_time_limit", actor_mcts_think_time_limit, "the MCTS time limit in seconds, 0 represents disabling time limit (only uses actor_num_simulation); only works when running console", "Actor");
     cl.addParameter("actor_mcts_ignore_timeout", actor_mcts_ignore_timeout, "true to ignore episode max-step timeout inside MCTS search rollouts so MCTS only terminates on true elimination (outer game still truncates at max steps)", "Actor");
+    cl.addParameter("actor_use_simstate_cache", actor_use_simstate_cache, "true to cache compact active-slice SimState snapshots on MCTS full-ply internal nodes (overridable via MINIZERO_DISABLE_SIMSTATE_CACHE=1)", "Actor");
     cl.addParameter("actor_select_action_by_count", actor_select_action_by_count, "true for selecting the action by the maximum MCTS count; should not be true together with actor_select_action_by_softmax_count", "Actor");
     cl.addParameter("actor_select_action_by_softmax_count", actor_select_action_by_softmax_count, "true for selecting the action by the propotion of MCTS count; should not be true together with actor_select_action_by_count", "Actor");
     cl.addParameter("actor_select_action_softmax_temperature", actor_select_action_softmax_temperature, "the softmax temperature when using actor_select_action_by_softmax_count", "Actor");
@@ -383,6 +386,7 @@ void setConfiguration(ConfigureLoader& cl)
     cl.addParameter("env_galcon_map_generator", env_galcon_map_generator, "Galcon map generator: auto, legacy, philgen3_asym, philgen3_sym, philgen3_fair_asym, saand, or classic_g3", "Environment");
     cl.addParameter("env_galcon_mode_clock", env_galcon_mode_clock, "mode clock override in seconds (0 = mode official default: 10s Zap, 15s King, 30s Divide)", "Environment");
     cl.addParameter("env_galcon_use_mode_timer", env_galcon_use_mode_timer, "if true, set episode_max_steps from official mode timer (90s Elim, 120s Divide, 180s FFA/Zap/King/Teams/Empires)", "Environment");
+    cl.addParameter("env_galcon_mcts_fast_spawn", env_galcon_mcts_fast_spawn, "if true, flip use_g3_fleet_spawn=0 ONLY on internal MCTS lookahead clones (cloneForSearch/copyForSearchFrom) while keeping 100% exact G3 spawn on the outer real environment (default false)", "Environment");
 #elif GO
     cl.addParameter("env_go_komi", env_go_komi, "the komi in Go", "Environment");
     cl.addParameter("env_go_ko_rule", env_go_ko_rule, "the ko rules in Go: positional (only consider stones), situational (consider stones and the turn)", "Environment");

@@ -78,6 +78,9 @@ SimState* sim_create(
 void sim_destroy(SimState* st);
 SimState* sim_clone(const SimState* src);
 void sim_copy_into(const SimState* src, SimState* dst);
+int32_t sim_compact_size(const SimState* st);
+int32_t sim_save_compact(const SimState* st, void* dst_buf, int32_t buf_cap);
+int32_t sim_load_compact(SimState* dst, const void* src_buf, int32_t src_len);
 
 int32_t sim_update_planets(
     SimState* st,
@@ -161,6 +164,8 @@ void sim_set_rules_flags(
     double fleet_radius_base,
     double stuck_jitter_seconds,
     double ship_sep_dist);
+void sim_set_use_g3_fleet_spawn(SimState* st, int32_t use_g3_fleet_spawn);
+int32_t sim_get_use_g3_fleet_spawn(const SimState* st);
 void sim_set_single_owner_end_seconds(SimState* st, double seconds);
 double sim_get_single_owner_end_seconds(const SimState* st);
 void sim_set_player_teams(SimState* st, const int32_t* teams, int32_t n);

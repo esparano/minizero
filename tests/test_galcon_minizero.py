@@ -71,7 +71,10 @@ def _load_galcon_config():
     assert mz_py.load_config_file(str(cfg_path))
     assert mz_py.load_config_string(
         "env_galcon_obs_mode=grid:env_galcon_enable_fleet_redirection=false:"
-        "env_galcon_num_send_pcts=1:nn_pct_head_hidden_dim=64"
+        "env_galcon_num_send_pcts=1:nn_pct_head_hidden_dim=64:"
+        "env_galcon_rules_profile=g2:env_galcon_game_mode=classic:"
+        "env_galcon_map_generator=auto:env_galcon_mode_clock=0.0:"
+        "env_galcon_use_mode_timer=false:env_galcon_mcts_fast_spawn=false"
     )
 
 
@@ -4487,4 +4490,1946 @@ def test_galcon_v7_symmetric_features():
     assert abs(float(f1_v6[73, p2_home])) < 1e-6
     np.testing.assert_allclose(f1_v6[:63], f1[:63], atol=1e-5)
 
+
+def test_mcts_leaf_cache_fast_replay_and_avx2_fma_multiselect_parity():
+    """Verify AVX2+FMA multiselect heads (sel/mix/pct), leaf-cached fast replay, pending-root genmove, and SP mode."""
+    import re
+    from minizero.network.py.create_network import create_network
+
+    exe = MINIZERO_ROOT / "build" / "galcon" / "minizero_galcon"
+    assert exe.exists(), f"Missing binary: {exe}"
+
+    # Build a deterministic mid-game opening on seed 42 where P1 owns >=3 planets AND has >=2 fleets in flight,
+    # guaranteeing multi-planet (cnt > 1) pct averaging, odd/even entity counts, and fleet redirects in MCTS.
+    assert mz_py.load_config_file(str(MINIZERO_ROOT / "cfg" / "galcon_20p_standard.cfg"))
+    sim_env = mz_py.Environment()
+    sim_env.reset_seed(42)
+    planets0 = sim_env.get_planets()
+    p1_h = next(i for i, p in enumerate(planets0) if p["owner"] == 1)
+    p2_h = next(i for i, p in enumerate(planets0) if p["owner"] == 2)
+    neutrals_near_p1 = sorted(
+        [i for i, p in enumerate(planets0) if p["owner"] == 0],
+        key=lambda i: math.hypot(planets0[i]["x"] - planets0[p1_h]["x"], planets0[i]["y"] - planets0[p1_h]["y"])
+        + 2.0 * planets0[i]["ships"],
+    )
+    neutrals_near_p2 = sorted(
+        [i for i, p in enumerate(planets0) if p["owner"] == 0 and i not in neutrals_near_p1[:2]],
+        key=lambda i: math.hypot(planets0[i]["x"] - planets0[p2_h]["x"], planets0[i]["y"] - planets0[p2_h]["y"])
+        + 2.0 * planets0[i]["ships"],
+    )
+    # Use multiples of 10% so all moves are legal for both num_send_pcts=10 and num_send_pcts=20.
+    # 40% of 100 = 40 ships (> max neutral cost 35); 70% of remaining ~60 = 42 ships (> 35).
+    opening_pairs = [
+        (f"MS{neutrals_near_p1[0]}_40_{1 << p1_h:x}_0", f"MS{neutrals_near_p2[0]}_40_{1 << p2_h:x}_0"),
+        (f"MS{neutrals_near_p1[1]}_70_{1 << p1_h:x}_0", f"MS{neutrals_near_p2[1]}_70_{1 << p2_h:x}_0"),
+    ]
+    for b_act, w_act in opening_pairs:
+        assert sim_env.step_simultaneous([b_act], [w_act])
+    for _ in range(80):
+        if sum(1 for p in sim_env.get_planets() if p["owner"] == 1) >= 3:
+            break
+        opening_pairs.append(("pass", "pass"))
+        assert sim_env.step_simultaneous([], [])
+    p1_owned = [i for i, p in enumerate(sim_env.get_planets()) if p["owner"] == 1]
+    assert len(p1_owned) >= 3, f"Expected P1 to own >=3 planets in opening, got {len(p1_owned)}"
+    # Launch 2 fresh fleets for both sides so fleets are actively in flight alongside >=3 owned planets
+    extra_pairs = [
+        (f"MS{p2_h}_20_{1 << p1_owned[0]:x}_0", f"MS{p1_h}_20_{1 << p2_h:x}_0"),
+        (f"MS{neutrals_near_p2[0]}_20_{1 << p1_owned[1]:x}_0", f"MS{neutrals_near_p1[0]}_20_{1 << p2_h:x}_0"),
+    ]
+    for b_act, w_act in extra_pairs:
+        assert sim_env.step_simultaneous([b_act], [w_act])
+    opening_pairs.extend(extra_pairs)
+
+    opening_cmds = ["set_seed 42"]
+    for b_act, w_act in opening_pairs:
+        opening_cmds.append(f"play B {b_act}")
+        opening_cmds.append(f"play W {w_act}")
+    n_open = len(opening_cmds)
+    cmds = opening_cmds + [
+        "reg_genmove B",  # n_open + 0 (pre-tick, hasPendingAction()==false)
+        "last_value",     # n_open + 1
+        "genmove B",      # n_open + 2 (sets pending B action)
+        "last_value",     # n_open + 3
+        "genmove W",      # n_open + 4 (pending-root genmove, hasPendingAction()==true)
+        "last_value",     # n_open + 5
+        "genmove B",      # n_open + 6 (second tick, checks commitSearchAction cache invalidation)
+        "last_value",     # n_open + 7
+        "genmove W",      # n_open + 8
+        "last_value",     # n_open + 9
+        "quit",
+    ]
+
+    # Cover all AVX2 tile/tail/padding/mixture/pct/batch branches:
+    # (d_model, h_dim, M, num_send_pcts, think_batch_size)
+    cases = [
+        (36, 37, 2, 10, 1),  # d%8!=0, h%8!=0 (padded zeros), M=2, p_pad=16 != 24 else-branch
+        (40, 40, 6, 20, 1),  # 32+8 tail, M=6 > 4 (sel_out_w_T4==nullptr scalar fallback), p_pad=24
+        (80, 80, 4, 20, 4),  # 32+32+16 tail, M=4 __m128 FMA, multi-slot leaf_env_cache_
+        (48, 48, 1, 20, 1),  # 32+16 tail, unified M=1 (evalMultiselectSelLogits -> AVX2+FMA)
+    ]
+    sp_case = None
+    with tempfile.TemporaryDirectory() as tmpdir:
+        for dim, h_dim, n_mix, num_pcts, think_bs in cases:
+            torch.manual_seed(100 + dim * 7 + h_dim * 3 + n_mix)
+            cfg_p = Path(tmpdir) / f"ms_avx2_d{dim}_h{h_dim}_m{n_mix}_p{num_pcts}.cfg"
+            cfg_p.write_text(
+                (MINIZERO_ROOT / "cfg" / "galcon_20p_standard.cfg").read_text()
+                + f"\nnn_num_blocks=1\nnn_num_hidden_channels={dim}\n"
+                + f"nn_multiselect_hidden_dim={h_dim}\nnn_multiselect_mix_components={n_mix}\n"
+                + f"env_galcon_num_send_pcts={num_pcts}\n"
+                + "env_galcon_max_episode_steps=16\n"
+            )
+            assert mz_py.load_config_file(str(cfg_p))
+            net = create_network(
+                game_name=mz_py.get_game_name(),
+                num_input_channels=mz_py.get_nn_num_input_channels(),
+                input_channel_height=mz_py.get_nn_input_channel_height(),
+                input_channel_width=mz_py.get_nn_input_channel_width(),
+                num_hidden_channels=dim,
+                hidden_channel_height=mz_py.get_nn_hidden_channel_height(),
+                hidden_channel_width=mz_py.get_nn_hidden_channel_width(),
+                num_action_feature_channels=mz_py.get_nn_num_action_feature_channels(),
+                num_blocks=1,
+                action_size=mz_py.get_nn_action_size(),
+                num_value_hidden_channels=mz_py.get_nn_num_value_hidden_channels(),
+                discrete_value_size=1,
+                network_type_name=mz_py.get_nn_type_name(),
+                block_type=mz_py.get_nn_block_type(),
+                policy_head_embed_dim=mz_py.get_nn_policy_head_embed_dim(),
+                num_send_pcts=num_pcts,
+                pair_action_size=mz_py.get_nn_pair_action_size(),
+                max_planets=mz_py.get_env_galcon_max_planets(),
+                max_fleets_per_side=mz_py.get_env_galcon_max_fleets_per_side(),
+                use_aux_heads=True,
+                enable_multiselect=True,
+                multiselect_hidden_dim=h_dim,
+                multiselect_mix_components=n_mix,
+                num_value_bins=mz_py.get_nn_num_value_bins(),
+                margin_utility_weight=float(mz_py.get_nn_margin_utility_weight()),
+                feature_version=int(mz_py.get_env_galcon_feature_version()),
+            ).eval()
+
+            # Randomize zero-initialized output heads so mix_out, pct_out, sel_out, and target_out
+            # all produce non-degenerate logits (prevents vacuous 0==0 parity checks).
+            with torch.no_grad():
+                for pname, param in net.named_parameters():
+                    if (
+                        pname.endswith(".out_fc.weight")
+                        or pname.endswith(".out_fc.bias")
+                        or pname.endswith(".mix_out.weight")
+                        or pname.endswith(".mix_out.bias")
+                        or pname.endswith(".tgt_out.weight")
+                        or pname.endswith(".tgt_out.bias")
+                        or pname.endswith(".pass_fc2.weight")
+                        or pname.endswith(".pass_fc2.bias")
+                    ):
+                        torch.nn.init.normal_(param, mean=0.0, std=0.25)
+                net.ms_sel_head.out_fc.bias.add_(0.6)
+                net.ms_sel_head.fleet_bias.fill_(0.2)
+
+            scripted = torch.jit.script(net)
+            # Verify heads genuinely produce non-trivial, non-zero logit spread before exporting
+            obs_chk = torch.tensor(sim_env.features(), dtype=torch.float32).view(
+                1,
+                mz_py.get_nn_num_input_channels(),
+                mz_py.get_nn_input_channel_height(),
+                mz_py.get_nn_input_channel_width(),
+            )
+            with torch.no_grad():
+                out_chk = scripted(obs_chk)
+                z_sel, z_mix = scripted.score_multiselect_mix(
+                    out_chk["ms_feat"], torch.tensor([[p2_h]], dtype=torch.long), 20, 2
+                )
+                pm_bits = torch.zeros((1, 1, 20), dtype=torch.float32)
+                for pi in p1_owned[:3]:
+                    pm_bits[0, 0, pi] = 1.0
+                z_pct = scripted.score_multiselect_pct(
+                    out_chk["ms_feat"], torch.tensor([[p2_h]], dtype=torch.long), pm_bits
+                )
+            assert float(z_sel.std()) > 0.05, f"Degenerate sel logits for {(dim, h_dim, n_mix)}"
+            assert float(z_pct.std()) > 0.05, f"Degenerate pct logits for {(dim, h_dim, n_mix, num_pcts)}"
+            if n_mix > 1:
+                assert float(z_mix.std()) > 0.05, f"Degenerate mix logits for {(dim, h_dim, n_mix)}"
+
+            pt_path = Path(tmpdir) / f"net_d{dim}_h{h_dim}_m{n_mix}_p{num_pcts}.pt"
+            scripted.save(str(pt_path))
+            if sp_case is None:
+                sp_case = (cfg_p, pt_path)
+
+            conf_str = (
+                f"nn_file_name={pt_path}:program_quiet=true:program_auto_seed=false:program_seed=123:"
+                f"actor_num_simulation=16:actor_gumbel_sample_size=4:actor_sampled_action_size=8:"
+                f"actor_mcts_think_batch_size={think_bs}:"
+                "actor_use_gumbel_noise=false:actor_use_dirichlet_noise=false:"
+                "actor_gumbel_root_use_eq14=true:actor_multiselect_prop_draw_mode=1"
+            )
+
+            def _run_console(disable_avx2: bool) -> list[str]:
+                ev = os.environ.copy()
+                ev["CUDA_VISIBLE_DEVICES"] = ""
+                ev["OMP_NUM_THREADS"] = "1"
+                ev["MKL_NUM_THREADS"] = "1"
+                if disable_avx2:
+                    ev["MINIZERO_DISABLE_AVX2"] = "1"
+                else:
+                    ev.pop("MINIZERO_DISABLE_AVX2", None)
+                proc = subprocess.run(
+                    [str(exe), "-mode", "console", "-conf_file", str(cfg_p), "-conf_str", conf_str],
+                    input="\n".join(cmds) + "\n",
+                    text=True,
+                    capture_output=True,
+                    env=ev,
+                    check=True,
+                    timeout=60,
+                )
+                return [ln.lstrip("= ").strip() for ln in proc.stdout.splitlines() if ln.startswith("= ")]
+
+            out_scalar = _run_console(disable_avx2=True)
+            out_avx2 = _run_console(disable_avx2=False)
+            assert len(out_scalar) == len(out_avx2) and len(out_avx2) >= n_open + 10, (
+                f"Unexpected console response counts: scalar={len(out_scalar)} avx2={len(out_avx2)}"
+            )
+            # Deterministic reg_genmove/genmove moves and root values must agree closely under FMA
+            for offset in (0, 2, 4, 6, 8):
+                idx = n_open + offset
+                assert out_avx2[idx] == out_scalar[idx], (
+                    f"d={dim}, h={h_dim}, M={n_mix}, pcts={num_pcts}, bs={think_bs}: "
+                    f"move mismatch at offset {offset}: avx2={out_avx2[idx]} vs scalar={out_scalar[idx]}"
+                )
+            for offset in (1, 3, 5, 7, 9):
+                idx = n_open + offset
+                v_av = float(out_avx2[idx].split()[0])
+                v_sc = float(out_scalar[idx].split()[0])
+                assert math.isfinite(v_av) and abs(v_av - v_sc) < 1e-4, (
+                    f"d={dim}, h={h_dim}, M={n_mix}, pcts={num_pcts}, bs={think_bs}: "
+                    f"value diff at offset {offset}: avx2={v_av} vs scalar={v_sc}"
+                )
+
+        # Exercise multi-thread, multi-episode -mode sp (reset + commitSearchAction + PCR + noise + thread_local)
+        sp_cfg, sp_pt = sp_case
+        sp_conf = (
+            f"nn_file_name={sp_pt}:program_quiet=true:program_auto_seed=false:program_seed=77:"
+            "zero_num_parallel_games=4:zero_num_threads=2:"
+            "actor_use_playout_cap_randomization=true:actor_pcr_full_search_prob=0.5:"
+            "actor_pcr_full_simulations=16:actor_pcr_fast_simulations=8:"
+            "actor_use_gumbel_noise=true:env_galcon_max_episode_steps=12"
+        )
+        for disable_avx2 in (False, True):
+            ev = os.environ.copy()
+            ev["CUDA_VISIBLE_DEVICES"] = ""
+            ev["OMP_NUM_THREADS"] = "1"
+            ev["MKL_NUM_THREADS"] = "1"
+            if disable_avx2:
+                ev["MINIZERO_DISABLE_AVX2"] = "1"
+            else:
+                ev.pop("MINIZERO_DISABLE_AVX2", None)
+            proc = subprocess.Popen(
+                [str(exe), "-mode", "sp", "-conf_file", str(sp_cfg), "-conf_str", sp_conf],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=ev,
+            )
+            try:
+                proc.stdin.write("reset_actors\nstart\n")
+                proc.stdin.flush()
+                games = []
+                for ln in proc.stdout:
+                    if ln.startswith("SelfPlay "):
+                        games.append(ln.strip())
+                        if len(games) >= 4:
+                            break
+                proc.stdin.write("quit\n")
+                proc.stdin.flush()
+                proc.wait(timeout=15)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            assert len(games) == 4, f"Expected 4 SP games (disable_avx2={disable_avx2}), got {len(games)}"
+            for g in games:
+                assert "SD[" in g and "RE[" in g, f"Malformed SGF: {g[:120]}"
+                m_re = re.search(r"RE\[([^\]]+)\]", g)
+                assert m_re and math.isfinite(float(m_re.group(1))), f"Non-finite RE in SGF: {g[:120]}"
+
+        # Verify loadModel() fails fast in Release builds on out-of-bounds head dims (M > 16)
+        cfg_bad = Path(tmpdir) / "ms_bad_m17.cfg"
+        cfg_bad.write_text(
+            (MINIZERO_ROOT / "cfg" / "galcon_20p_standard.cfg").read_text()
+            + "\nnn_num_blocks=1\nnn_num_hidden_channels=32\n"
+            + "nn_multiselect_hidden_dim=32\nnn_multiselect_mix_components=17\n"
+        )
+        assert mz_py.load_config_file(str(cfg_bad))
+        bad_net = create_network(
+            game_name=mz_py.get_game_name(),
+            num_input_channels=mz_py.get_nn_num_input_channels(),
+            input_channel_height=mz_py.get_nn_input_channel_height(),
+            input_channel_width=mz_py.get_nn_input_channel_width(),
+            num_hidden_channels=32,
+            hidden_channel_height=mz_py.get_nn_hidden_channel_height(),
+            hidden_channel_width=mz_py.get_nn_hidden_channel_width(),
+            num_action_feature_channels=mz_py.get_nn_num_action_feature_channels(),
+            num_blocks=1,
+            action_size=mz_py.get_nn_action_size(),
+            num_value_hidden_channels=mz_py.get_nn_num_value_hidden_channels(),
+            discrete_value_size=1,
+            network_type_name=mz_py.get_nn_type_name(),
+            block_type=mz_py.get_nn_block_type(),
+            policy_head_embed_dim=mz_py.get_nn_policy_head_embed_dim(),
+            num_send_pcts=mz_py.get_nn_num_send_pcts(),
+            pair_action_size=mz_py.get_nn_pair_action_size(),
+            max_planets=mz_py.get_env_galcon_max_planets(),
+            max_fleets_per_side=mz_py.get_env_galcon_max_fleets_per_side(),
+            use_aux_heads=True,
+            enable_multiselect=True,
+            multiselect_hidden_dim=32,
+            multiselect_mix_components=17,
+            num_value_bins=mz_py.get_nn_num_value_bins(),
+            margin_utility_weight=float(mz_py.get_nn_margin_utility_weight()),
+            feature_version=int(mz_py.get_env_galcon_feature_version()),
+        ).eval()
+        bad_pt = Path(tmpdir) / "bad_m17.pt"
+        torch.jit.script(bad_net).save(str(bad_pt))
+        ev_bad = os.environ.copy()
+        ev_bad["CUDA_VISIBLE_DEVICES"] = ""
+        ev_bad["OMP_NUM_THREADS"] = "1"
+        bad_proc = subprocess.run(
+            [str(exe), "-mode", "console", "-conf_file", str(cfg_bad), "-conf_str", f"nn_file_name={bad_pt}:program_quiet=true"],
+            input="quit\n",
+            text=True,
+            capture_output=True,
+            env=ev_bad,
+            timeout=30,
+        )
+        assert bad_proc.returncode != 0, "Expected non-zero exit for unsupported M=17 model"
+        assert "Unsupported multiselect head dimensions" in (bad_proc.stderr + bad_proc.stdout)
+
+
+def test_batched_relabel_mode_parity_and_distill_pipeline():
+    """Verify C++ -mode relabel (with sync barrier) matches -mode console P1/P2 moves & P1-POV values, and runs end-to-end in distill_mcts200.py."""
+    from minizero.network.py.create_network import create_network
+
+    exe = MINIZERO_ROOT / "build" / "galcon" / "minizero_galcon"
+    distill_py = MINIZERO_ROOT / "tools" / "distill_mcts200.py"
+    assert exe.exists(), f"Missing binary: {exe}"
+    assert distill_py.exists(), f"Missing script: {distill_py}"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        cfg_p = tmp / "relabel_test.cfg"
+        cfg_p.write_text(
+            (MINIZERO_ROOT / "cfg" / "galcon_20p_standard.cfg").read_text()
+            + "\nnn_num_blocks=1\nnn_num_hidden_channels=32\n"
+            + "nn_multiselect_hidden_dim=32\nnn_multiselect_mix_components=2\n"
+            + "actor_use_random_rotation_features=false\n"
+            + "env_galcon_max_episode_steps=40\n"
+        )
+        assert mz_py.load_config_file(str(cfg_p))
+
+        torch.manual_seed(321)
+        net = create_network(
+            game_name=mz_py.get_game_name(),
+            num_input_channels=mz_py.get_nn_num_input_channels(),
+            input_channel_height=mz_py.get_nn_input_channel_height(),
+            input_channel_width=mz_py.get_nn_input_channel_width(),
+            num_hidden_channels=32,
+            hidden_channel_height=mz_py.get_nn_hidden_channel_height(),
+            hidden_channel_width=mz_py.get_nn_hidden_channel_width(),
+            num_action_feature_channels=mz_py.get_nn_num_action_feature_channels(),
+            num_blocks=1,
+            action_size=mz_py.get_nn_action_size(),
+            num_value_hidden_channels=mz_py.get_nn_num_value_hidden_channels(),
+            discrete_value_size=1,
+            network_type_name=mz_py.get_nn_type_name(),
+            block_type=mz_py.get_nn_block_type(),
+            policy_head_embed_dim=mz_py.get_nn_policy_head_embed_dim(),
+            num_send_pcts=mz_py.get_nn_num_send_pcts(),
+            pair_action_size=mz_py.get_nn_pair_action_size(),
+            max_planets=mz_py.get_env_galcon_max_planets(),
+            max_fleets_per_side=mz_py.get_env_galcon_max_fleets_per_side(),
+            use_aux_heads=True,
+            enable_multiselect=True,
+            multiselect_hidden_dim=32,
+            multiselect_mix_components=2,
+            num_value_bins=mz_py.get_nn_num_value_bins(),
+            margin_utility_weight=float(mz_py.get_nn_margin_utility_weight()),
+            feature_version=int(mz_py.get_env_galcon_feature_version()),
+        ).eval()
+        with torch.no_grad():
+            for pname, param in net.named_parameters():
+                if any(
+                    pname.endswith(suf)
+                    for suf in (".out_fc.weight", ".out_fc.bias", ".mix_out.weight", ".mix_out.bias", ".tgt_out.weight", ".tgt_out.bias", ".pass_fc2.weight", ".pass_fc2.bias")
+                ):
+                    torch.nn.init.normal_(param, mean=0.0, std=0.25)
+            # Bias value head slightly asymmetric so P1 vs P2 sign flip is clearly non-zero!
+            net.val_fc2.bias.add_(torch.linspace(-0.4, 0.7, net.val_fc2.bias.numel()))
+
+        pt_path = tmp / "master.pt"
+        pkl_path = tmp / "master.pkl"
+        torch.jit.script(net).save(str(pt_path))
+        torch.save({"network": net.state_dict()}, str(pkl_path))
+
+        # Build 3 valid 22-tick SGFs (44 plies >= 40) with non-trivial opening moves
+        sgf_dir = tmp / "sgf"
+        sgf_dir.mkdir()
+        sgf_lines = []
+        env = mz_py.Environment()
+        for seed in (42, 43, 44):
+            env.reset_seed(seed)
+            planets = env.get_planets()
+            p1_h = next(i for i, p in enumerate(planets) if p["owner"] == 1)
+            p2_h = next(i for i, p in enumerate(planets) if p["owner"] == 2)
+            n0 = next(i for i, p in enumerate(planets) if p["owner"] == 0)
+            n1 = next(i for i, p in enumerate(planets) if p["owner"] == 0 and i != n0)
+            nodes = [
+                (f"MS{n0}_40_{1 << p1_h:x}_0", f"MS{n1}_40_{1 << p2_h:x}_0"),
+                (f"MS{p2_h}_25_{1 << p1_h:x}_0", f"MS{p1_h}_25_{1 << p2_h:x}_0"),
+            ] + [("PASS", "PASS")] * 20
+            body = "".join(f";B[{b}];W[{w}]" for b, w in nodes)
+            sgf_lines.append(f"(;GM[galcon]SD[{seed}]{body})")
+        (sgf_dir / "1.sgf").write_text("\n".join(sgf_lines) + "\n")
+
+        # 1a. Exact deterministic parity (sims=1, 0 RNG draws): -mode relabel vs -mode console on game 0 tick 4 (P1 & P2)
+        # Proves identical SGF fast-replay board state, setTurn, feature encoding, and P1-POV value sign!
+        ev = os.environ.copy()
+        ev["CUDA_VISIBLE_DEVICES"] = ""
+        ev["OMP_NUM_THREADS"] = "1"
+        ev["MKL_NUM_THREADS"] = "1"
+        base_conf = (
+            f"nn_file_name={pt_path}:program_quiet=true:program_auto_seed=false:program_seed=123:"
+            "actor_mcts_think_batch_size=1:actor_gumbel_sample_size=4:"
+            "actor_sampled_action_size=4:actor_sampled_root_action_size=8:"
+            "actor_sampled_root_apply_without_noise=true:actor_use_gumbel=true:"
+            "actor_use_gumbel_noise=false:actor_use_dirichlet_noise=false:"
+            "actor_use_playout_cap_randomization=false:actor_use_random_rotation_features=false:"
+            "actor_select_action_by_count=true:actor_select_action_by_softmax_count=false"
+        )
+        det_conf = base_conf + ":actor_num_simulation=1:actor_sampled_root_temperature=1.0"
+        det_rel_proc = subprocess.run(
+            [str(exe), "-mode", "relabel", "-conf_file", str(cfg_p), "-conf_str", det_conf + ":zero_num_parallel_games=1:zero_num_threads=1"],
+            input=f"relabel_sgf 0 4 4 {sgf_lines[0]}\nflush\n",
+            text=True,
+            capture_output=True,
+            env=ev,
+            check=True,
+            timeout=60,
+        )
+        det_rel_map = {}
+        for ln in det_rel_proc.stdout.splitlines():
+            if ln.startswith("RELABEL "):
+                parts = ln.strip().split(" ", 6)
+                det_rel_map[(int(parts[1]), int(parts[2]), int(parts[3]))] = (parts[4], float(parts[5]), parts[6])
+
+        env.reset_seed(42)
+        planets0 = env.get_planets()
+        p1_h0 = next(i for i, p in enumerate(planets0) if p["owner"] == 1)
+        p2_h0 = next(i for i, p in enumerate(planets0) if p["owner"] == 2)
+        n0_0 = next(i for i, p in enumerate(planets0) if p["owner"] == 0)
+        n1_0 = next(i for i, p in enumerate(planets0) if p["owner"] == 0 and i != n0_0)
+        con_cmds = [
+            "set_seed 42",
+            f"play B MS{n0_0}_40_{1 << p1_h0:x}_0",
+            f"play W MS{n1_0}_40_{1 << p2_h0:x}_0",
+            f"play B MS{p2_h0}_25_{1 << p1_h0:x}_0",
+            f"play W MS{p1_h0}_25_{1 << p2_h0:x}_0",
+            "play B pass", "play W pass",
+            "play B pass", "play W pass",
+            "reg_genmove B",
+            "last_value",
+            "reg_genmove W",
+            "last_value",
+            "quit",
+        ]
+        det_con_proc = subprocess.run(
+            [str(exe), "-mode", "console", "-conf_file", str(cfg_p), "-conf_str", det_conf],
+            input="\n".join(con_cmds) + "\n",
+            text=True,
+            capture_output=True,
+            env=ev,
+            check=True,
+            timeout=60,
+        )
+        con_out = [ln.lstrip("= ").strip() for ln in det_con_proc.stdout.splitlines() if ln.startswith("= ")]
+        con_act_b, con_val_b = con_out[9], float(con_out[10].split()[0])
+        con_act_w, con_val_w_mover = con_out[11], float(con_out[12].split()[0])
+        con_val_w_p1 = -con_val_w_mover
+
+        rel_act_b, rel_val_b, _ = det_rel_map[(0, 4, 1)]
+        rel_act_w, rel_val_w, _ = det_rel_map[(0, 4, 2)]
+        assert rel_act_b == con_act_b, f"P1 move mismatch: relabel={rel_act_b} vs console={con_act_b}"
+        assert rel_act_w == con_act_w, f"P2 move mismatch: relabel={rel_act_w} vs console={con_act_w}"
+        # Console `last_value` reports root->getNormalizedMean(..., discount=0.998) = discount * root->getMean() (5dp),
+        # whereas `-mode relabel` reports exact undiscounted P1-perspective root->getMean().
+        gamma = float(mz_py.get_actor_mcts_reward_discount()) if hasattr(mz_py, "get_actor_mcts_reward_discount") else 0.998
+        assert abs(rel_val_b * gamma - con_val_b) < 2e-5, f"P1 value mismatch: relabel={rel_val_b} (x{gamma}) vs console={con_val_b}"
+        assert abs(rel_val_w * gamma - con_val_w_p1) < 2e-5, f"P2 P1-POV value sign mismatch: relabel={rel_val_w} (x{gamma}) vs console={con_val_w_p1}"
+        assert rel_val_b > 0.05 and rel_val_w < -0.05, f"Expected non-zero asymmetric values, got P1={rel_val_b} P2={rel_val_w}"
+
+        # 1b. Multi-sim MCTS (sims=12, K_root=8 > K_int=4) with persistent `sync` barrier + `quit`
+        rel_conf = base_conf + ":actor_num_simulation=12:zero_num_parallel_games=4:zero_num_threads=2"
+        rel_in = (
+            f"relabel_sgf 0 4 4 {sgf_lines[0]}\n"
+            "sync\n"
+            f"relabel_sgf 1 4 4 {sgf_lines[1]}\n"
+            "quit\n"
+        )
+        rel_proc = subprocess.run(
+            [str(exe), "-mode", "relabel", "-conf_file", str(cfg_p), "-conf_str", rel_conf],
+            input=rel_in,
+            text=True,
+            capture_output=True,
+            env=ev,
+            check=True,
+            timeout=60,
+        )
+        rel_lines = [ln.strip() for ln in rel_proc.stdout.splitlines() if ln.strip()]
+        assert "RELABEL_SYNC" in rel_lines and rel_lines[-1] == "RELABEL_DONE", f"Bad relabel barriers: {rel_lines}"
+        rel_map = {}
+        for ln in rel_lines:
+            if ln.startswith("RELABEL "):
+                parts = ln.split(" ", 6)
+                rel_map[(int(parts[1]), int(parts[2]), int(parts[3]))] = (parts[4], float(parts[5]), parts[6])
+        assert (0, 4, 1) in rel_map and (0, 4, 2) in rel_map and (1, 4, 1) in rel_map
+        assert ":" in rel_map[(0, 4, 1)][2] and rel_map[(0, 4, 1)][1] > 0.05 and rel_map[(0, 4, 2)][1] < -0.05
+
+        # 2. End-to-end distill_mcts200.py: multi-worker batched relabel -> hard & soft + antisym train
+        data_npz = tmp / "relabel_data.npz"
+        subprocess.run(
+            [
+                sys.executable, str(distill_py),
+                "--stage", "relabel",
+                "--relabel-mode", "relabel",
+                "--cfg", str(cfg_p),
+                "--sgf-dir", str(sgf_dir),
+                "--teacher-pt", str(pt_path),
+                "--data-npz", str(data_npz),
+                "--num-games", "3",
+                "--chunk-games", "2",
+                "--tick-stride", "8",
+                "--min-tick", "4",
+                "--sims", "8",
+                "--k-root", "4",
+                "--k-int", "4",
+                "--m-gumbel", "4",
+                "--workers", "2",
+                "--parallel-slots", "4",
+                "--sp-threads", "1",
+                "--gpu", "-1",
+                "--minizero-dir", str(MINIZERO_ROOT),
+            ],
+            env=ev,
+            check=True,
+            timeout=90,
+        )
+        assert data_npz.exists()
+        with np.load(str(data_npz)) as z:
+            assert len(z["val"]) >= 6
+            assert "soft_tgt_cls" in z and "soft_weight" in z
+            np.testing.assert_allclose(z["soft_weight"].sum(axis=1), 1.0, atol=1e-4)
+            assert int(z["meta_p_cap"][0]) == 20 and int(z["meta_num_pcts"][0]) == 20
+
+        for target_mode, asym in (("hard", "0.0"), ("soft", "0.02")):
+            out_pref = tmp / f"distilled_{target_mode}"
+            subprocess.run(
+                [
+                    sys.executable, str(distill_py),
+                    "--stage", "train",
+                    "--target-mode", target_mode,
+                    "--cfg", str(cfg_p),
+                    "--data-npz", str(data_npz),
+                    "--master-pkl", str(pkl_path),
+                    "--out-prefix", str(out_pref),
+                    "--steps", "4",
+                    "--batch-size", "4",
+                    "--antisym-lambda", asym,
+                    "--gpu", "-1",
+                    "--train-threads", "2",
+                    "--minizero-dir", str(MINIZERO_ROOT),
+                ],
+                env=ev,
+                check=True,
+                timeout=90,
+            )
+            assert out_pref.with_suffix(".pkl").exists() and out_pref.with_suffix(".pt").exists()
+            loaded = torch.jit.load(str(out_pref.with_suffix(".pt")), map_location="cpu")
+            obs_chk = torch.tensor(env.features(), dtype=torch.float32).view(
+                1,
+                mz_py.get_nn_num_input_channels(),
+                mz_py.get_nn_input_channel_height(),
+                mz_py.get_nn_input_channel_width(),
+            )
+            out_chk = loaded(obs_chk)
+            assert torch.isfinite(out_chk["value"]).all() and torch.isfinite(out_chk["policy_logit"]).all()
+
+
+def test_compact_simstate_snapshot_roundtrip_all_modes():
+    """Verify 0-ULP roundtrip + 10-tick rollout of compact SimState snapshots across G2, G3, all 7 official G3 modes, deep mode transitions, and atomic rejection."""
+    import struct
+
+    base_cfg = str(MINIZERO_ROOT / "cfg" / "galcon_20p_standard.cfg")
+    reset_mode_keys = (
+        "env_galcon_rules_profile=g2:env_galcon_game_mode=classic:"
+        "env_galcon_map_generator=auto:env_galcon_mode_clock=0.0:"
+        "env_galcon_use_mode_timer=false:env_galcon_mcts_fast_spawn=false"
+    )
+    mode_cases = [
+        ("g2_classic_20p", "env_galcon_rules_profile=g2:env_galcon_game_mode=classic:env_galcon_num_planets=20:env_galcon_map_generator=legacy"),
+        ("g2_classic_6p", "env_galcon_rules_profile=g2:env_galcon_game_mode=classic:env_galcon_num_planets=6:env_galcon_map_generator=legacy"),
+        ("g3_classic_24p", "env_galcon_rules_profile=g3:env_galcon_game_mode=classic:env_galcon_num_planets=24:env_galcon_map_generator=auto"),
+        ("g3_elim_24p", "env_galcon_rules_profile=g3:env_galcon_game_mode=elim:env_galcon_num_planets=24:env_galcon_use_mode_timer=true"),
+        ("g3_ffa_28p", "env_galcon_rules_profile=g3:env_galcon_game_mode=ffa:env_galcon_num_planets=28:env_galcon_use_mode_timer=true"),
+        ("g3_zap_24p", "env_galcon_rules_profile=g3:env_galcon_game_mode=zap:env_galcon_num_planets=24:env_galcon_mode_clock=1.0:env_galcon_use_mode_timer=true"),
+        ("g3_king_24p", "env_galcon_rules_profile=g3:env_galcon_game_mode=king:env_galcon_num_planets=24:env_galcon_mode_clock=1.0:env_galcon_use_mode_timer=true"),
+        ("g3_teams_24p", "env_galcon_rules_profile=g3:env_galcon_game_mode=teams:env_galcon_num_planets=24:env_galcon_use_mode_timer=true"),
+        ("g3_empires_24p", "env_galcon_rules_profile=g3:env_galcon_game_mode=empires:env_galcon_num_planets=24:env_galcon_use_mode_timer=true"),
+        ("g3_divide_24p", "env_galcon_rules_profile=g3:env_galcon_game_mode=divide:env_galcon_num_planets=24:env_galcon_mode_clock=1.5:env_galcon_use_mode_timer=true"),
+    ]
+    try:
+        for name, conf_str in mode_cases:
+            assert mz_py.load_config_file(base_cfg)
+            assert mz_py.load_config_string(reset_mode_keys)
+            assert mz_py.load_config_string(conf_str + ":env_galcon_max_episode_steps=200")
+            env_ref = mz_py.Environment()
+            env_ref.reset_seed(1337)
+            env_slot = env_ref.clone_for_search(False)
+
+            planets0 = env_ref.get_planets()
+            p1_idx = next(i for i, p in enumerate(planets0) if p["owner"] == 1)
+            p2_idx = next(i for i, p in enumerate(planets0) if p["owner"] == 2)
+            n_indices = [i for i, p in enumerate(planets0) if p["owner"] == 0]
+            if "zap" in name:
+                hill_idx = next((i for i, p in enumerate(planets0) if p["production"] >= 199.0), len(planets0) - 1)
+            elif "king" in name:
+                hill_idx = next((i for i, p in enumerate(planets0) if p["owner"] == 0 and p["production"] <= 0.0), len(planets0) - 1)
+            else:
+                hill_idx = len(planets0) - 1
+
+            # Deep step horizons to guarantee crossing mode triggers:
+            # - Empires: >15.0s (60+ ticks) unlocks shielded/no-enemy-target homes & Voronoi prod
+            # - Zap/King: capture hill & hold past 1.0s clock to fire Zap laser (mutating RNG/zap_line_t) or King nuke (mutating king_nuked/fleets)
+            if "empires" in name:
+                total_ticks = 68
+                snap_ticks = (10, 58, 66)
+                slot_diverge_ticks = 72
+            elif "zap" in name or "king" in name:
+                total_ticks = 48
+                snap_ticks = (4, 24, 46)
+                slot_diverge_ticks = 30
+            else:
+                total_ticks = 18
+                snap_ticks = (1, 9, 17)
+                slot_diverge_ticks = 12
+
+            snaps = []
+            hill_captured_tick = None
+            zap_or_king_triggered = False
+            empires_pre_prod = None
+            empires_post_prod = None
+            empires_pre_nlegal = None
+            empires_post_nlegal = None
+            empires_closest_neuts = sorted(
+                n_indices,
+                key=lambda i: (planets0[i]["x"] - planets0[p1_idx]["x"]) ** 2 + (planets0[i]["y"] - planets0[p1_idx]["y"]) ** 2,
+            )
+            prev_p1_owned = sum(1 for p in planets0 if p["owner"] == 1)
+            for t in range(total_ticks):
+                if env_ref.is_terminal():
+                    break
+                p1_toks, p2_toks = [], []
+                if "zap" in name or "king" in name:
+                    if t in (0, 2, 4, 8):
+                        p1_toks = [f"PS{p1_idx}->{hill_idx}@85"]
+                    if t in (0, 12, 20) and n_indices:
+                        tgt2 = next((i for i in n_indices if i != hill_idx), n_indices[0])
+                        p2_toks = [f"PS{p2_idx}->{tgt2}@30"]
+                elif "empires" in name:
+                    if t in (0, 10, 20, 30) and len(empires_closest_neuts) >= 4:
+                        p1_toks = [f"PS{p1_idx}->{empires_closest_neuts[t // 10]}@45"]
+                    elif t == 62:
+                        # Send toward P2 home after 15s unlock (only legal once shield/no-enemy-target clears)
+                        p1_toks = [f"PS{p1_idx}->{p2_idx}@30"]
+                elif t % 3 == 0 and n_indices and t < 18:
+                    tgt1 = n_indices[t % len(n_indices)]
+                    tgt2 = n_indices[(t + 1) % len(n_indices)]
+                    p1_toks = [f"PS{p1_idx}->{tgt1}@40"]
+                    p2_toks = [f"PS{p2_idx}->{tgt2}@40"]
+                elif t == 5:
+                    p1_toks = [f"PR0->{p2_idx}"]
+                    p2_toks = [f"PR0->{p1_idx}"]
+                env_ref.step_simultaneous(p1_toks, p2_toks)
+                after_p = env_ref.get_planets()
+                if "zap" in name or "king" in name:
+                    if hill_captured_tick is None and after_p[hill_idx]["owner"] == 1:
+                        hill_captured_tick = t
+                    if hill_captured_tick is not None:
+                        if "zap" in name and sum(1 for p in after_p if p["owner"] == 1) > prev_p1_owned + 1:
+                            zap_or_king_triggered = True
+                        if "king" in name and sum(1 for p in after_p if p["owner"] == 2) == 0:
+                            zap_or_king_triggered = True
+                if "empires" in name:
+                    if t == 10:
+                        empires_pre_prod = [p["production"] for p in after_p]
+                    elif t == 58:
+                        empires_pre_nlegal = len(env_ref.legal_actions())
+                    elif t == 66:
+                        empires_post_prod = [p["production"] for p in after_p]
+                        empires_post_nlegal = len(env_ref.legal_actions())
+                if t in snap_ticks or env_ref.is_terminal():
+                    snap_b = env_ref.save_compact_search_state()
+                    assert 0 < len(snap_b) < 32768, f"{name} t={t}: unexpected snapshot size {len(snap_b)}"
+                    snaps.append((t, snap_b, env_ref.clone_for_search(True)))
+
+            assert len(snaps) >= 2, f"{name}: expected >=2 snapshots"
+            if "empires" in name:
+                assert empires_pre_prod is not None and empires_post_prod is not None
+                assert empires_post_prod != empires_pre_prod, "Empires failed to mutate Voronoi production"
+                assert empires_pre_nlegal is not None and empires_post_nlegal is not None
+                assert empires_post_nlegal > empires_pre_nlegal, "Empires failed to unlock shielded/no-enemy-target home after 15s"
+            if "zap" in name or "king" in name:
+                assert hill_captured_tick is not None, f"{name}: P1 never captured hill {hill_idx}"
+                assert zap_or_king_triggered, f"{name}: failed to trigger Zap laser / King nuke within {total_ticks} ticks"
+
+            # Advance env_slot along a divergent trajectory (past divide wall drop / empires 15s unlock)
+            for _ in range(slot_diverge_ticks):
+                if env_slot.is_terminal():
+                    break
+                env_slot.step_simultaneous([], [])
+
+            # Restore in reverse order to test rolling backward across mode transitions
+            for t, snap_b, expected_env in reversed(snaps):
+                assert env_slot.restore_compact_search_state(snap_b), f"{name} t={t}: restore failed"
+                assert env_slot.step_count() == expected_env.step_count()
+                assert env_slot.turn() == expected_env.turn()
+                assert env_slot.is_terminal() == expected_env.is_terminal()
+                assert env_slot.eval_score() == expected_env.eval_score()
+                assert np.array_equal(env_slot.features(), expected_env.features()), f"{name} t={t}: features mismatch"
+                assert env_slot.get_planets() == expected_env.get_planets(), f"{name} t={t}: planets mismatch"
+                assert env_slot.get_fleets(True) == expected_env.get_fleets(True), f"{name} t={t}: fleets/units mismatch"
+                assert env_slot.legal_actions() == expected_env.legal_actions(), f"{name} t={t}: legal actions mismatch"
+
+                # Roll forward 10 more ticks with sends to verify hidden physics/mode state (next_uid, u_age, slide, mode RNG/timers)
+                for k in range(10):
+                    if env_slot.is_terminal() or expected_env.is_terminal():
+                        break
+                    cur_p = expected_env.get_planets()
+                    p1s = [i for i, p in enumerate(cur_p) if p["owner"] == 1 and p["ships"] >= 5.0]
+                    p2s = [i for i, p in enumerate(cur_p) if p["owner"] == 2 and p["ships"] >= 5.0]
+                    t1 = [f"PS{p1s[0]}->{(p1s[0] + 1 + k) % len(cur_p)}@35"] if (p1s and k % 2 == 0) else []
+                    t2 = [f"PS{p2s[0]}->{(p2s[0] + 2 + k) % len(cur_p)}@35"] if (p2s and k % 2 == 0) else []
+                    env_slot.step_simultaneous(t1, t2)
+                    expected_env.step_simultaneous(t1, t2)
+                    assert env_slot.is_terminal() == expected_env.is_terminal()
+                    assert env_slot.eval_score() == expected_env.eval_score()
+                    assert np.array_equal(env_slot.features(), expected_env.features())
+                    assert env_slot.get_planets() == expected_env.get_planets()
+                    assert env_slot.get_fleets(True) == expected_env.get_fleets(True)
+
+        # Negative/defensive + atomic-rejection checks:
+        # Advance env_a with live fleets/units so failed restores must leave every planet, fleet, unit & feature untouched!
+        assert mz_py.load_config_file(base_cfg)
+        assert mz_py.load_config_string(reset_mode_keys)
+        assert mz_py.load_config_string("env_galcon_num_planets=20:env_galcon_map_generator=legacy")
+        env_a = mz_py.Environment()
+        env_a.reset_seed(42)
+        p0 = env_a.get_planets()
+        p1_i = next(i for i, p in enumerate(p0) if p["owner"] == 1)
+        p2_i = next(i for i, p in enumerate(p0) if p["owner"] == 2)
+        n_i = next(i for i, p in enumerate(p0) if p["owner"] == 0)
+        valid_snap_t0 = env_a.save_compact_search_state()
+        assert len(valid_snap_t0) > 72
+        env_a.step_simultaneous([f"PS{p1_i}->{n_i}@45"], [f"PS{p2_i}->{n_i}@45"])
+        env_a.step_simultaneous([], [])
+        valid_snap = env_a.save_compact_search_state()
+        assert len(env_a.get_fleets(True)) >= 2
+
+        # Create cross-mode snapshots with identical n_planets=20 (G3 classic & G3 elim & G3 zap)
+        assert mz_py.load_config_string("env_galcon_rules_profile=g3:env_galcon_game_mode=classic:env_galcon_num_planets=20:env_galcon_map_generator=auto")
+        env_g3_classic_20 = mz_py.Environment()
+        env_g3_classic_20.reset_seed(42)
+        snap_g3_classic_20 = env_g3_classic_20.save_compact_search_state()
+
+        assert mz_py.load_config_string("env_galcon_rules_profile=g3:env_galcon_game_mode=elim:env_galcon_num_planets=20:env_galcon_use_mode_timer=true")
+        env_g3_elim_20 = mz_py.Environment()
+        env_g3_elim_20.reset_seed(42)
+        snap_g3_elim_20 = env_g3_elim_20.save_compact_search_state()
+
+        assert mz_py.load_config_string("env_galcon_rules_profile=g3:env_galcon_game_mode=teams:env_galcon_num_planets=20:env_galcon_use_mode_timer=true")
+        env_g3_teams_20 = mz_py.Environment()
+        env_g3_teams_20.reset_seed(42)
+        snap_g3_teams_20 = env_g3_teams_20.save_compact_search_state()
+
+        # Corrupt header fields: bad turn=0, bad done=2, unknown flag bit (0x80), and out-of-bounds fl_unit_count
+        bad_turn_snap = bytearray(valid_snap)
+        bad_turn_snap[20] = 0  # GalconEnvCompactHeader::turn (offset 20)
+        bad_done_snap = bytearray(valid_snap)
+        bad_done_snap[21] = 2  # GalconEnvCompactHeader::done (offset 21)
+        bad_flags_snap = bytearray(valid_snap)
+        bad_flags_snap[24 + 5] |= 0x80  # SimCompactHeader::flags (offset 24+5)
+        bad_fleet_bounds_snap = bytearray(valid_snap)
+        # Offset to fl_unit_count[0]: 24 (GENV) + 48 (SCMP) + 20*(4+8) planets + 5*nf*4
+        nf_a = struct.unpack_from("<i", valid_snap, 24 + 32)[0]
+        assert nf_a >= 2
+        ucount_off = 24 + 48 + 20 * 12 + 5 * nf_a * 4
+        struct.pack_into("<i", bad_fleet_bounds_snap, ucount_off, 999999)
+
+        # Capture exact pre-rejection state of env_a
+        before_planets = env_a.get_planets()
+        before_fleets = env_a.get_fleets(True)
+        before_feats = env_a.features().copy()
+        before_step = env_a.step_count()
+        before_turn = env_a.turn()
+
+        rejected_inputs = [
+            b"",
+            valid_snap[:-4],
+            valid_snap + b"\x00",
+            b"BAD!" + valid_snap[4:],
+            bytes(bad_turn_snap),
+            bytes(bad_done_snap),
+            bytes(bad_flags_snap),
+            bytes(bad_fleet_bounds_snap),
+            snap_g3_classic_20,  # same n_planets=20, different SLIDE_STATE flag (G3 vs G2)
+            snap_g3_elim_20,     # same n_planets=20, different game_mode & flags
+        ]
+        for bad_buf in rejected_inputs:
+            assert not env_a.restore_compact_search_state(bad_buf)
+            assert env_a.step_count() == before_step
+            assert env_a.turn() == before_turn
+            assert env_a.get_planets() == before_planets
+            assert env_a.get_fleets(True) == before_fleets
+            assert np.array_equal(env_a.features(), before_feats)
+
+        # Cross-mode rejection with identical SIM_COMPACT_FLAG_MODE_TIMERS flags (elim vs teams, same n_planets=20)
+        elim_planets_before = env_g3_elim_20.get_planets()
+        elim_feats_before = env_g3_elim_20.features().copy()
+        assert not env_g3_elim_20.restore_compact_search_state(snap_g3_teams_20)
+        assert env_g3_elim_20.get_planets() == elim_planets_before
+        assert np.array_equal(env_g3_elim_20.features(), elim_feats_before)
+
+        # Pending half-ply state refuses compact save
+        assert env_a.act(0)
+        assert env_a.has_pending_action()
+        assert env_a.save_compact_search_state() == b""
+
+        # Mismatched planet count refuses restore cleanly
+        assert mz_py.load_config_string(reset_mode_keys)
+        assert mz_py.load_config_string("env_galcon_num_planets=6:env_galcon_map_generator=legacy")
+        env_6p = mz_py.Environment()
+        env_6p.reset_seed(42)
+        p6_before = env_6p.get_planets()
+        assert not env_6p.restore_compact_search_state(valid_snap)
+        assert env_6p.get_planets() == p6_before
+    finally:
+        assert mz_py.load_config_file(base_cfg)
+        assert mz_py.load_config_string(reset_mode_keys)
+
+
+def test_simstate_cache_mcts_bit_exact_parity():
+    """Verify 0-ULP bit-for-bit MCTS parity (MINIZERO_DISABLE_SIMSTATE_CACHE=1 vs enabled) across SP, Console (entity + grid CNN, bs=1/4, pending-root, varp, G3 modes, alternating), and -mode relabel (1-thread & 2-thread)."""
+    import re
+    from minizero.network.py.create_network import create_network
+
+    exe = MINIZERO_ROOT / "build" / "galcon" / "minizero_galcon"
+    assert exe.exists(), f"Missing binary: {exe}"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        cfg_p = tmp / "simstate_cache_test.cfg"
+        cfg_p.write_text(
+            (MINIZERO_ROOT / "cfg" / "galcon_20p_standard.cfg").read_text()
+            + "\nnn_num_blocks=1\nnn_num_hidden_channels=32\n"
+            + "nn_multiselect_hidden_dim=32\nnn_multiselect_mix_components=2\n"
+            + "actor_use_random_rotation_features=false\n"
+            + "env_galcon_max_episode_steps=24\n"
+        )
+        assert mz_py.load_config_file(str(cfg_p))
+
+        torch.manual_seed(789)
+        net = create_network(
+            game_name=mz_py.get_game_name(),
+            num_input_channels=mz_py.get_nn_num_input_channels(),
+            input_channel_height=mz_py.get_nn_input_channel_height(),
+            input_channel_width=mz_py.get_nn_input_channel_width(),
+            num_hidden_channels=32,
+            hidden_channel_height=mz_py.get_nn_hidden_channel_height(),
+            hidden_channel_width=mz_py.get_nn_hidden_channel_width(),
+            num_action_feature_channels=mz_py.get_nn_num_action_feature_channels(),
+            num_blocks=1,
+            action_size=mz_py.get_nn_action_size(),
+            num_value_hidden_channels=mz_py.get_nn_num_value_hidden_channels(),
+            discrete_value_size=1,
+            network_type_name=mz_py.get_nn_type_name(),
+            block_type=mz_py.get_nn_block_type(),
+            policy_head_embed_dim=mz_py.get_nn_policy_head_embed_dim(),
+            num_send_pcts=mz_py.get_nn_num_send_pcts(),
+            pair_action_size=mz_py.get_nn_pair_action_size(),
+            max_planets=mz_py.get_env_galcon_max_planets(),
+            max_fleets_per_side=mz_py.get_env_galcon_max_fleets_per_side(),
+            use_aux_heads=True,
+            enable_multiselect=True,
+            multiselect_hidden_dim=32,
+            multiselect_mix_components=2,
+            num_value_bins=mz_py.get_nn_num_value_bins(),
+            margin_utility_weight=float(mz_py.get_nn_margin_utility_weight()),
+            feature_version=int(mz_py.get_env_galcon_feature_version()),
+        ).eval()
+        with torch.no_grad():
+            for pname, param in net.named_parameters():
+                if any(
+                    pname.endswith(suf)
+                    for suf in (".out_fc.weight", ".out_fc.bias", ".mix_out.weight", ".mix_out.bias", ".tgt_out.weight", ".tgt_out.bias")
+                ):
+                    torch.nn.init.normal_(param, mean=0.0, std=0.25)
+            net.val_fc2.bias.add_(torch.linspace(-0.3, 0.5, net.val_fc2.bias.numel()))
+
+        pt_path = tmp / "model.pt"
+        torch.jit.script(net).save(str(pt_path))
+
+        def make_env(disable_cache: bool) -> dict[str, str]:
+            ev = os.environ.copy()
+            ev["CUDA_VISIBLE_DEVICES"] = ""
+            ev["OMP_NUM_THREADS"] = "1"
+            ev["MKL_NUM_THREADS"] = "1"
+            ev["MINIZERO_PROFILE_SIMSTATE_CACHE"] = "1"
+            if disable_cache:
+                ev["MINIZERO_DISABLE_SIMSTATE_CACHE"] = "1"
+            else:
+                ev.pop("MINIZERO_DISABLE_SIMSTATE_CACHE", None)
+            return ev
+
+        def parse_prof(stderr: str) -> dict[str, float]:
+            m = re.search(r"\[SIMSTATE_CACHE_PROFILE\](.+)", stderr)
+            assert m, f"Missing [SIMSTATE_CACHE_PROFILE] in stderr: {stderr[:300]}"
+            return {kv.split("=")[0]: float(kv.split("=")[1]) for kv in m.group(1).strip().split()}
+
+        eval_base = (
+            f"nn_file_name={pt_path}:program_quiet=true:program_auto_seed=false:program_seed=42:"
+            "actor_use_gumbel=true:actor_use_gumbel_noise=false:actor_use_dirichlet_noise=false:"
+            "actor_use_playout_cap_randomization=false:actor_use_random_rotation_features=false:"
+            "actor_select_action_by_count=true:actor_select_action_by_softmax_count=false:"
+            "actor_sampled_action_size=6:actor_gumbel_sample_size=8"
+        )
+
+        # 1. Console bit-exact parity across bs=1/4, pending-root, timeout boundary, varp, G3 modes, alternating
+        mid_cmds = (
+            "set_seed 101\nstep_sim PS0->2@50 PS1->3@50\nstep_sim PASS PASS\n"
+            "reg_genmove B\nlast_value\nreg_genmove W\nlast_value\nquit\n"
+        )
+        console_cases = [
+            ("g2_s48_bs1", f"{eval_base}:actor_num_simulation=48:actor_mcts_think_batch_size=1", mid_cmds, True),
+            ("g2_s48_bs4", f"{eval_base}:actor_num_simulation=48:actor_mcts_think_batch_size=4", mid_cmds, True),
+            ("pending_root_bs4", f"{eval_base}:actor_num_simulation=32:actor_mcts_think_batch_size=4",
+             "set_seed 202\nstep_sim PS0->2@50 PS1->3@50\ngenmove B\nlast_value\ngenmove W\nlast_value\nquit\n", False),
+            ("ignore_timeout_false", f"{eval_base}:actor_num_simulation=32:actor_mcts_ignore_timeout=false:env_galcon_max_episode_steps=4", mid_cmds, True),
+            ("varp_6to16_bs4", f"{eval_base}:actor_num_simulation=32:actor_mcts_think_batch_size=4:env_galcon_min_planets=6:env_galcon_max_planets_gen=16",
+             "set_seed 11\nstep_sim PS0->2@50 PS1->3@50\nreg_genmove B\nset_seed 22\nstep_sim PS0->2@50 PS1->3@50\nreg_genmove W\nquit\n", True),
+            ("g3_elim", f"{eval_base}:actor_num_simulation=40:actor_mcts_think_batch_size=2:env_galcon_rules_profile=g3:env_galcon_game_mode=elim:env_galcon_num_planets=24:env_galcon_use_mode_timer=true",
+             "set_seed 303\nstep_sim PASS PASS\nreg_genmove B\nlast_value\nreg_genmove W\nlast_value\nquit\n", True),
+            ("g3_zap", f"{eval_base}:actor_num_simulation=40:actor_mcts_think_batch_size=2:env_galcon_rules_profile=g3:env_galcon_game_mode=zap:env_galcon_num_planets=24:env_galcon_mode_clock=1.5:env_galcon_use_mode_timer=true",
+             "set_seed 303\nstep_sim PASS PASS\nstep_sim PASS PASS\nstep_sim PASS PASS\nreg_genmove B\nlast_value\nreg_genmove W\nlast_value\nquit\n", True),
+            ("g3_empires", f"{eval_base}:actor_num_simulation=40:actor_mcts_think_batch_size=2:env_galcon_rules_profile=g3:env_galcon_game_mode=empires:env_galcon_num_planets=24:env_galcon_use_mode_timer=true",
+             "set_seed 303\nstep_sim PASS PASS\nreg_genmove B\nlast_value\nreg_genmove W\nlast_value\nquit\n", True),
+            ("g3_divide", f"{eval_base}:actor_num_simulation=40:actor_mcts_think_batch_size=2:env_galcon_rules_profile=g3:env_galcon_game_mode=divide:env_galcon_num_planets=24:env_galcon_mode_clock=1.5:env_galcon_use_mode_timer=true",
+             "set_seed 303\nstep_sim PASS PASS\nstep_sim PASS PASS\nstep_sim PASS PASS\nreg_genmove B\nlast_value\nreg_genmove W\nlast_value\nquit\n", True),
+            ("alternating_bs2", f"{eval_base}:actor_num_simulation=32:actor_mcts_think_batch_size=2:env_galcon_simultaneous_moves=false",
+             "set_seed 404\ngenmove B\nlast_value\ngenmove W\nlast_value\nquit\n", True),
+        ]
+        for tag, conf, inp, expect_reduction in console_cases:
+            p_off = subprocess.run([str(exe), "-mode", "console", "-conf_file", str(cfg_p), "-conf_str", conf], input=inp, text=True, capture_output=True, env=make_env(True), check=True, timeout=60)
+            p_on = subprocess.run([str(exe), "-mode", "console", "-conf_file", str(cfg_p), "-conf_str", conf], input=inp, text=True, capture_output=True, env=make_env(False), check=True, timeout=60)
+            assert p_on.stdout == p_off.stdout, f"Console {tag} bit-exact mismatch!\nOFF={p_off.stdout}\nON={p_on.stdout}"
+            pr_off, pr_on = parse_prof(p_off.stderr), parse_prof(p_on.stderr)
+            if expect_reduction:
+                assert pr_on["cache_hits"] > 0, f"Console {tag}: expected cache hits > 0"
+                assert pr_on["sim_step_calls"] < pr_off["sim_step_calls"] * 0.65, (
+                    f"Console {tag}: expected >35% physics call reduction, got {pr_off['sim_step_calls']} -> {pr_on['sim_step_calls']}"
+                )
+
+        # Also verify actor_use_simstate_cache=false config parameter matches MINIZERO_DISABLE_SIMSTATE_CACHE=1
+        p_cfg_off = subprocess.run(
+            [str(exe), "-mode", "console", "-conf_file", str(cfg_p), "-conf_str", f"{eval_base}:actor_num_simulation=48:actor_use_simstate_cache=false"],
+            input=mid_cmds, text=True, capture_output=True, env=make_env(False), check=True, timeout=60,
+        )
+        pr_cfg_off = parse_prof(p_cfg_off.stderr)
+        assert pr_cfg_off["cache_hits"] == 0 and pr_cfg_off["cache_saves"] == 0
+
+        # 1b. CNN / grid-mode (env_galcon_obs_mode=grid) console bit-exact parity
+        grid_cfg_p = tmp / "grid_simstate_cache.cfg"
+        grid_cfg_p.write_text(
+            (MINIZERO_ROOT / "cfg" / "galcon_gaz_matched.cfg").read_text()
+            + "\nnn_num_blocks=1\nnn_num_hidden_channels=16\nnn_policy_head_embed_dim=16\n"
+            + "actor_use_random_rotation_features=false\nenv_galcon_max_episode_steps=24\n"
+        )
+        grid_net = AlphaZeroNetwork(
+            game_name="galcon_6p_8x8",
+            num_input_channels=78,
+            input_channel_height=8,
+            input_channel_width=8,
+            num_hidden_channels=16,
+            hidden_channel_height=8,
+            hidden_channel_width=8,
+            num_blocks=1,
+            action_size=4097,
+            num_value_hidden_channels=64,
+            discrete_value_size=1,
+            norm_type="LN",
+            block_type="global_pool",
+            policy_head_type="factored_spatial",
+            policy_head_embed_dim=16,
+        ).eval()
+        with torch.no_grad():
+            for pname, param in grid_net.named_parameters():
+                if "policy" in pname:
+                    torch.nn.init.normal_(param, mean=0.0, std=0.15)
+        grid_pt_path = tmp / "grid_model.pt"
+        torch.jit.script(grid_net).save(str(grid_pt_path))
+        grid_conf = (
+            f"nn_file_name={grid_pt_path}:program_quiet=true:program_auto_seed=false:program_seed=42:"
+            "actor_use_gumbel=true:actor_use_gumbel_noise=false:actor_use_dirichlet_noise=false:"
+            "actor_use_random_rotation_features=false:actor_select_action_by_count=true:"
+            "actor_select_action_by_softmax_count=false:actor_num_simulation=40:"
+            "actor_gumbel_sample_size=8:actor_mcts_think_batch_size=2"
+        )
+        grid_cmds = "set_seed 101\nstep_sim PASS PASS\nreg_genmove B\nlast_value\nreg_genmove W\nlast_value\nquit\n"
+        gp_off = subprocess.run([str(exe), "-mode", "console", "-conf_file", str(grid_cfg_p), "-conf_str", grid_conf], input=grid_cmds, text=True, capture_output=True, env=make_env(True), check=True, timeout=60)
+        gp_on = subprocess.run([str(exe), "-mode", "console", "-conf_file", str(grid_cfg_p), "-conf_str", grid_conf], input=grid_cmds, text=True, capture_output=True, env=make_env(False), check=True, timeout=60)
+        assert gp_on.stdout == gp_off.stdout, f"Console grid CNN bit-exact mismatch!\nOFF={gp_off.stdout}\nON={gp_on.stdout}"
+        gpr_off, gpr_on = parse_prof(gp_off.stderr), parse_prof(gp_on.stderr)
+        assert gpr_on["cache_hits"] > 0 and gpr_on["sim_step_calls"] < gpr_off["sim_step_calls"] * 0.65
+
+        # 2. CPU SP bit-exact parity (4 PCR+noise games, deterministic 1-thread)
+        sp_conf = (
+            f"nn_file_name={pt_path}:program_quiet=true:program_auto_seed=false:program_seed=55:"
+            "zero_num_parallel_games=4:zero_num_threads=1:"
+            "actor_use_playout_cap_randomization=true:actor_pcr_full_search_prob=0.5:"
+            "actor_pcr_full_simulations=32:actor_pcr_fast_simulations=8:"
+            "actor_use_gumbel_noise=true:env_galcon_max_episode_steps=16"
+        )
+        sp_out = {}
+        for disable in (True, False):
+            proc = subprocess.Popen([str(exe), "-mode", "sp", "-conf_file", str(cfg_p), "-conf_str", sp_conf], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=make_env(disable))
+            try:
+                proc.stdin.write("reset_actors\nstart\n")
+                proc.stdin.flush()
+                games = []
+                for ln in proc.stdout:
+                    if ln.startswith("SelfPlay "):
+                        games.append(ln.strip())
+                        if len(games) >= 4:
+                            break
+                proc.stdin.write("quit\n")
+                proc.stdin.flush()
+                serr = proc.stderr.read()
+                proc.wait(timeout=30)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            assert len(games) == 4
+            sp_out[disable] = (games, parse_prof(serr))
+        assert sp_out[True][0] == sp_out[False][0], "SP bit-exact SGF mismatch!"
+        assert sp_out[False][1]["cache_hits"] > 0 and sp_out[False][1]["sim_step_calls"] < sp_out[True][1]["sim_step_calls"] * 0.65
+
+        # 3. -mode relabel bit-exact parity:
+        # 3a. Entity multiselect (S=48, 4 parallel slots, 1-thread deterministic)
+        sgfs = [g[g.find("(;") : g.rfind(")") + 1] for g in sp_out[False][0][:2]]
+        rel_in = f"relabel_sgf 0 4 4 {sgfs[0]}\nrelabel_sgf 1 4 4 {sgfs[1]}\nflush\n"
+        rel_conf = f"{eval_base}:actor_num_simulation=48:zero_num_parallel_games=4:zero_num_threads=1"
+        r_off = subprocess.run([str(exe), "-mode", "relabel", "-conf_file", str(cfg_p), "-conf_str", rel_conf], input=rel_in, text=True, capture_output=True, env=make_env(True), check=True, timeout=60)
+        r_on = subprocess.run([str(exe), "-mode", "relabel", "-conf_file", str(cfg_p), "-conf_str", rel_conf], input=rel_in, text=True, capture_output=True, env=make_env(False), check=True, timeout=60)
+        lines_off = sorted(ln.strip() for ln in r_off.stdout.splitlines() if ln.startswith("RELABEL "))
+        lines_on = sorted(ln.strip() for ln in r_on.stdout.splitlines() if ln.startswith("RELABEL "))
+        assert len(lines_on) >= 4 and lines_on == lines_off, "Relabel (entity 1-thread) bit-exact mismatch!"
+        pr_r_off, pr_r_on = parse_prof(r_off.stderr), parse_prof(r_on.stderr)
+        assert pr_r_on["cache_hits"] > 0 and pr_r_on["sim_step_calls"] < pr_r_off["sim_step_calls"] * 0.55
+
+        # 3b. 2-thread concurrent -mode relabel parity (Grid CNN, RNG-free across 2 worker threads)
+        # Note: dynamic 2-thread pushBack() order can permute NN batch rows and cause 1e-6 oneDNN Conv2d ULP rounding,
+        # so verify exact move & candidate-set parity and <=1e-5 value/policy agreement (plus exact 0-ULP at 1 thread).
+        grid_sgf_0 = "(;GM[galcon_6p_8x8]SD[101];B[0];W[0];B[0];W[0];B[0];W[0];B[0];W[0];B[0];W[0];B[0];W[0])"
+        grid_sgf_1 = "(;GM[galcon_6p_8x8]SD[202];B[0];W[0];B[0];W[0];B[0];W[0];B[0];W[0];B[0];W[0];B[0];W[0])"
+        grid_rel_in = f"relabel_sgf 0 2 2 {grid_sgf_0}\nrelabel_sgf 1 2 2 {grid_sgf_1}\nflush\n"
+        grid_rel_conf = (
+            f"nn_file_name={grid_pt_path}:program_quiet=true:program_auto_seed=false:program_seed=42:"
+            "actor_use_gumbel=true:actor_use_gumbel_noise=false:actor_use_dirichlet_noise=false:"
+            "actor_use_random_rotation_features=false:actor_select_action_by_count=true:"
+            "actor_select_action_by_softmax_count=false:actor_num_simulation=40:"
+            "actor_gumbel_sample_size=8:zero_num_parallel_games=4:zero_num_threads=2"
+        )
+        gr_off = subprocess.run([str(exe), "-mode", "relabel", "-conf_file", str(grid_cfg_p), "-conf_str", grid_rel_conf], input=grid_rel_in, text=True, capture_output=True, env=make_env(True), check=True, timeout=60)
+        gr_on = subprocess.run([str(exe), "-mode", "relabel", "-conf_file", str(grid_cfg_p), "-conf_str", grid_rel_conf], input=grid_rel_in, text=True, capture_output=True, env=make_env(False), check=True, timeout=60)
+
+        def _parse_relabel(stdout: str):
+            out = {}
+            for ln in stdout.splitlines():
+                if not ln.startswith("RELABEL "):
+                    continue
+                parts = ln.strip().split(" ", 6)
+                key = (int(parts[1]), int(parts[2]), int(parts[3]))
+                pol = {kv.split(":")[0]: float(kv.split(":")[1]) for kv in parts[6].split(",") if ":" in kv}
+                out[key] = (parts[4], float(parts[5]), pol)
+            return out
+
+        gmap_off, gmap_on = _parse_relabel(gr_off.stdout), _parse_relabel(gr_on.stdout)
+        assert len(gmap_on) >= 8 and set(gmap_on.keys()) == set(gmap_off.keys())
+        for key, (act_on, val_on, pol_on) in gmap_on.items():
+            act_off, val_off, pol_off = gmap_off[key]
+            assert act_on == act_off, f"Relabel 2-thread {key} action mismatch: {act_on} vs {act_off}"
+            assert abs(val_on - val_off) <= 1e-5, f"Relabel 2-thread {key} value mismatch: {val_on} vs {val_off}"
+            assert set(pol_on.keys()) == set(pol_off.keys()), f"Relabel 2-thread {key} policy keys mismatch"
+            for ak, pv_on in pol_on.items():
+                assert abs(pv_on - pol_off[ak]) <= 1e-5, f"Relabel 2-thread {key} policy[{ak}] mismatch: {pv_on} vs {pol_off[ak]}"
+        gpr_r_off, gpr_r_on = parse_prof(gr_off.stderr), parse_prof(gr_on.stderr)
+        assert gpr_r_on["cache_hits"] > 0 and gpr_r_on["sim_step_calls"] < gpr_r_off["sim_step_calls"] * 0.55
+
+
+def test_galcon_mcts_fast_spawn_flag_isolation_and_console_parity():
+    """Verify env_galcon_mcts_fast_spawn defaults false (100% exact G3) and when true flips
+    use_g3_fleet_spawn=0 ONLY inside MCTS lookahead clones (cloneForSearch / copyForSearchFrom)
+    while normal copy/operator= and the outer real GalconEnv always keep 100% exact G3 spawn."""
+    from galcon_bot_arena.sim.sim import GalconSim, SendOrder
+    from minizero.network.py.create_network import create_network
+
+    try:
+        # 1. Default value must be false
+        assert mz_py.load_config_file(str(MINIZERO_ROOT / "cfg" / "galcon_20p_standard.cfg"))
+        assert mz_py.get_env_galcon_mcts_fast_spawn() is False
+
+        base_g3_conf = (
+            "env_galcon_obs_mode=entity:env_galcon_rules_profile=g3:env_galcon_game_mode=elim:"
+            "env_galcon_num_planets=20:env_galcon_max_planets=20:env_galcon_enable_multiselect=true:"
+            "env_galcon_simultaneous_moves=true:env_galcon_feature_version=7"
+        )
+
+        # Helper: pick a deterministic large legal multiselect send for both players on tick 0
+        def _tick0_ms_tokens(env):
+            planets = env.get_planets()
+            p1_h = next(i for i, p in enumerate(planets) if p["owner"] == 1)
+            p2_h = next(i for i, p in enumerate(planets) if p["owner"] == 2)
+            n0 = next(i for i, p in enumerate(planets) if p["owner"] == 0)
+            n1 = next(i for i, p in enumerate(planets) if p["owner"] == 0 and i != n0)
+            # 50% of 100-ship home => 50 ships (29 physical units), clearly distinct between G3 settle vs G2 spiral
+            return f"MS{n0}_50_{1 << p1_h:x}_0", f"MS{n1}_50_{1 << p2_h:x}_0"
+
+        # 2. When env_galcon_mcts_fast_spawn=false: outer env AND both search-clone paths stay 100% bit-exact G3
+        assert mz_py.load_config_string(base_g3_conf + ":env_galcon_mcts_fast_spawn=false")
+        assert mz_py.get_env_galcon_mcts_fast_spawn() is False
+        env_exact = mz_py.Environment()
+        env_exact.reset_seed(12345)
+        assert env_exact.is_g3_rules() is True
+        assert env_exact.is_mcts_fast_spawn() is False
+        assert env_exact.uses_g3_fleet_spawn() is True
+
+        clone_exact = env_exact.clone_for_search(False)
+        assert clone_exact.uses_g3_fleet_spawn() is True
+
+        reused_exact = env_exact.clone_for_search(False)
+        reused_exact.copy_for_search_from(env_exact, False)
+        assert reused_exact.uses_g3_fleet_spawn() is True
+
+        tok_b, tok_w = _tick0_ms_tokens(env_exact)
+
+        # 3. When env_galcon_mcts_fast_spawn=true: outer real env AND normal copy/operator= MUST keep exact G3,
+        #    while cloneForSearch() and copyForSearchFrom() flip use_g3_fleet_spawn=0 ONLY on search clones!
+        assert mz_py.load_config_string(base_g3_conf + ":env_galcon_mcts_fast_spawn=true")
+        assert mz_py.get_env_galcon_mcts_fast_spawn() is True
+        env_fast = mz_py.Environment()
+        env_fast.reset_seed(12345)
+        assert env_fast.is_g3_rules() is True
+        assert env_fast.is_mcts_fast_spawn() is True
+        assert env_fast.uses_g3_fleet_spawn() is True  # Outer real game MUST keep exact G3 spawn!
+
+        # (a) Regression test: normal copy ctor & operator= (e.g. BaseActor::setEnvironment) MUST keep exact G3!
+        copied_outer = env_fast.copy()
+        assert copied_outer.is_mcts_fast_spawn() is True
+        assert copied_outer.uses_g3_fleet_spawn() is True
+
+        assigned_outer = mz_py.Environment()
+        assigned_outer.reset_seed(999)
+        assigned_outer.assign_from(env_fast)
+        assert assigned_outer.is_mcts_fast_spawn() is True
+        assert assigned_outer.uses_g3_fleet_spawn() is True
+
+        # Even assigning env_fast onto an already-flipped search clone restores exact G3 via operator=!
+        flipped_then_assigned = env_fast.clone_for_search(False)
+        assert flipped_then_assigned.uses_g3_fleet_spawn() is False
+        flipped_then_assigned.assign_from(env_fast)
+        assert flipped_then_assigned.uses_g3_fleet_spawn() is True
+
+        # (b) Search clones: cloneForSearch(), same-config_generation_ repeated copyForSearchFrom(),
+        #     and reverse restoration copyForSearchFrom(env_exact) (False -> True)!
+        clone_fast = env_fast.clone_for_search(False)
+        assert clone_fast.uses_g3_fleet_spawn() is False
+        assert env_fast.uses_g3_fleet_spawn() is True
+
+        # Repeated same-config_generation_ copy_for_search_from(env_fast) stays False (and leaves outer True)
+        for _ in range(3):
+            clone_fast.copy_for_search_from(env_fast, False)
+            assert clone_fast.uses_g3_fleet_spawn() is False
+            assert env_fast.uses_g3_fleet_spawn() is True
+
+        # Reverse restoration: copy_for_search_from(env_exact) restores True on a previously-False clone!
+        clone_fast.copy_for_search_from(env_exact, False)
+        assert clone_fast.uses_g3_fleet_spawn() is True
+        # And flipping back via copy_for_search_from(env_fast) sets False again!
+        clone_fast.copy_for_search_from(env_fast, False)
+        assert clone_fast.uses_g3_fleet_spawn() is False
+
+        reused_fast = env_exact.clone_for_search(False)
+        assert reused_fast.uses_g3_fleet_spawn() is True
+        reused_fast.copy_for_search_from(env_fast, False)
+        assert reused_fast.uses_g3_fleet_spawn() is False
+        assert env_fast.uses_g3_fleet_spawn() is True
+
+        # Step outer envs (exact, fast, copied_outer, assigned_outer): ALL must be 100% bit-for-bit identical!
+        assert env_exact.act_str(1, tok_b) and env_exact.act_str(2, tok_w)
+        assert clone_exact.act_str(1, tok_b) and clone_exact.act_str(2, tok_w)
+        assert reused_exact.act_str(1, tok_b) and reused_exact.act_str(2, tok_w)
+        assert env_fast.act_str(1, tok_b) and env_fast.act_str(2, tok_w)
+        assert copied_outer.act_str(1, tok_b) and copied_outer.act_str(2, tok_w)
+        assert assigned_outer.act_str(1, tok_b) and assigned_outer.act_str(2, tok_w)
+        assert flipped_then_assigned.act_str(1, tok_b) and flipped_then_assigned.act_str(2, tok_w)
+
+        fl_outer_exact = env_exact.get_fleets(True)
+        assert len(fl_outer_exact) == 2
+        assert fl_outer_exact == clone_exact.get_fleets(True) == reused_exact.get_fleets(True)
+        assert fl_outer_exact == env_fast.get_fleets(True)
+        assert fl_outer_exact == copied_outer.get_fleets(True)
+        assert fl_outer_exact == assigned_outer.get_fleets(True)
+        assert fl_outer_exact == flipped_then_assigned.get_fleets(True)
+        assert env_fast.get_planets() == env_exact.get_planets()
+
+        # Step fast search clones: match each other bit-for-bit, keep exact G3 unit count & ships,
+        # and differ in spawned unit placement from exact G3 settle!
+        assert clone_fast.act_str(1, tok_b) and clone_fast.act_str(2, tok_w)
+        assert reused_fast.act_str(1, tok_b) and reused_fast.act_str(2, tok_w)
+        fl_clone_fast = clone_fast.get_fleets(True)
+        assert fl_clone_fast == reused_fast.get_fleets(True)
+        assert len(fl_clone_fast) == 2
+        for f_ex, f_fs in zip(fl_outer_exact, fl_clone_fast):
+            assert f_ex["num_units"] == f_fs["num_units"] == 29
+            assert abs(f_ex["ships"] - f_fs["ships"]) < 1e-12
+            assert f_ex["units"] != f_fs["units"], "Expected fast-spawn search clone to use G2 spiral, not G3 settle"
+
+        # (d) Tier 1 spawn boundary sizes: parts = 1, 24, 25, 64, 65, 512, 513 (exercises insertion-sort cutoff,
+        #     <=64 small stack, 65..512 medium stack, and >512 heap fallback) verified vs pure-Python G3 GalconSim!
+        assert mz_py.load_config_string(base_g3_conf + ":env_galcon_mcts_fast_spawn=false")
+        b_env = mz_py.Environment()
+        for target_parts in (1, 24, 25, 64, 65, 512, 513):
+            send_ships = (float(target_parts) + 0.25) if target_parts <= 17 else (
+                0.5 * ((target_parts * target_parts) / 17.0 + ((target_parts + 1) * (target_parts + 1)) / 17.0)
+            )
+            b_env.reset_with_planets(
+                [1, 2],
+                [1, 2],
+                [send_ships, 100.0],
+                [-120.0, 140.0],
+                [-35.0, 55.0],
+                [100.0, 100.0],
+                [18.0, 18.0],
+                seed=target_parts,
+            )
+            assert b_env.act_str(1, "MS1_100_1_0") and b_env.act_str(2, "PASS")
+            mz_fls = b_env.get_fleets(True)
+            assert len(mz_fls) == 1
+            mf = mz_fls[0]
+            assert mf["num_units"] == target_parts
+            assert math.isfinite(mf["x"]) and math.isfinite(mf["y"]) and math.isfinite(mf["radius"])
+
+            # Cross-check bit-tight parity against pure-Python G3 GalconSim (use_cpp=False)
+            py_sim = GalconSim(
+                [
+                    ArenaPlanet(1, 1, send_ships, -120.0, -35.0, 100.0, 18.0),
+                    ArenaPlanet(2, 2, 100.0, 140.0, 55.0, 100.0, 18.0),
+                ],
+                rules_profile="g3_standard",
+                tick_dt=0.25,
+                physics_substeps=5,
+                use_cpp=False,
+            )
+            py_sim.next_fleet_id = mf["id"]
+            py_sim.step({1: [SendOrder(1, 2, 100.0)]})
+            assert len(py_sim.fleets) == 1
+            pf = next(iter(py_sim.fleets.values()))
+            assert pf.num_units == target_parts
+            assert abs(mf["x"] - pf.x) < 1e-12 and abs(mf["y"] - pf.y) < 1e-12
+            assert abs(mf["radius"] - pf.radius) < 1e-12
+            for mu, pu in zip(mf["units"], pf.units):
+                assert abs(mu[0] - pu[0]) < 1e-12 and abs(mu[1] - pu[1]) < 1e-12
+
+        # (c) End-to-end CPU-only -mode console test:
+        #     Verifies post-reg_genmove outer-env state (showboard + eval_value after another step_sim)
+        #     is 100% identical between env_galcon_mcts_fast_spawn=false and true!
+        exe = MINIZERO_ROOT / "build" / "galcon" / "minizero_galcon"
+        assert exe.exists()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            cfg_p = tmp / "g3_fast_spawn.cfg"
+            cfg_p.write_text(
+                (MINIZERO_ROOT / "cfg" / "galcon_20p_standard.cfg").read_text()
+                + "\nnn_num_blocks=1\nnn_num_hidden_channels=32\n"
+                + "nn_multiselect_hidden_dim=32\nnn_multiselect_mix_components=2\n"
+                + "env_galcon_rules_profile=g3\nenv_galcon_game_mode=elim\n"
+                + "actor_use_random_rotation_features=false\n"
+            )
+            assert mz_py.load_config_file(str(cfg_p))
+            torch.manual_seed(77)
+            net = create_network(
+                game_name=mz_py.get_game_name(),
+                num_input_channels=mz_py.get_nn_num_input_channels(),
+                input_channel_height=mz_py.get_nn_input_channel_height(),
+                input_channel_width=mz_py.get_nn_input_channel_width(),
+                num_hidden_channels=32,
+                hidden_channel_height=mz_py.get_nn_hidden_channel_height(),
+                hidden_channel_width=mz_py.get_nn_hidden_channel_width(),
+                num_action_feature_channels=mz_py.get_nn_num_action_feature_channels(),
+                num_blocks=1,
+                action_size=mz_py.get_nn_action_size(),
+                num_value_hidden_channels=mz_py.get_nn_num_value_hidden_channels(),
+                discrete_value_size=1,
+                network_type_name=mz_py.get_nn_type_name(),
+                block_type=mz_py.get_nn_block_type(),
+                policy_head_embed_dim=mz_py.get_nn_policy_head_embed_dim(),
+                num_send_pcts=mz_py.get_nn_num_send_pcts(),
+                pair_action_size=mz_py.get_nn_pair_action_size(),
+                max_planets=mz_py.get_env_galcon_max_planets(),
+                max_fleets_per_side=mz_py.get_env_galcon_max_fleets_per_side(),
+                use_aux_heads=True,
+                enable_multiselect=True,
+                multiselect_hidden_dim=32,
+                multiselect_mix_components=2,
+                num_value_bins=mz_py.get_nn_num_value_bins(),
+                margin_utility_weight=float(mz_py.get_nn_margin_utility_weight()),
+                feature_version=int(mz_py.get_env_galcon_feature_version()),
+            ).eval()
+            pt_p = tmp / "tiny_g3.pt"
+            torch.jit.script(net).save(str(pt_p))
+
+            ev = os.environ.copy()
+            ev["CUDA_VISIBLE_DEVICES"] = ""
+            ev["OMP_NUM_THREADS"] = "1"
+            ev["MKL_NUM_THREADS"] = "1"
+
+            cmds = (
+                "set_seed 12345\n"
+                f"step_sim {tok_b} {tok_w}\n"
+                "reg_genmove B\n"
+                "last_value\n"
+                "reg_genmove W\n"
+                "last_value\n"
+                f"step_sim {tok_b} {tok_w}\n"
+                "eval_value\n"
+                "showboard\n"
+                "quit\n"
+            )
+            common_conf = (
+                f"nn_file_name={pt_p}:program_quiet=true:program_auto_seed=false:program_seed=9:"
+                "actor_num_simulation=16:actor_sampled_action_size=4:actor_gumbel_sample_size=4:"
+                "actor_use_gumbel=true:actor_use_gumbel_noise=false:actor_use_dirichlet_noise=false:"
+                "actor_use_playout_cap_randomization=false:actor_multiselect_prop_draw_mode=1"
+            )
+
+            def _run_console(flag: str):
+                proc = subprocess.run(
+                    [
+                        str(exe), "-mode", "console",
+                        "-conf_file", str(cfg_p),
+                        "-conf_str", common_conf + f":env_galcon_mcts_fast_spawn={flag}",
+                    ],
+                    input=cmds,
+                    text=True,
+                    capture_output=True,
+                    env=ev,
+                    check=True,
+                    timeout=60,
+                )
+                blocks = [b.strip() for b in proc.stdout.split("\n\n") if b.strip().startswith("=")]
+                assert len(blocks) >= 9, f"Unexpected console output for flag={flag}: {proc.stdout}\n{proc.stderr}"
+                return blocks
+
+            blk_false = _run_console("false")
+            blk_true = _run_console("true")
+            blk_false_rep = _run_console("false")
+            assert blk_false_rep == blk_false
+
+            for blk in (blk_false, blk_true):
+                v_b = float(blk[3].lstrip("= ").strip().split()[0])
+                v_w = float(blk[5].lstrip("= ").strip().split()[0])
+                assert math.isfinite(v_b) and math.isfinite(v_w)
+
+            # Outer-env post-reg_genmove eval_value (blk[7]) and showboard (blk[8]) MUST be 100% identical!
+            assert blk_true[7] == blk_false[7], f"Outer eval_value drifted after reg_genmove: {blk_true[7]} vs {blk_false[7]}"
+            assert blk_true[8] == blk_false[8], f"Outer showboard drifted after reg_genmove:\n{blk_true[8]}\nvs\n{blk_false[8]}"
+    finally:
+        mz_py.load_config_string("env_galcon_mcts_fast_spawn=false")
+
+
+def test_cuda_graphs_bf16_pure_parity_and_reload():
+    """Verify CUDA Graphs + bf16_pure default across M=1/tf_mix2/tf_mix4 + non-multiselect pct_head,
+    zero/mixed/full fleets, need_policy=true/false, padded/exact/capped batch buckets, TF32,
+    nn_entity_slice_mode=none, cg_max_graphs overflow fallback, load_model reload, and >=98% BF16 top-1 agreement."""
+    import re
+    import select
+    from minizero.network.py.create_network import create_network
+
+    exe = MINIZERO_ROOT / "build" / "galcon" / "minizero_galcon"
+    assert exe.exists(), f"Missing binary: {exe}"
+
+    def _make_modern_ms_model(tmpdir: Path, name: str, n_mix: int, seed: int, val_bias_slope: float = 1.0) -> tuple[Path, Path]:
+        cfg_p = tmpdir / f"{name}.cfg"
+        cfg_p.write_text(
+            (MINIZERO_ROOT / "cfg" / "galcon_20p_standard.cfg").read_text()
+            + "\nnn_num_blocks=2\nnn_num_hidden_channels=32\n"
+            + f"nn_multiselect_hidden_dim=32\nnn_multiselect_mix_components={n_mix}\n"
+            + "actor_use_random_rotation_features=false\n"
+            + "env_galcon_max_episode_steps=40\n"
+        )
+        assert mz_py.load_config_file(str(cfg_p))
+        torch.manual_seed(seed)
+        net = create_network(
+            game_name=mz_py.get_game_name(),
+            num_input_channels=mz_py.get_nn_num_input_channels(),
+            input_channel_height=mz_py.get_nn_input_channel_height(),
+            input_channel_width=mz_py.get_nn_input_channel_width(),
+            num_hidden_channels=32,
+            hidden_channel_height=mz_py.get_nn_hidden_channel_height(),
+            hidden_channel_width=mz_py.get_nn_hidden_channel_width(),
+            num_action_feature_channels=mz_py.get_nn_num_action_feature_channels(),
+            num_blocks=2,
+            action_size=mz_py.get_nn_action_size(),
+            num_value_hidden_channels=mz_py.get_nn_num_value_hidden_channels(),
+            discrete_value_size=1,
+            network_type_name=mz_py.get_nn_type_name(),
+            block_type=mz_py.get_nn_block_type(),
+            policy_head_embed_dim=mz_py.get_nn_policy_head_embed_dim(),
+            num_send_pcts=mz_py.get_nn_num_send_pcts(),
+            pair_action_size=mz_py.get_nn_pair_action_size(),
+            max_planets=mz_py.get_env_galcon_max_planets(),
+            max_fleets_per_side=mz_py.get_env_galcon_max_fleets_per_side(),
+            use_aux_heads=True,
+            enable_multiselect=True,
+            multiselect_hidden_dim=32,
+            multiselect_mix_components=n_mix,
+            num_value_bins=mz_py.get_nn_num_value_bins(),
+            margin_utility_weight=float(mz_py.get_nn_margin_utility_weight()),
+            feature_version=int(mz_py.get_env_galcon_feature_version()),
+        ).eval()
+        with torch.no_grad():
+            for pname, param in net.named_parameters():
+                if pname.endswith(".tgt_out.weight"):
+                    torch.nn.init.normal_(param, mean=0.0, std=1.2)
+                elif any(
+                    pname.endswith(suf)
+                    for suf in (
+                        ".out_fc.weight", ".out_fc.bias", ".mix_out.weight", ".mix_out.bias",
+                        ".tgt_out.bias", ".pass_fc2.weight", ".pass_fc2.bias",
+                        ".out_proj.weight", ".w3.weight",
+                    )
+                ):
+                    torch.nn.init.normal_(param, mean=0.0, std=0.35)
+            # Clear categorical value slope so Model A (> +0.2) and Model B (< -0.2) have opposite sign!
+            net.val_fc2.bias.add_(torch.linspace(-1.5, 1.5, net.val_fc2.bias.numel()) * val_bias_slope)
+        pt_p = tmpdir / f"{name}.pt"
+        torch.jit.script(net).save(str(pt_p))
+        return cfg_p, pt_p
+
+    def _make_fast_pct_model(tmpdir: Path, name: str, seed: int) -> tuple[Path, Path]:
+        cfg_p = tmpdir / f"{name}.cfg"
+        cfg_p.write_text(
+            (MINIZERO_ROOT / "cfg" / "galcon_20p_standard.cfg").read_text()
+            + "\nnn_block_type=entity_transformer_fast\nnn_num_blocks=2\nnn_num_hidden_channels=32\n"
+            + "env_galcon_enable_multiselect=false\nenv_galcon_enable_fleet_redirection=true\n"
+            + "env_galcon_num_send_pcts=20\nnn_pct_head_hidden_dim=32\n"
+            + "actor_use_random_rotation_features=false\nenv_galcon_max_episode_steps=40\n"
+        )
+        assert mz_py.load_config_file(str(cfg_p))
+        torch.manual_seed(seed)
+        net = create_network(
+            game_name=mz_py.get_game_name(),
+            num_input_channels=mz_py.get_nn_num_input_channels(),
+            input_channel_height=mz_py.get_nn_input_channel_height(),
+            input_channel_width=mz_py.get_nn_input_channel_width(),
+            num_hidden_channels=32,
+            hidden_channel_height=mz_py.get_nn_hidden_channel_height(),
+            hidden_channel_width=mz_py.get_nn_hidden_channel_width(),
+            num_action_feature_channels=mz_py.get_nn_num_action_feature_channels(),
+            num_blocks=2,
+            action_size=mz_py.get_nn_action_size(),
+            num_value_hidden_channels=mz_py.get_nn_num_value_hidden_channels(),
+            discrete_value_size=1,
+            network_type_name=mz_py.get_nn_type_name(),
+            block_type="entity_transformer_fast",
+            policy_head_embed_dim=mz_py.get_nn_policy_head_embed_dim(),
+            num_send_pcts=mz_py.get_nn_num_send_pcts(),
+            pair_action_size=mz_py.get_nn_pair_action_size(),
+            pct_head_hidden_dim=32,
+            max_planets=mz_py.get_env_galcon_max_planets(),
+            max_fleets_per_side=mz_py.get_env_galcon_max_fleets_per_side(),
+            use_aux_heads=False,
+            enable_multiselect=False,
+            num_value_bins=mz_py.get_nn_num_value_bins(),
+            margin_utility_weight=float(mz_py.get_nn_margin_utility_weight()),
+            feature_version=int(mz_py.get_env_galcon_feature_version()),
+        ).eval()
+        with torch.no_grad():
+            for pname, param in net.named_parameters():
+                if any(pname.endswith(s) for s in (".out_fc.weight", ".out_fc.bias", ".pass_fc2.weight", ".send_dst_proj.weight")):
+                    torch.nn.init.normal_(param, mean=0.0, std=0.25)
+        pt_p = tmpdir / f"{name}.pt"
+        torch.jit.script(net).save(str(pt_p))
+        return cfg_p, pt_p
+
+    def _parse_relabel(stdout_txt: str) -> dict[tuple[int, int, int], tuple[str, float, str]]:
+        m = {}
+        for ln in stdout_txt.splitlines():
+            if ln.startswith("RELABEL "):
+                parts = ln.strip().split(" ", 6)
+                m[(int(parts[1]), int(parts[2]), int(parts[3]))] = (parts[4], float(parts[5]), parts[6])
+        return m
+
+    def _readline_timeout(stream, deadline: float) -> str:
+        rem = max(0.0, deadline - time.monotonic())
+        if rem <= 0.0:
+            raise TimeoutError("Timed out reading stdout from child process")
+        rlist, _, _ = select.select([stream], [], [], rem)
+        if not rlist:
+            raise TimeoutError("Timed out waiting for line from child process")
+        return stream.readline()
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="mz_cg_bf16_test_") as td:
+            tmp = Path(td)
+            cfg_m1, pt_m1 = _make_modern_ms_model(tmp, "m1", 1, seed=101, val_bias_slope=0.5)
+            cfg_m2_a, pt_m2_a = _make_modern_ms_model(tmp, "m2_a", 2, seed=202, val_bias_slope=1.5)
+            _, pt_m2_b = _make_modern_ms_model(tmp, "m2_b", 2, seed=303, val_bias_slope=-1.5)
+            cfg_m4, pt_m4 = _make_modern_ms_model(tmp, "m4", 4, seed=404, val_bias_slope=0.5)
+            cfg_fast_pct, pt_fast_pct = _make_fast_pct_model(tmp, "fast_pct", seed=505)
+
+            # Build 6 SGFs covering 0-fleet, mixed zero-fleet (P1-only / P2-only), and full-fleet ticks
+            assert mz_py.load_config_file(str(cfg_m2_a))
+            env = mz_py.Environment()
+            sgf_lines = []
+            for seed in range(500, 506):
+                env.reset_seed(seed)
+                pls = env.get_planets()
+                p1_h = next(i for i, p in enumerate(pls) if p["owner"] == 1)
+                p2_h = next(i for i, p in enumerate(pls) if p["owner"] == 2)
+                neuts = [i for i, p in enumerate(pls) if p["owner"] == 0]
+                nodes = [
+                    (f"MS{neuts[0]}_40_{1 << p1_h:x}_0", "PASS"),
+                    ("PASS", f"MS{neuts[1]}_40_{1 << p2_h:x}_0"),
+                    (f"MS{neuts[2]}_30_{1 << p1_h:x}_0", f"MS{neuts[3]}_30_{1 << p2_h:x}_0"),
+                    (f"MS{p2_h}_25_{1 << p1_h:x}_0", f"MS{p1_h}_25_{1 << p2_h:x}_0"),
+                    ("PASS", "PASS"),
+                    ("PASS", "PASS"),
+                    ("PASS", "PASS"),
+                ]
+                body = "".join(f";B[{b}];W[{w}]" for b, w in nodes)
+                sgf_lines.append(f"(;GM[galcon]SD[{seed}]{body})")
+
+            # 1. CPU-only regression check across M=1, tf_mix2, tf_mix4, and entity_transformer_fast+pct_head
+            ev_cpu = os.environ.copy()
+            ev_cpu["CUDA_VISIBLE_DEVICES"] = ""
+            ev_cpu["OMP_NUM_THREADS"] = "1"
+            ev_cpu["MKL_NUM_THREADS"] = "1"
+            for cfg_p, pt_p in ((cfg_m1, pt_m1), (cfg_m2_a, pt_m2_a), (cfg_m4, pt_m4), (cfg_fast_pct, pt_fast_pct)):
+                res_cpu = subprocess.run(
+                    [
+                        str(exe), "-mode", "console", "-conf_file", str(cfg_p),
+                        "-conf_str", f"nn_file_name={pt_p}:program_quiet=true:actor_num_simulation=2:actor_use_gumbel_noise=false",
+                    ],
+                    input="set_seed 500\neval_value B\ngenmove B\nquit\n",
+                    text=True, capture_output=True, env=ev_cpu, check=True, timeout=30,
+                )
+                outs = [ln.lstrip("= ").strip() for ln in res_cpu.stdout.splitlines() if ln.startswith("= ")]
+                assert len(outs) >= 3 and math.isfinite(float(outs[1]))
+
+            def _gpu_env(**extra: str) -> dict[str, str]:
+                ev = os.environ.copy()
+                ev["PATH"] = "/usr/lib/wsl/lib:" + ev.get("PATH", "")
+                ev["CUDA_VISIBLE_DEVICES"] = "0"
+                ev["OMP_NUM_THREADS"] = "1"
+                ev["MKL_NUM_THREADS"] = "1"
+                for k in (
+                    "MINIZERO_SP_PRECISION", "MINIZERO_SP_FP32", "MINIZERO_SP_TF32",
+                    "MINIZERO_SP_BF16", "MINIZERO_DISABLE_CUDA_GRAPHS", "MINIZERO_CG_MIN_BATCH",
+                    "MINIZERO_CG_MAX_BATCH", "MINIZERO_CG_MAX_GRAPHS", "MINIZERO_PINNED_TRANSFER",
+                    "MINIZERO_SP_LOG_BACKEND",
+                ):
+                    ev.pop(k, None)
+                ev.update(extra)
+                return ev
+
+            # Probe GPU availability & compute capability in a short child subprocess so parent pytest NEVER opens a CUDA context!
+            probe = subprocess.run(
+                [
+                    sys.executable, "-c",
+                    "import torch; ok = torch.cuda.is_available(); "
+                    "cap = torch.cuda.get_device_capability(0) if ok else (0, 0); "
+                    "print(int(ok), cap[0], cap[1])",
+                ],
+                text=True, capture_output=True, env=_gpu_env(), check=True, timeout=30,
+            )
+            has_cuda_i, sm_major, sm_minor = (int(x) for x in probe.stdout.strip().split())
+            if not has_cuda_i:
+                pytest.skip("CUDA unavailable; skipping GPU CUDA Graph / bf16_pure checks")
+            is_sm80_plus = (sm_major, sm_minor) >= (8, 0)
+
+            base_det_conf = (
+                "program_quiet=true:program_auto_seed=false:program_seed=123:"
+                "actor_num_simulation=1:actor_mcts_think_batch_size=1:"
+                "actor_gumbel_sample_size=4:actor_sampled_action_size=4:"
+                "actor_sampled_with_replacement=false:actor_use_gumbel=true:"
+                "actor_use_gumbel_noise=false:actor_use_dirichlet_noise=false:"
+                "actor_use_playout_cap_randomization=false:actor_use_random_rotation_features=false:"
+                "actor_select_action_by_count=true:actor_select_action_by_softmax_count=false"
+            )
+
+            # 2. Backend logging & env selection verification (MINIZERO_SP_LOG_BACKEND=1 with program_quiet=false)
+            def _probe_backend_log(extra_env: dict[str, str], extra_conf: str = "") -> str:
+                cstr = f"nn_file_name={pt_m2_a}:program_quiet=false:actor_num_simulation=1:actor_use_gumbel_noise=false"
+                if extra_conf:
+                    cstr += ":" + extra_conf
+                p = subprocess.run(
+                    [str(exe), "-mode", "console", "-conf_file", str(cfg_m2_a), "-conf_str", cstr],
+                    input="set_seed 500\neval_value B\nquit\n",
+                    text=True, capture_output=True, env=_gpu_env(MINIZERO_SP_LOG_BACKEND="1", **extra_env),
+                    check=True, timeout=60,
+                )
+                return p.stderr
+
+            err_def = _probe_backend_log({})
+            if is_sm80_plus:
+                assert "precision=bf16_pure" in err_def and "cuda_graphs=on" in err_def, err_def
+            else:
+                assert "precision=fp32" in err_def and "cuda_graphs=on" in err_def, err_def
+
+            err_tf32 = _probe_backend_log({"MINIZERO_SP_PRECISION": "tf32"})
+            if is_sm80_plus:
+                assert "precision=tf32" in err_tf32 and "cuda_graphs=on" in err_tf32, err_tf32
+            else:
+                assert "precision=fp32" in err_tf32 and "Warning:" in err_tf32, err_tf32
+
+            err_dis = _probe_backend_log({"MINIZERO_DISABLE_CUDA_GRAPHS": "1"})
+            assert "cuda_graphs=off" in err_dis, err_dis
+
+            err_zero = _probe_backend_log({"MINIZERO_CG_MAX_GRAPHS": "0"})
+            assert "cuda_graphs=off" in err_zero, err_zero
+
+            err_none = _probe_backend_log({}, extra_conf="nn_entity_slice_mode=none")
+            assert "precision=fp32" in err_none and "cuda_graphs=off" in err_none, err_none
+
+            err_bad = _probe_backend_log({"MINIZERO_SP_PRECISION": "fp16"})
+            assert "Warning: unrecognized MINIZERO_SP_PRECISION" in err_bad and "precision=fp32" in err_bad, err_bad
+
+            # 3. Exact CG+FP32 vs Eager FP32 parity across:
+            #    - M=1, tf_mix2, tf_mix4, and non-multiselect entity_transformer_fast (+redirect +pct_head)
+            #    - 0-fleet, mixed-fleet (P1-only / P2-only), and full-fleet buckets
+            #    - need_policy=true (console eval_value) and need_policy=false (console reg_genmove + relabel)
+            env.reset_seed(500)
+            pls0 = env.get_planets()
+            p1_h0 = next(i for i, p in enumerate(pls0) if p["owner"] == 1)
+            p2_h0 = next(i for i, p in enumerate(pls0) if p["owner"] == 2)
+            neuts0 = [i for i, p in enumerate(pls0) if p["owner"] == 0]
+            con_cmds = [
+                "set_seed 500",
+                "eval_value B", "eval_value W", "reg_genmove B", "reg_genmove W",
+                f"step_sim MS{neuts0[0]}_40_{1 << p1_h0:x}_0 PASS",
+                "eval_value B", "eval_value W", "reg_genmove B", "reg_genmove W",
+                f"step_sim PASS MS{neuts0[1]}_40_{1 << p2_h0:x}_0",
+                "eval_value B", "eval_value W", "reg_genmove B", "reg_genmove W",
+                "quit",
+            ]
+            for label, cfg_p, pt_p in (("m1", cfg_m1, pt_m1), ("tf_mix2", cfg_m2_a, pt_m2_a), ("tf_mix4", cfg_m4, pt_m4)):
+                p_eager = subprocess.run(
+                    [str(exe), "-mode", "console", "-conf_file", str(cfg_p), "-conf_str", f"nn_file_name={pt_p}:{base_det_conf}"],
+                    input="\n".join(con_cmds) + "\n", text=True, capture_output=True,
+                    env=_gpu_env(MINIZERO_SP_PRECISION="fp32", MINIZERO_DISABLE_CUDA_GRAPHS="1"), check=True, timeout=60,
+                )
+                p_cg = subprocess.run(
+                    [str(exe), "-mode", "console", "-conf_file", str(cfg_p), "-conf_str", f"nn_file_name={pt_p}:{base_det_conf}"],
+                    input="\n".join(con_cmds) + "\n", text=True, capture_output=True,
+                    env=_gpu_env(MINIZERO_SP_PRECISION="fp32"), check=True, timeout=60,
+                )
+                out_e = [ln.lstrip("= ").strip() for ln in p_eager.stdout.splitlines() if ln.startswith("= ")]
+                out_c = [ln.lstrip("= ").strip() for ln in p_cg.stdout.splitlines() if ln.startswith("= ")]
+                assert out_e == out_c, f"Console CG+FP32 vs Eager FP32 mismatch ({label}):\n  eager={out_e}\n  cg={out_c}"
+
+            # Non-multiselect entity_transformer_fast + pct_head + redirect (0-fleet -> mid-game)
+            pct_cmds = [
+                "set_seed 500",
+                "eval_value B", "eval_value W", "reg_genmove B", "reg_genmove W",
+                f"step_sim PS{p1_h0}->{neuts0[0]}@40 PASS",
+                "eval_value B", "eval_value W", "reg_genmove B", "reg_genmove W",
+                f"step_sim PASS PS{p2_h0}->{neuts0[1]}@40",
+                "eval_value B", "eval_value W", "reg_genmove B", "reg_genmove W",
+                "quit",
+            ]
+            p_pct_e = subprocess.run(
+                [str(exe), "-mode", "console", "-conf_file", str(cfg_fast_pct), "-conf_str", f"nn_file_name={pt_fast_pct}:{base_det_conf}"],
+                input="\n".join(pct_cmds) + "\n", text=True, capture_output=True,
+                env=_gpu_env(MINIZERO_SP_PRECISION="fp32", MINIZERO_DISABLE_CUDA_GRAPHS="1"), check=True, timeout=60,
+            )
+            p_pct_c = subprocess.run(
+                [str(exe), "-mode", "console", "-conf_file", str(cfg_fast_pct), "-conf_str", f"nn_file_name={pt_fast_pct}:{base_det_conf}"],
+                input="\n".join(pct_cmds) + "\n", text=True, capture_output=True,
+                env=_gpu_env(MINIZERO_SP_PRECISION="fp32"), check=True, timeout=60,
+            )
+            p_pct_bf = subprocess.run(
+                [str(exe), "-mode", "console", "-conf_file", str(cfg_fast_pct), "-conf_str", f"nn_file_name={pt_fast_pct}:{base_det_conf}"],
+                input="\n".join(pct_cmds) + "\n", text=True, capture_output=True,
+                env=_gpu_env(), check=True, timeout=60,
+            )
+            po_e = [ln.lstrip("= ").strip() for ln in p_pct_e.stdout.splitlines() if ln.startswith("= ")]
+            po_c = [ln.lstrip("= ").strip() for ln in p_pct_c.stdout.splitlines() if ln.startswith("= ")]
+            po_bf = [ln.lstrip("= ").strip() for ln in p_pct_bf.stdout.splitlines() if ln.startswith("= ")]
+            assert po_e == po_c, f"entity_transformer_fast+pct_head CG+FP32 mismatch: {po_e} vs {po_c}"
+            assert len(po_bf) == len(po_e)
+            for idx in (1, 2, 6, 7, 11, 12):
+                assert math.isfinite(float(po_bf[idx])) and abs(float(po_bf[idx]) - float(po_e[idx])) < 0.05
+
+            # Batched -mode relabel parity on exact (slots=8), padded (slots=5 -> 8),
+            # cg_max_graphs=1 overflow fallback, cg_max_batch=4 cap fallback, and nn_entity_slice_mode=none!
+            rel_in = "".join(f"relabel_sgf {i} 1 0 {sgf}\n" for i, sgf in enumerate(sgf_lines)) + "quit\n"
+            for label, slots, extra_cg_env, extra_conf in (
+                ("exact_8", 8, {"MINIZERO_SP_PRECISION": "fp32"}, ""),
+                ("padded_5", 5, {"MINIZERO_SP_PRECISION": "fp32"}, ""),
+                ("max_graphs_1_overflow", 8, {"MINIZERO_SP_PRECISION": "fp32", "MINIZERO_CG_MAX_GRAPHS": "1"}, ""),
+                ("max_batch_4_cap", 8, {"MINIZERO_SP_PRECISION": "fp32", "MINIZERO_CG_MAX_BATCH": "4"}, ""),
+                ("slice_none", 8, {}, "nn_entity_slice_mode=none"),
+            ):
+                r_conf = f"nn_file_name={pt_m2_a}:{base_det_conf}:zero_num_parallel_games={slots}:zero_num_threads=2"
+                if extra_conf:
+                    r_conf += ":" + extra_conf
+                r_eager = subprocess.run(
+                    [str(exe), "-mode", "relabel", "-conf_file", str(cfg_m2_a), "-conf_str", r_conf],
+                    input=rel_in, text=True, capture_output=True,
+                    env=_gpu_env(MINIZERO_SP_PRECISION="fp32", MINIZERO_DISABLE_CUDA_GRAPHS="1"), check=True, timeout=60,
+                )
+                r_cg = subprocess.run(
+                    [str(exe), "-mode", "relabel", "-conf_file", str(cfg_m2_a), "-conf_str", r_conf],
+                    input=rel_in, text=True, capture_output=True,
+                    env=_gpu_env(**extra_cg_env), check=True, timeout=60,
+                )
+                map_e = _parse_relabel(r_eager.stdout)
+                map_c = _parse_relabel(r_cg.stdout)
+                assert len(map_e) >= 48 and set(map_e.keys()) == set(map_c.keys())
+                for k, (act_e, val_e, pol_e) in map_e.items():
+                    act_c, val_c, pol_c = map_c[k]
+                    assert act_e == act_c, f"{label} key={k}: act eager={act_e} vs cg={act_c}"
+                    assert abs(val_e - val_c) <= 2e-6, f"{label} key={k}: val eager={val_e} vs cg={val_c}"
+                    assert pol_e == pol_c, f"{label} key={k}: pol eager={pol_e} vs cg={pol_c}"
+
+            # 4. load_model reload parity (Model A -> Model B): console AND in-place -mode sp reload!
+            reload_cmds = [
+                "set_seed 500",
+                "eval_value B",
+                f"load_model {pt_m2_b}",
+                "set_seed 500",
+                "eval_value B",
+                "quit",
+            ]
+            rc_eager = subprocess.run(
+                [str(exe), "-mode", "console", "-conf_file", str(cfg_m2_a), "-conf_str", f"nn_file_name={pt_m2_a}:{base_det_conf}"],
+                input="\n".join(reload_cmds) + "\n", text=True, capture_output=True,
+                env=_gpu_env(MINIZERO_SP_PRECISION="fp32", MINIZERO_DISABLE_CUDA_GRAPHS="1"), check=True, timeout=60,
+            )
+            rc_cg = subprocess.run(
+                [str(exe), "-mode", "console", "-conf_file", str(cfg_m2_a), "-conf_str", f"nn_file_name={pt_m2_a}:{base_det_conf}"],
+                input="\n".join(reload_cmds) + "\n", text=True, capture_output=True,
+                env=_gpu_env(MINIZERO_SP_PRECISION="fp32"), check=True, timeout=60,
+            )
+            ro_e = [ln.lstrip("= ").strip() for ln in rc_eager.stdout.splitlines() if ln.startswith("= ")]
+            ro_c = [ln.lstrip("= ").strip() for ln in rc_cg.stdout.splitlines() if ln.startswith("= ")]
+            v_a_e, v_b_e = float(ro_e[1]), float(ro_e[4])
+            v_a_c, v_b_c = float(ro_c[1]), float(ro_c[4])
+            assert abs(v_a_e - v_b_e) > 0.1, f"Models A & B should differ clearly: {v_a_e} vs {v_b_e}"
+            assert abs(v_a_c - v_a_e) <= 1e-6 and abs(v_b_c - v_b_e) <= 1e-6, f"Reload mismatch: ({v_a_c},{v_b_c}) vs ({v_a_e},{v_b_e})"
+
+            # In-place ActorGroup (-mode sp) reload on the SAME AlphaZeroNetwork instance (both CG+FP32 and default CG+BF16)
+            sp_conf = (
+                f"nn_file_name={pt_m2_a}:program_quiet=true:program_auto_seed=false:program_seed=77:"
+                "zero_actor_ignored_command=:"
+                "zero_num_parallel_games=8:zero_num_threads=1:actor_num_simulation=4:"
+                "actor_use_playout_cap_randomization=false:actor_use_gumbel_noise=false:"
+                "actor_sampled_with_replacement=false:env_galcon_max_episode_steps=8"
+            )
+            sp_post_reload_v = {}
+            for mode_tag, extra in (
+                ("eager_fp32", {"MINIZERO_SP_PRECISION": "fp32", "MINIZERO_DISABLE_CUDA_GRAPHS": "1"}),
+                ("cg_fp32", {"MINIZERO_SP_PRECISION": "fp32"}),
+                ("cg_default", {}),
+            ):
+                proc = subprocess.Popen(
+                    [str(exe), "-mode", "sp", "-conf_file", str(cfg_m2_a), "-conf_str", sp_conf],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    text=True, env=_gpu_env(**extra),
+                )
+                try:
+                    assert proc.stdin and proc.stdout
+                    proc.stdin.write("start\n")
+                    proc.stdin.flush()
+                    g1 = []
+                    deadline = time.monotonic() + 30.0
+                    while len(g1) < 2:
+                        ln = _readline_timeout(proc.stdout, deadline)
+                        if not ln:
+                            break
+                        if ln.startswith("SelfPlay ") and "EV[m2_a.pt]" in ln:
+                            g1.append(ln.strip())
+                    proc.stdin.write(f"stop\nload_model {pt_m2_b}\nreset_actors\nstart\n")
+                    proc.stdin.flush()
+                    g2 = []
+                    deadline = time.monotonic() + 30.0
+                    while len(g2) < 2:
+                        ln = _readline_timeout(proc.stdout, deadline)
+                        if not ln:
+                            break
+                        if ln.startswith("SelfPlay ") and "EV[m2_b.pt]" in ln:
+                            g2.append(ln.strip())
+                    proc.stdin.write("quit\n")
+                    proc.stdin.flush()
+                    proc.wait(timeout=30)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                assert len(g1) == 2 and len(g2) == 2, f"{mode_tag} sp reload failed: {len(g1)}, {len(g2)}"
+                for g in g1 + g2:
+                    m_re = re.search(r"RE\[([^\]]+)\]", g)
+                    assert m_re and math.isfinite(float(m_re.group(1))), f"Non-finite RE in {mode_tag}: {g[:120]}"
+                v1 = [float(re.search(r"\]V\[([^\]]+)\]", g).group(1)) for g in g1]
+                v2 = [float(re.search(r"\]V\[([^\]]+)\]", g).group(1)) for g in g2]
+                assert all(x > 0.05 for x in v1), f"{mode_tag} pre-reload values expected >0.05, got {v1}"
+                assert all(x < -0.05 for x in v2), f"{mode_tag} post-reload values expected <-0.05 (stale weights?), got {v2}"
+                sp_post_reload_v[mode_tag] = (v1, v2)
+            assert all(x < -0.05 for x in sp_post_reload_v["cg_fp32"][1]) and all(x < -0.05 for x in sp_post_reload_v["cg_default"][1])
+
+            # 5. Direct C++ CG+BF16_pure (default) & CG+TF32 vs Eager FP32 sanity parity on -mode relabel
+            r_m4_conf = f"nn_file_name={pt_m4}:{base_det_conf}:zero_num_parallel_games=8:zero_num_threads=2"
+            r_m4_e = _parse_relabel(
+                subprocess.run(
+                    [str(exe), "-mode", "relabel", "-conf_file", str(cfg_m4), "-conf_str", r_m4_conf],
+                    input=rel_in, text=True, capture_output=True,
+                    env=_gpu_env(MINIZERO_SP_PRECISION="fp32", MINIZERO_DISABLE_CUDA_GRAPHS="1"), check=True, timeout=60,
+                ).stdout
+            )
+            r_m4_tf32 = _parse_relabel(
+                subprocess.run(
+                    [str(exe), "-mode", "relabel", "-conf_file", str(cfg_m4), "-conf_str", r_m4_conf],
+                    input=rel_in, text=True, capture_output=True,
+                    env=_gpu_env(MINIZERO_SP_PRECISION="tf32"), check=True, timeout=60,
+                ).stdout
+            )
+            r_m4_bf = _parse_relabel(
+                subprocess.run(
+                    [str(exe), "-mode", "relabel", "-conf_file", str(cfg_m4), "-conf_str", r_m4_conf],
+                    input=rel_in, text=True, capture_output=True,
+                    env=_gpu_env(), check=True, timeout=60,
+                ).stdout
+            )
+            assert len(r_m4_e) >= 48 and set(r_m4_e.keys()) == set(r_m4_tf32.keys()) == set(r_m4_bf.keys())
+            tf32_diffs = [abs(r_m4_e[k][1] - r_m4_tf32[k][1]) for k in r_m4_e]
+            bf_diffs = [abs(r_m4_e[k][1] - r_m4_bf[k][1]) for k in r_m4_e]
+            assert all(math.isfinite(r_m4_tf32[k][1]) and math.isfinite(r_m4_bf[k][1]) for k in r_m4_e)
+            assert float(np.mean(tf32_diffs)) < 0.005, f"TF32 val_mae too large: {np.mean(tf32_diffs):.5f}"
+            assert float(np.mean(bf_diffs)) < 0.02, f"BF16 val_mae too large: {np.mean(bf_diffs):.5f}"
+
+            # 6. Direct 64-state bf16_pure vs FP32 top-1 agreement in an isolated child subprocess
+            #    (keeps parent pytest free of WSL2 CUDA contexts, and skips BF16 cleanly on < sm_80 T4!)
+            assert mz_py.load_config_file(str(cfg_m4))
+            env_chk = mz_py.Environment()
+            feats = []
+            rng = np.random.RandomState(77)
+            for s in range(16):
+                env_chk.reset_seed(6000 + s)
+                feats.append(np.array(env_chk.features(0), dtype=np.float32))
+                for step in range(12):
+                    if env_chk.is_terminal():
+                        break
+                    pls = env_chk.get_planets()
+                    p1s = [i for i, p in enumerate(pls) if p["owner"] == 1 and p["ships"] >= 10]
+                    p2s = [i for i, p in enumerate(pls) if p["owner"] == 2 and p["ships"] >= 10]
+                    t1 = int(rng.randint(len(pls)))
+                    t2 = int(rng.randint(len(pls)))
+                    m1 = f"MS{t1}_50_{1 << p1s[0]:x}_0" if (p1s and p1s[0] != t1) else "PASS"
+                    m2 = "PASS" if step == 0 else (f"MS{t2}_50_{1 << p2s[0]:x}_0" if (p2s and p2s[0] != t2) else "PASS")
+                    env_chk.step_simultaneous([] if m1 == "PASS" else [m1], [] if m2 == "PASS" else [m2])
+                    if step in (0, 3, 8):
+                        feats.append(np.array(env_chk.features(0), dtype=np.float32))
+
+            feats_npy = tmp / "bf16_feats.npy"
+            np.save(str(feats_npy), np.stack(feats))
+            child_code = (
+                "import sys, numpy as np, torch\n"
+                "if torch.cuda.get_device_capability(0) < (8, 0):\n"
+                "    sys.exit(0)\n"
+                "x_gpu = torch.from_numpy(np.load(sys.argv[1])).to('cuda:0')\n"
+                "m_fp32 = torch.jit.load(sys.argv[2], map_location='cuda:0').eval()\n"
+                "m_bf16 = torch.jit.load(sys.argv[2], map_location='cuda:0').eval()\n"
+                "if hasattr(m_bf16, 'value_bin_centers'):\n"
+                "    vbc = m_bf16.value_bin_centers.to(torch.float32).clone()\n"
+                "    m_bf16.to(torch.bfloat16)\n"
+                "    m_bf16.value_bin_centers = vbc\n"
+                "else:\n"
+                "    m_bf16.to(torch.bfloat16)\n"
+                "with torch.inference_mode():\n"
+                "    o32 = m_fp32.forward_with_counts(x_gpu, 20, 16, 16)\n"
+                "    obf = m_bf16.forward_with_counts(x_gpu.to(torch.bfloat16), 20, 16, 16)\n"
+                "    obf0 = m_bf16.forward_with_counts(x_gpu[::4].to(torch.bfloat16), 20, 0, 0)\n"
+                "for d_out in (obf, obf0):\n"
+                "    for k in ('policy_logit', 'policy', 'value', 'ms_feat'):\n"
+                "        assert torch.isfinite(d_out[k]).all(), f'Non-finite {k} in bf16_pure'\n"
+                "top1 = (o32['policy_logit'].argmax(dim=1) == obf['policy_logit'].float().argmax(dim=1)).float().mean().item()\n"
+                "vmae = (o32['value'] - obf['value'].float()).abs().mean().item()\n"
+                "assert vmae < 0.01, f'Expected bf16_pure val_mae < 0.01, got {vmae:.5f}'\n"
+                "assert top1 >= 0.98, f'Expected >=98% bf16_pure top-1 agreement, got {top1*100:.2f}%'\n"
+            )
+            subprocess.run(
+                [sys.executable, "-c", child_code, str(feats_npy), str(pt_m4)],
+                text=True, capture_output=True, env=_gpu_env(), check=True, timeout=60,
+            )
+    finally:
+        # Restore default grid config so no global C++ mz_py state leaks into subsequent tests
+        mz_py.load_config_file(str(MINIZERO_ROOT / "cfg" / "galcon_gaz.cfg"))
+        mz_py.load_config_string(
+            "env_galcon_obs_mode=grid:env_galcon_enable_fleet_redirection=false:"
+            "env_galcon_num_send_pcts=1:nn_pct_head_hidden_dim=64"
+        )
+
+
+def test_train_release_idle_cuda_cache_clears_grads_and_invokes_empty_cache(monkeypatch):
+    """Verify train._release_idle_cuda_cache clears grads with set_to_none=True and calls empty_cache on CUDA."""
+    import minizero.learner.train as mz_train
+
+    lin = torch.nn.Linear(4, 2)
+    opt = torch.optim.SGD(lin.parameters(), lr=0.1)
+    lin(torch.ones(2, 4)).sum().backward()
+    assert all(p.grad is not None for p in lin.parameters())
+
+    calls = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda dev=None: calls.append(("sync", dev)))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append(("empty_cache", None)))
+
+    class _DummyModel:
+        def __init__(self, device):
+            self.optimizer = opt
+            self.device = torch.device(device)
+
+    # CPU model clears grads without touching CUDA APIs
+    mz_train._release_idle_cuda_cache(_DummyModel("cpu"))
+    assert all(p.grad is None for p in lin.parameters())
+    assert calls == []
+
+    # CUDA model clears grads, syncs before empty_cache (plus _GpuProcessLock exit sync)
+    lin(torch.ones(2, 4)).sum().backward()
+    assert all(p.grad is not None for p in lin.parameters())
+    mz_train._release_idle_cuda_cache(_DummyModel("cuda:0"))
+    assert all(p.grad is None for p in lin.parameters())
+    names = [c[0] for c in calls]
+    assert names[0] == "sync" and names.count("empty_cache") == 1 and names.index("sync") < names.index("empty_cache")
 

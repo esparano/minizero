@@ -2,11 +2,16 @@
 #include "g3_modes.hpp"
 #include "random.h"
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cctype>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iomanip>
+#include <iostream>
 #include <limits>
 #include <random>
 #include <sstream>
@@ -373,6 +378,55 @@ int computeValidatedGridCells(double grid_max, double grid_square_size, const ch
     return static_cast<int>(cells_rounded);
 }
 
+struct GalconEnvCompactHeader {
+    uint32_t magic;
+    int32_t step_count;
+    int32_t next_fleet_id;
+    int32_t winner;
+    float terminal_score;
+    uint8_t turn;
+    uint8_t done;
+    uint16_t reserved;
+};
+static_assert(sizeof(GalconEnvCompactHeader) == 24, "GalconEnvCompactHeader must be 24 bytes");
+constexpr uint32_t kGalconEnvCompactMagic = 0x47454E56u; // "GENV"
+
+struct SimStateCacheProfileCounters {
+    std::atomic<uint64_t> sim_step_calls{0};
+    std::atomic<uint64_t> sim_step_ns{0};
+    std::atomic<uint64_t> cache_hits{0};
+    std::atomic<uint64_t> cache_misses{0};
+    std::atomic<uint64_t> cache_saves{0};
+    std::atomic<uint64_t> cache_save_ns{0};
+    std::atomic<uint64_t> cache_restore_ns{0};
+    std::atomic<uint64_t> cache_saved_bytes{0};
+    std::atomic<uint64_t> replay_plies{0};
+    std::atomic<uint64_t> skipped_plies{0};
+    std::atomic<uint64_t> peak_arena_bytes{0};
+    std::atomic<bool> dumped{false};
+};
+
+SimStateCacheProfileCounters& getSimStateCacheProfile()
+{
+    static SimStateCacheProfileCounters counters;
+    return counters;
+}
+
+inline void stepSimOneTickProfiled(SimState* st)
+{
+    if (__builtin_expect(GalconEnv::isSimStateCacheProfileEnabled(), 0)) {
+        const auto t0 = std::chrono::steady_clock::now();
+        sim_step_ticks(st, 1);
+        const uint64_t dt_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+        auto& c = getSimStateCacheProfile();
+        c.sim_step_calls.fetch_add(1, std::memory_order_relaxed);
+        c.sim_step_ns.fetch_add(dt_ns, std::memory_order_relaxed);
+        return;
+    }
+    sim_step_ticks(st, 1);
+}
+
 } // namespace
 
 GalconAction GalconAction::makeMultiselect(Player player, int16_t target_idx, int8_t pct_idx, uint64_t planet_mask, uint64_t fleet_mask)
@@ -716,6 +770,7 @@ void GalconEnv::initConfig()
     if (map_generator_.empty()) { map_generator_ = "auto"; }
     mode_clock_ = static_cast<double>(std::max(0.0f, config::env_galcon_mode_clock));
     use_mode_timer_ = config::env_galcon_use_mode_timer;
+    mcts_fast_spawn_ = config::env_galcon_mcts_fast_spawn;
     enable_fleet_redirection_ = config::env_galcon_enable_fleet_redirection;
     enable_multiselect_ = is_entity_mode_ && config::env_galcon_enable_multiselect;
     multiselect_allow_joint_ = config::env_galcon_multiselect_allow_joint;
@@ -811,6 +866,8 @@ void GalconEnv::initConfig()
         const int landing_channels = static_cast<int>(bucket_lowers_.size()) * 4;
         obs_channels_ = 8 + fleet_channels + landing_channels;
     }
+    static std::atomic<uint64_t> g_next_config_generation{1};
+    config_generation_ = g_next_config_generation.fetch_add(1, std::memory_order_relaxed);
 }
 
 GalconEnv::GalconEnv()
@@ -859,6 +916,7 @@ GalconEnv::GalconEnv(const GalconEnv& other)
       timeout_reward_(other.timeout_reward_),
       timeout_is_draw_(other.timeout_is_draw_),
       is_g3_rules_(other.is_g3_rules_),
+      mcts_fast_spawn_(other.mcts_fast_spawn_),
       game_mode_pool_(other.game_mode_pool_),
       active_game_mode_(other.active_game_mode_),
       map_generator_(other.map_generator_),
@@ -895,10 +953,8 @@ GalconEnv::GalconEnv(const GalconEnv& other)
       max_expected_eta_(other.max_expected_eta_),
       bucket_lowers_(other.bucket_lowers_),
       bucket_uppers_(other.bucket_uppers_),
-      cached_raw_dist_(other.cached_raw_dist_),
-      cached_obs_dist_(other.cached_obs_dist_),
-      cached_dist_np_(other.cached_dist_np_),
       cached_calib_geom_(other.cached_calib_geom_),
+      config_generation_(other.config_generation_),
       sim_state_(other.sim_state_ ? sim_clone(other.sim_state_) : nullptr),
       map_seed_(other.map_seed_),
       episode_half_x_(other.episode_half_x_),
@@ -920,8 +976,340 @@ GalconEnv::GalconEnv(const GalconEnv& other)
       pending_dst_cell_(other.pending_dst_cell_),
       pending_exact_ratio_(other.pending_exact_ratio_),
       pair_legal_mask_(other.pair_legal_mask_),
-      cell_min_legal_pct_(other.cell_min_legal_pct_)
+      cell_min_legal_pct_(other.cell_min_legal_pct_),
+      legal_mask_dirty_(other.legal_mask_dirty_)
 {
+}
+
+GalconEnv::GalconEnv(const GalconEnv& other, bool /*for_search*/, bool copy_legal_mask)
+    : BaseEnv<GalconAction>(),
+      is_entity_mode_(other.is_entity_mode_),
+      max_planets_(other.max_planets_),
+      max_fleets_per_side_(other.max_fleets_per_side_),
+      entity_tokens_(other.entity_tokens_),
+      num_planets_(other.num_planets_),
+      min_planets_(other.min_planets_),
+      max_planets_gen_(other.max_planets_gen_),
+      min_density_(other.min_density_),
+      max_density_(other.max_density_),
+      min_aspect_ratio_(other.min_aspect_ratio_),
+      max_aspect_ratio_(other.max_aspect_ratio_),
+      dynamic_horizon_(other.dynamic_horizon_),
+      dynamic_gamma_(other.dynamic_gamma_),
+      max_episode_steps_(other.max_episode_steps_),
+      physics_substeps_(other.physics_substeps_),
+      fleet_top_k_(other.fleet_top_k_),
+      landing_bucket_mode_(other.landing_bucket_mode_),
+      feature_version_(other.feature_version_),
+      timeout_margin_base_(other.timeout_margin_base_),
+      timeout_reward_(other.timeout_reward_),
+      timeout_is_draw_(other.timeout_is_draw_),
+      is_g3_rules_(other.is_g3_rules_),
+      mcts_fast_spawn_(other.mcts_fast_spawn_),
+      active_game_mode_(other.active_game_mode_),
+      mode_clock_(other.mode_clock_),
+      use_mode_timer_(other.use_mode_timer_),
+      enable_fleet_redirection_(other.enable_fleet_redirection_),
+      enable_multiselect_(other.enable_multiselect_),
+      multiselect_allow_joint_(other.multiselect_allow_joint_),
+      simultaneous_moves_(other.simultaneous_moves_),
+      num_send_pcts_(other.num_send_pcts_),
+      grid_width_(other.grid_width_),
+      grid_height_(other.grid_height_),
+      grid_cells_(other.grid_cells_),
+      pair_action_count_(other.pair_action_count_),
+      redir_action_count_(other.redir_action_count_),
+      pair_policy_size_(other.pair_policy_size_),
+      total_num_actions_(other.total_num_actions_),
+      obs_channels_(other.obs_channels_),
+      grid_square_size_(other.grid_square_size_),
+      grid_max_x_(other.grid_max_x_),
+      grid_max_y_(other.grid_max_y_),
+      tick_seconds_(other.tick_seconds_),
+      fleet_speed_(other.fleet_speed_),
+      send_ratio_(other.send_ratio_),
+      min_send_ships_(other.min_send_ships_),
+      home_distance_fraction_(other.home_distance_fraction_),
+      neutral_min_cost_(other.neutral_min_cost_),
+      neutral_max_cost_(other.neutral_max_cost_),
+      neutral_min_production_(other.neutral_min_production_),
+      neutral_max_production_(other.neutral_max_production_),
+      max_expected_ships_(other.max_expected_ships_),
+      max_expected_production_(other.max_expected_production_),
+      max_fleet_radius_(other.max_fleet_radius_),
+      max_expected_eta_(other.max_expected_eta_),
+      bucket_lowers_(other.bucket_lowers_),
+      bucket_uppers_(other.bucket_uppers_),
+      cached_calib_geom_(other.cached_calib_geom_),
+      config_generation_(other.config_generation_),
+      sim_state_(other.sim_state_ ? sim_clone(other.sim_state_) : nullptr),
+      map_seed_(other.map_seed_),
+      episode_half_x_(other.episode_half_x_),
+      episode_half_y_(other.episode_half_y_),
+      episode_max_steps_(other.episode_max_steps_),
+      episode_gamma_(other.episode_gamma_),
+      step_count_(other.step_count_),
+      next_fleet_id_(other.next_fleet_id_),
+      done_(other.done_),
+      winner_(other.winner_),
+      terminal_score_(other.terminal_score_),
+      ignore_timeout_(other.ignore_timeout_),
+      has_pending_action_(other.has_pending_action_),
+      pending_player_(other.pending_player_),
+      pending_action_id_(other.pending_action_id_),
+      pending_action_(other.pending_action_),
+      pending_has_exact_ratio_(other.pending_has_exact_ratio_),
+      pending_src_cell_(other.pending_src_cell_),
+      pending_dst_cell_(other.pending_dst_cell_),
+      pending_exact_ratio_(other.pending_exact_ratio_),
+      legal_mask_dirty_(copy_legal_mask ? other.legal_mask_dirty_ : true)
+{
+    turn_ = other.turn_;
+    if (mcts_fast_spawn_ && sim_state_) {
+        sim_set_use_g3_fleet_spawn(sim_state_, 0);
+    }
+    if (copy_legal_mask) {
+        pair_legal_mask_ = other.pair_legal_mask_;
+        cell_min_legal_pct_ = other.cell_min_legal_pct_;
+    }
+}
+
+GalconEnv GalconEnv::cloneForSearch(const GalconEnv& other, bool copy_legal_mask)
+{
+    return GalconEnv(other, /*for_search=*/true, copy_legal_mask);
+}
+
+void GalconEnv::copyForSearchFrom(const GalconEnv& other, bool copy_legal_mask)
+{
+    if (this == &other) { return; }
+    turn_ = other.turn_;
+    if (!actions_.empty()) { actions_.clear(); }
+    if (!observations_.empty()) { observations_.clear(); }
+    if (config_generation_ != other.config_generation_) {
+        is_entity_mode_ = other.is_entity_mode_;
+        max_planets_ = other.max_planets_;
+        max_fleets_per_side_ = other.max_fleets_per_side_;
+        entity_tokens_ = other.entity_tokens_;
+        num_planets_ = other.num_planets_;
+        min_planets_ = other.min_planets_;
+        max_planets_gen_ = other.max_planets_gen_;
+        min_density_ = other.min_density_;
+        max_density_ = other.max_density_;
+        min_aspect_ratio_ = other.min_aspect_ratio_;
+        max_aspect_ratio_ = other.max_aspect_ratio_;
+        dynamic_horizon_ = other.dynamic_horizon_;
+        dynamic_gamma_ = other.dynamic_gamma_;
+        max_episode_steps_ = other.max_episode_steps_;
+        physics_substeps_ = other.physics_substeps_;
+        fleet_top_k_ = other.fleet_top_k_;
+        landing_bucket_mode_ = other.landing_bucket_mode_;
+        feature_version_ = other.feature_version_;
+        timeout_margin_base_ = other.timeout_margin_base_;
+        timeout_reward_ = other.timeout_reward_;
+        timeout_is_draw_ = other.timeout_is_draw_;
+        is_g3_rules_ = other.is_g3_rules_;
+        mcts_fast_spawn_ = other.mcts_fast_spawn_;
+        mode_clock_ = other.mode_clock_;
+        use_mode_timer_ = other.use_mode_timer_;
+        enable_fleet_redirection_ = other.enable_fleet_redirection_;
+        enable_multiselect_ = other.enable_multiselect_;
+        multiselect_allow_joint_ = other.multiselect_allow_joint_;
+        simultaneous_moves_ = other.simultaneous_moves_;
+        num_send_pcts_ = other.num_send_pcts_;
+        grid_width_ = other.grid_width_;
+        grid_height_ = other.grid_height_;
+        grid_cells_ = other.grid_cells_;
+        pair_action_count_ = other.pair_action_count_;
+        redir_action_count_ = other.redir_action_count_;
+        pair_policy_size_ = other.pair_policy_size_;
+        total_num_actions_ = other.total_num_actions_;
+        obs_channels_ = other.obs_channels_;
+        grid_square_size_ = other.grid_square_size_;
+        grid_max_x_ = other.grid_max_x_;
+        grid_max_y_ = other.grid_max_y_;
+        tick_seconds_ = other.tick_seconds_;
+        fleet_speed_ = other.fleet_speed_;
+        send_ratio_ = other.send_ratio_;
+        min_send_ships_ = other.min_send_ships_;
+        home_distance_fraction_ = other.home_distance_fraction_;
+        neutral_min_cost_ = other.neutral_min_cost_;
+        neutral_max_cost_ = other.neutral_max_cost_;
+        neutral_min_production_ = other.neutral_min_production_;
+        neutral_max_production_ = other.neutral_max_production_;
+        max_expected_ships_ = other.max_expected_ships_;
+        max_expected_production_ = other.max_expected_production_;
+        max_fleet_radius_ = other.max_fleet_radius_;
+        max_expected_eta_ = other.max_expected_eta_;
+        bucket_lowers_ = other.bucket_lowers_;
+        bucket_uppers_ = other.bucket_uppers_;
+        config_generation_ = other.config_generation_;
+    }
+    active_game_mode_ = other.active_game_mode_;
+    if (cached_calib_geom_.get() != other.cached_calib_geom_.get()) {
+        cached_calib_geom_ = other.cached_calib_geom_;
+    }
+    if (other.sim_state_) {
+        if (sim_state_) {
+            sim_copy_into(other.sim_state_, sim_state_);
+        } else {
+            sim_state_ = sim_clone(other.sim_state_);
+        }
+        if (mcts_fast_spawn_) {
+            sim_set_use_g3_fleet_spawn(sim_state_, 0);
+        }
+    } else if (sim_state_) {
+        sim_destroy(sim_state_);
+        sim_state_ = nullptr;
+    }
+    map_seed_ = other.map_seed_;
+    episode_half_x_ = other.episode_half_x_;
+    episode_half_y_ = other.episode_half_y_;
+    episode_max_steps_ = other.episode_max_steps_;
+    episode_gamma_ = other.episode_gamma_;
+    step_count_ = other.step_count_;
+    next_fleet_id_ = other.next_fleet_id_;
+    done_ = other.done_;
+    winner_ = other.winner_;
+    terminal_score_ = other.terminal_score_;
+    ignore_timeout_ = other.ignore_timeout_;
+    has_pending_action_ = other.has_pending_action_;
+    pending_player_ = other.pending_player_;
+    pending_action_id_ = other.pending_action_id_;
+    pending_action_ = other.pending_action_;
+    pending_has_exact_ratio_ = other.pending_has_exact_ratio_;
+    pending_src_cell_ = other.pending_src_cell_;
+    pending_dst_cell_ = other.pending_dst_cell_;
+    pending_exact_ratio_ = other.pending_exact_ratio_;
+    if (copy_legal_mask) {
+        pair_legal_mask_ = other.pair_legal_mask_;
+        cell_min_legal_pct_ = other.cell_min_legal_pct_;
+        legal_mask_dirty_ = other.legal_mask_dirty_;
+    } else {
+        legal_mask_dirty_ = true;
+    }
+}
+
+bool GalconEnv::isSimStateCacheProfileEnabled()
+{
+    static const bool enabled = []() {
+        const char* v = std::getenv("MINIZERO_PROFILE_SIMSTATE_CACHE");
+        const bool on = (v != nullptr && v[0] != '\0' && v[0] != '0');
+        if (on) { std::atexit(&GalconEnv::dumpSimStateCacheProfile); }
+        return on;
+    }();
+    return enabled;
+}
+
+void GalconEnv::recordSimStateCacheLookup(bool hit, uint64_t restore_ns, uint64_t replay_plies, uint64_t skipped_plies)
+{
+    auto& c = getSimStateCacheProfile();
+    if (hit) {
+        c.cache_hits.fetch_add(1, std::memory_order_relaxed);
+        c.cache_restore_ns.fetch_add(restore_ns, std::memory_order_relaxed);
+    } else {
+        c.cache_misses.fetch_add(1, std::memory_order_relaxed);
+    }
+    c.replay_plies.fetch_add(replay_plies, std::memory_order_relaxed);
+    c.skipped_plies.fetch_add(skipped_plies, std::memory_order_relaxed);
+}
+
+void GalconEnv::recordSimStateCacheSave(uint64_t save_ns, uint64_t bytes, uint64_t arena_bytes)
+{
+    auto& c = getSimStateCacheProfile();
+    c.cache_saves.fetch_add(1, std::memory_order_relaxed);
+    c.cache_save_ns.fetch_add(save_ns, std::memory_order_relaxed);
+    c.cache_saved_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    uint64_t cur = c.peak_arena_bytes.load(std::memory_order_relaxed);
+    while (arena_bytes > cur && !c.peak_arena_bytes.compare_exchange_weak(cur, arena_bytes, std::memory_order_relaxed)) {}
+}
+
+void GalconEnv::dumpSimStateCacheProfile()
+{
+    auto& c = getSimStateCacheProfile();
+    if (c.dumped.exchange(true, std::memory_order_relaxed)) { return; }
+    const uint64_t steps = c.sim_step_calls.load(std::memory_order_relaxed);
+    const double step_ms = static_cast<double>(c.sim_step_ns.load(std::memory_order_relaxed)) * 1e-6;
+    const uint64_t hits = c.cache_hits.load(std::memory_order_relaxed);
+    const uint64_t misses = c.cache_misses.load(std::memory_order_relaxed);
+    const uint64_t saves = c.cache_saves.load(std::memory_order_relaxed);
+    const double save_ms = static_cast<double>(c.cache_save_ns.load(std::memory_order_relaxed)) * 1e-6;
+    const double restore_ms = static_cast<double>(c.cache_restore_ns.load(std::memory_order_relaxed)) * 1e-6;
+    const uint64_t saved_bytes = c.cache_saved_bytes.load(std::memory_order_relaxed);
+    const uint64_t rep_plies = c.replay_plies.load(std::memory_order_relaxed);
+    const uint64_t skip_plies = c.skipped_plies.load(std::memory_order_relaxed);
+    const uint64_t peak_arena = c.peak_arena_bytes.load(std::memory_order_relaxed);
+    const double avg_bytes = (saves > 0) ? (static_cast<double>(saved_bytes) / static_cast<double>(saves)) : 0.0;
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "[SIMSTATE_CACHE_PROFILE] sim_step_calls=" << steps
+        << " sim_step_ms=" << step_ms
+        << " cache_hits=" << hits
+        << " cache_misses=" << misses
+        << " cache_saves=" << saves
+        << " avg_snap_bytes=" << std::setprecision(1) << avg_bytes
+        << " peak_actor_arena_bytes=" << peak_arena
+        << " save_ms=" << std::setprecision(2) << save_ms
+        << " restore_ms=" << restore_ms
+        << " replay_plies=" << rep_plies
+        << " skipped_plies=" << skip_plies << "\n";
+    std::fputs(oss.str().c_str(), stderr);
+    std::fflush(stderr);
+}
+
+size_t GalconEnv::compactSearchStateSize() const
+{
+    if (!sim_state_ || has_pending_action_) { return 0; }
+    const int32_t sim_sz = sim_compact_size(sim_state_);
+    if (sim_sz <= 0) { return 0; }
+    return sizeof(GalconEnvCompactHeader) + static_cast<size_t>(sim_sz);
+}
+
+size_t GalconEnv::saveCompactSearchState(uint8_t* dst, size_t cap) const
+{
+    assert(sim_state_ != nullptr);
+    assert(!has_pending_action_);
+    if (!sim_state_ || has_pending_action_ || !dst || cap < sizeof(GalconEnvCompactHeader)) { return 0; }
+    GalconEnvCompactHeader hdr;
+    hdr.magic = kGalconEnvCompactMagic;
+    hdr.step_count = static_cast<int32_t>(step_count_);
+    hdr.next_fleet_id = next_fleet_id_;
+    hdr.winner = static_cast<int32_t>(winner_);
+    hdr.terminal_score = terminal_score_;
+    hdr.turn = static_cast<uint8_t>(turn_);
+    hdr.done = done_ ? 1u : 0u;
+    hdr.reserved = 0u;
+    std::memcpy(dst, &hdr, sizeof(hdr));
+    const size_t rem_cap = cap - sizeof(hdr);
+    const int32_t sim_cap = static_cast<int32_t>(std::min<size_t>(rem_cap, static_cast<size_t>(std::numeric_limits<int32_t>::max())));
+    const int32_t sim_written = sim_save_compact(sim_state_, dst + sizeof(hdr), sim_cap);
+    if (sim_written <= 0) { return 0; }
+    return sizeof(hdr) + static_cast<size_t>(sim_written);
+}
+
+bool GalconEnv::restoreCompactSearchState(const uint8_t* src, size_t len)
+{
+    assert(sim_state_ != nullptr);
+    if (!sim_state_ || !src || len <= sizeof(GalconEnvCompactHeader)) { return false; }
+    GalconEnvCompactHeader hdr;
+    std::memcpy(&hdr, src, sizeof(hdr));
+    if (hdr.magic != kGalconEnvCompactMagic) { return false; }
+    if (hdr.step_count < 0 || hdr.done > 1u) { return false; }
+    if (hdr.turn != static_cast<uint8_t>(Player::kPlayer1) && hdr.turn != static_cast<uint8_t>(Player::kPlayer2)) { return false; }
+    if (hdr.winner < static_cast<int32_t>(Player::kPlayerNone) || hdr.winner > static_cast<int32_t>(Player::kPlayer2)) { return false; }
+    const size_t rem_len = len - sizeof(hdr);
+    if (rem_len > static_cast<size_t>(std::numeric_limits<int32_t>::max())) { return false; }
+    const int32_t sim_len = static_cast<int32_t>(rem_len);
+    const int32_t sim_read = sim_load_compact(sim_state_, src + sizeof(hdr), sim_len);
+    if (sim_read != sim_len) { return false; }
+    step_count_ = static_cast<int>(hdr.step_count);
+    next_fleet_id_ = hdr.next_fleet_id;
+    winner_ = static_cast<Player>(hdr.winner);
+    terminal_score_ = hdr.terminal_score;
+    turn_ = static_cast<Player>(hdr.turn);
+    done_ = (hdr.done != 0u);
+    clearPendingAction();
+    legal_mask_dirty_ = true;
+    return true;
 }
 
 GalconEnv& GalconEnv::operator=(const GalconEnv& other)
@@ -950,6 +1338,7 @@ GalconEnv& GalconEnv::operator=(const GalconEnv& other)
     timeout_reward_ = other.timeout_reward_;
     timeout_is_draw_ = other.timeout_is_draw_;
     is_g3_rules_ = other.is_g3_rules_;
+    mcts_fast_spawn_ = other.mcts_fast_spawn_;
     game_mode_pool_ = other.game_mode_pool_;
     active_game_mode_ = other.active_game_mode_;
     map_generator_ = other.map_generator_;
@@ -986,10 +1375,8 @@ GalconEnv& GalconEnv::operator=(const GalconEnv& other)
     max_expected_eta_ = other.max_expected_eta_;
     bucket_lowers_ = other.bucket_lowers_;
     bucket_uppers_ = other.bucket_uppers_;
-    cached_raw_dist_ = other.cached_raw_dist_;
-    cached_obs_dist_ = other.cached_obs_dist_;
-    cached_dist_np_ = other.cached_dist_np_;
     cached_calib_geom_ = other.cached_calib_geom_;
+    config_generation_ = other.config_generation_;
     if (other.sim_state_) {
         if (sim_state_) {
             sim_copy_into(other.sim_state_, sim_state_);
@@ -1021,6 +1408,7 @@ GalconEnv& GalconEnv::operator=(const GalconEnv& other)
     pending_exact_ratio_ = other.pending_exact_ratio_;
     pair_legal_mask_ = other.pair_legal_mask_;
     cell_min_legal_pct_ = other.cell_min_legal_pct_;
+    legal_mask_dirty_ = other.legal_mask_dirty_;
     return *this;
 }
 
@@ -1048,6 +1436,7 @@ GalconEnv::GalconEnv(GalconEnv&& other) noexcept
       timeout_reward_(other.timeout_reward_),
       timeout_is_draw_(other.timeout_is_draw_),
       is_g3_rules_(other.is_g3_rules_),
+      mcts_fast_spawn_(other.mcts_fast_spawn_),
       game_mode_pool_(std::move(other.game_mode_pool_)),
       active_game_mode_(other.active_game_mode_),
       map_generator_(std::move(other.map_generator_)),
@@ -1084,10 +1473,8 @@ GalconEnv::GalconEnv(GalconEnv&& other) noexcept
       max_expected_eta_(other.max_expected_eta_),
       bucket_lowers_(std::move(other.bucket_lowers_)),
       bucket_uppers_(std::move(other.bucket_uppers_)),
-      cached_raw_dist_(std::move(other.cached_raw_dist_)),
-      cached_obs_dist_(std::move(other.cached_obs_dist_)),
-      cached_dist_np_(other.cached_dist_np_),
       cached_calib_geom_(std::move(other.cached_calib_geom_)),
+      config_generation_(other.config_generation_),
       sim_state_(other.sim_state_),
       map_seed_(other.map_seed_),
       episode_half_x_(other.episode_half_x_),
@@ -1109,7 +1496,8 @@ GalconEnv::GalconEnv(GalconEnv&& other) noexcept
       pending_dst_cell_(other.pending_dst_cell_),
       pending_exact_ratio_(other.pending_exact_ratio_),
       pair_legal_mask_(std::move(other.pair_legal_mask_)),
-      cell_min_legal_pct_(std::move(other.cell_min_legal_pct_))
+      cell_min_legal_pct_(std::move(other.cell_min_legal_pct_)),
+      legal_mask_dirty_(other.legal_mask_dirty_)
 {
     other.sim_state_ = nullptr;
 }
@@ -1141,6 +1529,7 @@ GalconEnv& GalconEnv::operator=(GalconEnv&& other) noexcept
     timeout_reward_ = other.timeout_reward_;
     timeout_is_draw_ = other.timeout_is_draw_;
     is_g3_rules_ = other.is_g3_rules_;
+    mcts_fast_spawn_ = other.mcts_fast_spawn_;
     game_mode_pool_ = std::move(other.game_mode_pool_);
     active_game_mode_ = other.active_game_mode_;
     map_generator_ = std::move(other.map_generator_);
@@ -1177,10 +1566,8 @@ GalconEnv& GalconEnv::operator=(GalconEnv&& other) noexcept
     max_expected_eta_ = other.max_expected_eta_;
     bucket_lowers_ = std::move(other.bucket_lowers_);
     bucket_uppers_ = std::move(other.bucket_uppers_);
-    cached_raw_dist_ = std::move(other.cached_raw_dist_);
-    cached_obs_dist_ = std::move(other.cached_obs_dist_);
-    cached_dist_np_ = other.cached_dist_np_;
     cached_calib_geom_ = std::move(other.cached_calib_geom_);
+    config_generation_ = other.config_generation_;
     sim_state_ = other.sim_state_;
     other.sim_state_ = nullptr;
     map_seed_ = other.map_seed_;
@@ -1204,6 +1591,7 @@ GalconEnv& GalconEnv::operator=(GalconEnv&& other) noexcept
     pending_exact_ratio_ = other.pending_exact_ratio_;
     pair_legal_mask_ = std::move(other.pair_legal_mask_);
     cell_min_legal_pct_ = std::move(other.cell_min_legal_pct_);
+    legal_mask_dirty_ = other.legal_mask_dirty_;
     return *this;
 }
 
@@ -1617,11 +2005,9 @@ void GalconEnv::resetWithPlanets(const std::vector<GalconPlanetInit>& planets, u
     map_seed_ = map_seed;
     // Cache static planet-to-planet surface distances and calibrated directed obstacle corridors once per map.
     // Stored behind a shared_ptr<const MapCalibGeom> so MCTS GalconEnv clones do zero geometry copies.
-    cached_dist_np_ = np;
-    cached_raw_dist_.assign(static_cast<size_t>(np) * static_cast<size_t>(np), 0.0f);
-    cached_obs_dist_.assign(static_cast<size_t>(np) * static_cast<size_t>(np), 0.0f);
     auto cgeom = std::make_shared<MapCalibGeom>();
     cgeom->np = np;
+    cgeom->raw_dist_v2.assign(static_cast<size_t>(np) * static_cast<size_t>(np), 0.0f);
     cgeom->raw_d.assign(static_cast<size_t>(np) * static_cast<size_t>(np), 0.0f);
     cgeom->d_nom.assign(static_cast<size_t>(np) * static_cast<size_t>(np), 0.0f);
     cgeom->d_small.assign(static_cast<size_t>(np) * static_cast<size_t>(np), 0.0f);
@@ -1639,10 +2025,9 @@ void GalconEnv::resetWithPlanets(const std::vector<GalconPlanetInit>& planets, u
             const size_t idx_ij = static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(j);
             const float raw_d_v2 = static_cast<float>(std::max(0.0, cc - p_radius[i] - p_radius[j]));
             const float raw_d_calib = static_cast<float>(std::max(0.0, cc - p_radius[i] - p_radius[j] - 2.0 * kShipRadius));
-            cached_raw_dist_[idx_ij] = raw_d_v2;
+            cgeom->raw_dist_v2[idx_ij] = raw_d_v2;
             cgeom->raw_d[idx_ij] = raw_d_calib;
 
-            double old_extra = 0.0;
             auto& olist = cgeom->obs_lists[idx_ij];
             if (cc > 1e-3) {
                 const double inv_cc = 1.0 / cc;
@@ -1654,10 +2039,6 @@ void GalconEnv::resetWithPlanets(const std::vector<GalconPlanetInit>& planets, u
                     const double wy = p_y[k] - p_y[i];
                     const double proj = (wx * dx + wy * dy) * inv_cc;
                     const double perp = std::abs(wx * dy - wy * dx) * inv_cc;
-                    if (proj > 0.0 && proj < cc) {
-                        const double clearance = p_radius[k] + 10.0;
-                        if (perp < clearance) { old_extra += 0.6 * (clearance - perp); }
-                    }
                     if (proj > min_proj && proj < max_proj) {
                         const float r_phys = static_cast<float>(p_radius[k] + kShipRadius);
                         if (perp < r_phys + kFaMaxCorridorPad) {
@@ -1667,7 +2048,6 @@ void GalconEnv::resetWithPlanets(const std::vector<GalconPlanetInit>& planets, u
                     }
                 }
             }
-            cached_obs_dist_[idx_ij] = raw_d_v2 + static_cast<float>(old_extra);
 
             const float asym_detour = is_g3_rules_ ? (0.45f * kFaAsymDetour) : kFaAsymDetour;
             const float small_peak = is_g3_rules_ ? (0.25f * kFaSmallPeak) : kFaSmallPeak;
@@ -1729,6 +2109,13 @@ void GalconEnv::setTurn(Player p)
     if (sim_state_) { updateLegalMask(); }
 }
 
+void GalconEnv::setTurnNoMask(Player p)
+{
+    assert(!has_pending_action_ || p == turn_);
+    turn_ = p;
+    legal_mask_dirty_ = true;
+}
+
 int32_t GalconEnv::worldToCell(double x, double y) const
 {
     int32_t gx = static_cast<int32_t>(std::floor((x + grid_max_x_) / grid_square_size_));
@@ -1775,7 +2162,7 @@ void GalconEnv::applyEntitySendWithRatio(int32_t src_idx, int32_t dst_idx, int32
     if (rc == 0) { ++next_fleet_id_; }
 }
 
-void GalconEnv::collectSortedFleets(int32_t cur_player, std::vector<FleetSnapshot>& out_friendly, std::vector<FleetSnapshot>& out_enemy) const
+void GalconEnv::collectSortedFleets(int32_t cur_player, std::vector<FleetSnapshot>& out_friendly, std::vector<FleetSnapshot>& out_enemy, bool need_enemy) const
 {
     out_friendly.clear();
     out_enemy.clear();
@@ -1784,17 +2171,61 @@ void GalconEnv::collectSortedFleets(int32_t cur_player, std::vector<FleetSnapsho
     sim_get_state_view(sim_state_, &view);
     if (view.n_fleets <= 0) { return; }
 
-    std::vector<int32_t> fl_id(view.n_fleets), fl_owner(view.n_fleets), fl_src(view.n_fleets),
-        fl_tgt(view.n_fleets), fl_us(view.n_fleets), fl_uc(view.n_fleets);
-    std::vector<double> fl_ships(view.n_fleets), fl_cx(view.n_fleets), fl_cy(view.n_fleets), fl_rad(view.n_fleets), fl_reg(view.n_fleets, 0.0);
-    sim_read_fleets(sim_state_, fl_id.data(), fl_owner.data(), fl_src.data(), fl_tgt.data(),
-                    fl_us.data(), fl_uc.data(), fl_ships.data(), fl_cx.data(), fl_cy.data(), fl_rad.data());
-    sim_get_fleet_regions(sim_state_, fl_reg.data(), view.n_fleets);
+    constexpr int32_t kMaxStackFleets = 512;
+    int32_t st_id[kMaxStackFleets], st_owner[kMaxStackFleets], st_src[kMaxStackFleets],
+        st_tgt[kMaxStackFleets], st_us[kMaxStackFleets], st_uc[kMaxStackFleets];
+    double st_ships[kMaxStackFleets], st_cx[kMaxStackFleets], st_cy[kMaxStackFleets],
+        st_rad[kMaxStackFleets], st_reg[kMaxStackFleets];
+    std::vector<int32_t> hv_id, hv_owner, hv_src, hv_tgt, hv_us, hv_uc;
+    std::vector<double> hv_ships, hv_cx, hv_cy, hv_rad, hv_reg;
+    int32_t* fl_id = st_id;
+    int32_t* fl_owner = st_owner;
+    int32_t* fl_src = st_src;
+    int32_t* fl_tgt = st_tgt;
+    int32_t* fl_us = st_us;
+    int32_t* fl_uc = st_uc;
+    double* fl_ships = st_ships;
+    double* fl_cx = st_cx;
+    double* fl_cy = st_cy;
+    double* fl_rad = st_rad;
+    double* fl_reg = st_reg;
+    if (view.n_fleets > kMaxStackFleets) {
+        hv_id.resize(view.n_fleets);
+        hv_owner.resize(view.n_fleets);
+        hv_src.resize(view.n_fleets);
+        hv_tgt.resize(view.n_fleets);
+        hv_us.resize(view.n_fleets);
+        hv_uc.resize(view.n_fleets);
+        hv_ships.resize(view.n_fleets);
+        hv_cx.resize(view.n_fleets);
+        hv_cy.resize(view.n_fleets);
+        hv_rad.resize(view.n_fleets);
+        hv_reg.resize(view.n_fleets, 0.0);
+        fl_id = hv_id.data();
+        fl_owner = hv_owner.data();
+        fl_src = hv_src.data();
+        fl_tgt = hv_tgt.data();
+        fl_us = hv_us.data();
+        fl_uc = hv_uc.data();
+        fl_ships = hv_ships.data();
+        fl_cx = hv_cx.data();
+        fl_cy = hv_cy.data();
+        fl_rad = hv_rad.data();
+        fl_reg = hv_reg.data();
+    } else {
+        std::memset(st_reg, 0, static_cast<size_t>(view.n_fleets) * sizeof(double));
+    }
+
+    sim_read_fleets(sim_state_, fl_id, fl_owner, fl_src, fl_tgt,
+                    fl_us, fl_uc, fl_ships, fl_cx, fl_cy, fl_rad);
+    sim_get_fleet_regions(sim_state_, fl_reg, view.n_fleets);
 
     const double speed = std::max(1e-6, fleet_speed_);
     out_friendly.reserve(static_cast<size_t>(view.n_fleets));
-    out_enemy.reserve(static_cast<size_t>(view.n_fleets));
+    if (need_enemy) { out_enemy.reserve(static_cast<size_t>(view.n_fleets)); }
     for (int32_t f = 0; f < view.n_fleets; ++f) {
+        const bool is_fr = (fl_owner[f] == cur_player);
+        if (!is_fr && !need_enemy) { continue; }
         double eta_sec = 0.0;
         const int32_t tgt = fl_tgt[f];
         if (tgt >= 0 && tgt < view.n_planets) {
@@ -1802,7 +2233,7 @@ void GalconEnv::collectSortedFleets(int32_t cur_player, std::vector<FleetSnapsho
             eta_sec = std::max(0.0, dist - view.p_radius[tgt] - kShipRadius) / speed;
         }
         FleetSnapshot snap{fl_id[f], fl_owner[f], fl_src[f], fl_tgt[f], fl_ships[f], fl_cx[f], fl_cy[f], fl_rad[f], eta_sec, fl_reg[f]};
-        if (fl_owner[f] == cur_player) {
+        if (is_fr) {
             out_friendly.push_back(snap);
         } else {
             out_enemy.push_back(snap);
@@ -1832,13 +2263,13 @@ void GalconEnv::collectSortedFleets(int32_t cur_player, std::vector<FleetSnapsho
         }
     };
     rank_side(out_friendly);
-    rank_side(out_enemy);
+    if (need_enemy) { rank_side(out_enemy); }
 }
 
 std::vector<int32_t> GalconEnv::getSortedFriendlyFleetIds(int32_t player) const
 {
     std::vector<FleetSnapshot> fr, en;
-    collectSortedFleets(player, fr, en);
+    collectSortedFleets(player, fr, en, /*need_enemy=*/false);
     std::vector<int32_t> ids;
     ids.reserve(fr.size());
     for (const auto& f : fr) { ids.push_back(f.id); }
@@ -1873,7 +2304,7 @@ void GalconEnv::applyAction(int action_id, int32_t cur_player)
             sim_get_state_view(sim_state_, &view);
             if (dst_idx < 0 || dst_idx >= view.n_planets) { return; }
             std::vector<FleetSnapshot> fr, en;
-            collectSortedFleets(cur_player, fr, en);
+            collectSortedFleets(cur_player, fr, en, /*need_enemy=*/false);
             if (fleet_slot < 0 || fleet_slot >= static_cast<int32_t>(fr.size())) { return; }
             const int32_t fid = fr[static_cast<size_t>(fleet_slot)].id;
             if (sim_can_redirect(sim_state_, cur_player, fid, view.p_id[dst_idx])) {
@@ -2059,8 +2490,9 @@ void GalconEnv::updateTerminalState()
     }
 }
 
-void GalconEnv::updateLegalMask()
+void GalconEnv::updateLegalMask() const
 {
+    legal_mask_dirty_ = false;
     pair_legal_mask_.assign(static_cast<size_t>(pair_policy_size_), 0);
     cell_min_legal_pct_.assign(static_cast<size_t>(grid_cells_), static_cast<int8_t>(-1));
     if (done_ || !sim_state_) { return; }
@@ -2104,7 +2536,7 @@ void GalconEnv::updateLegalMask()
             }
             if (enable_fleet_redirection_ && view.n_fleets > 0) {
                 std::vector<FleetSnapshot> fr, en;
-                collectSortedFleets(cur_player, fr, en);
+                collectSortedFleets(cur_player, fr, en, /*need_enemy=*/false);
                 const int32_t n_slots = std::min(static_cast<int32_t>(fr.size()), std::min(static_cast<int32_t>(max_fleets_per_side_), 64));
                 for (int32_t s = 0; s < n_slots; ++s) {
                     const auto& fl = fr[static_cast<size_t>(s)];
@@ -2139,7 +2571,7 @@ void GalconEnv::updateLegalMask()
         }
         if (enable_fleet_redirection_ && view.n_fleets > 0) {
             std::vector<FleetSnapshot> fr, en;
-            collectSortedFleets(cur_player, fr, en);
+            collectSortedFleets(cur_player, fr, en, /*need_enemy=*/false);
             const int32_t n_slots = std::min(static_cast<int32_t>(fr.size()), static_cast<int32_t>(max_fleets_per_side_));
             for (int32_t s = 0; s < n_slots; ++s) {
                 const auto& fl = fr[static_cast<size_t>(s)];
@@ -2288,7 +2720,7 @@ void GalconEnv::applyMultiselectAction(const GalconAction& action, int32_t cur_p
     // Snapshot pre-tick friendly fleets BEFORE spawning new planet fleets (matches observation & WaffleNN)
     std::vector<FleetSnapshot> fr, en;
     if (enable_fleet_redirection_ && fmask != 0ULL && view.n_fleets > 0) {
-        collectSortedFleets(cur_player, fr, en);
+        collectSortedFleets(cur_player, fr, en, /*need_enemy=*/false);
     }
 
     if (pmask != 0ULL) {
@@ -2322,7 +2754,7 @@ void GalconEnv::applyGalconAction(const GalconAction& action, int32_t cur_player
     }
 }
 
-void GalconEnv::commitPendingPair(Player cur_player_enum, const GalconAction& cur_action, bool cur_exact, int32_t cur_src_cell, int32_t cur_dst_cell, double cur_ratio)
+void GalconEnv::commitPendingPair(Player cur_player_enum, const GalconAction& cur_action, bool cur_exact, int32_t cur_src_cell, int32_t cur_dst_cell, double cur_ratio, bool profile_step /*= false*/)
 {
     assert(has_pending_action_);
     const int32_t pending_p = (pending_player_ == Player::kPlayer1 ? 1 : 2);
@@ -2355,7 +2787,11 @@ void GalconEnv::commitPendingPair(Player cur_player_enum, const GalconAction& cu
     }
     clearPendingAction();
 
-    sim_step_ticks(sim_state_, 1);
+    if (profile_step) {
+        stepSimOneTickProfiled(sim_state_);
+    } else {
+        sim_step_ticks(sim_state_, 1);
+    }
     ++step_count_;
     updateTerminalState();
 }
@@ -2453,7 +2889,7 @@ void GalconEnv::applyOrderToken(const std::string& raw_tok, int32_t cur_player)
         sim_get_state_view(sim_state_, &view);
         if (dst_idx < 0 || dst_idx >= view.n_planets || view.n_fleets <= 0) { return; }
         std::vector<FleetSnapshot> fr, en;
-        collectSortedFleets(cur_player, fr, en);
+        collectSortedFleets(cur_player, fr, en, /*need_enemy=*/false);
         if (fleet_slot < 0 || fleet_slot >= static_cast<int32_t>(fr.size())) { return; }
         const int32_t fid = fr[static_cast<size_t>(fleet_slot)].id;
         if (sim_can_redirect(sim_state_, cur_player, fid, view.p_id[dst_idx])) {
@@ -2630,10 +3066,12 @@ bool GalconEnv::actFastReplay(const GalconAction& action)
             pending_dst_cell_ = -1;
             pending_exact_ratio_ = 0.0;
             turn_ = action.nextPlayer();
+            legal_mask_dirty_ = true;
             return true;
         }
         commitPendingPair(action.getPlayer(), action, false, -1, -1, 0.0);
         turn_ = action.nextPlayer();
+        legal_mask_dirty_ = true;
         return true;
     }
 
@@ -2645,6 +3083,44 @@ bool GalconEnv::actFastReplay(const GalconAction& action)
     updateTerminalState();
 
     turn_ = action.nextPlayer();
+    legal_mask_dirty_ = true;
+    return true;
+}
+
+bool GalconEnv::actFastReplaySearch(const GalconAction& action)
+{
+    // Fast MCTS tree-replay path: skips redundant isLegalAction, actions_ history growth, and per-ply updateLegalMask.
+    if (done_ || action.getPlayer() != turn_) { return false; }
+
+    if (simultaneous_moves_) {
+        if (!has_pending_action_) {
+            has_pending_action_ = true;
+            pending_player_ = action.getPlayer();
+            pending_action_id_ = action.getActionID();
+            pending_action_ = action;
+            pending_has_exact_ratio_ = false;
+            pending_src_cell_ = -1;
+            pending_dst_cell_ = -1;
+            pending_exact_ratio_ = 0.0;
+            turn_ = action.nextPlayer();
+            legal_mask_dirty_ = true;
+            return true;
+        }
+        commitPendingPair(action.getPlayer(), action, false, -1, -1, 0.0, /*profile_step=*/true);
+        turn_ = action.nextPlayer();
+        legal_mask_dirty_ = true;
+        return true;
+    }
+
+    const int32_t cur_player = (action.getPlayer() == Player::kPlayer1 ? 1 : 2);
+    applyGalconAction(action, cur_player);
+
+    stepSimOneTickProfiled(sim_state_);
+    ++step_count_;
+    updateTerminalState();
+
+    turn_ = action.nextPlayer();
+    legal_mask_dirty_ = true;
     return true;
 }
 
@@ -2760,7 +3236,7 @@ bool GalconEnv::actRedirectByFleetId(Player player, int32_t fleet_id, int32_t ds
     if (dst_idx < 0 || dst_idx >= view.n_planets) { return false; }
     const int32_t cur_player = (player == Player::kPlayer1 ? 1 : 2);
     std::vector<FleetSnapshot> fr, en;
-    collectSortedFleets(cur_player, fr, en);
+    collectSortedFleets(cur_player, fr, en, /*need_enemy=*/false);
     int32_t found_slot = -1;
     for (size_t i = 0; i < fr.size(); ++i) {
         if (fr[i].id == fleet_id) {
@@ -2818,7 +3294,7 @@ bool GalconEnv::act(const std::vector<std::string>& action_string_args)
                 // Translate entity slot redirect into grid-mode env
                 const int32_t cur_player = (player == Player::kPlayer1 ? 1 : 2);
                 std::vector<FleetSnapshot> fr, en;
-                collectSortedFleets(cur_player, fr, en);
+                collectSortedFleets(cur_player, fr, en, /*need_enemy=*/false);
                 if (src_num < 0 || src_num >= static_cast<int>(fr.size())) { return false; }
                 return actRedirectByFleetId(player, fr[static_cast<size_t>(src_num)].id, dst_idx);
             }
@@ -2863,7 +3339,7 @@ bool GalconEnv::act(const std::vector<std::string>& action_string_args)
                     SimStateView view;
                     sim_get_state_view(sim_state_, &view);
                     std::vector<FleetSnapshot> fr, en;
-                    collectSortedFleets(cur_player, fr, en);
+                    collectSortedFleets(cur_player, fr, en, /*need_enemy=*/false);
                     bool any = false;
                     for (const auto& f : fr) {
                         if (worldToCell(f.cx, f.cy) == src_cell &&
@@ -2891,6 +3367,7 @@ std::vector<int> GalconEnv::getLegalPairActions() const
 {
     std::vector<int> legal;
     if (done_) { return legal; }
+    ensureLegalMask();
     legal.reserve(64);
     for (int id = 0; id < pair_policy_size_; ++id) {
         if (pair_legal_mask_[id]) { legal.push_back(id); }
@@ -2901,6 +3378,7 @@ std::vector<int> GalconEnv::getLegalPairActions() const
 int GalconEnv::getMinLegalPctIdx(int src_cell) const
 {
     if (src_cell < 0 || src_cell >= grid_cells_) { return -1; }
+    ensureLegalMask();
     return static_cast<int>(cell_min_legal_pct_[src_cell]);
 }
 
@@ -2956,7 +3434,7 @@ void GalconEnv::getLegalMultiselectMasksForPlayer(int32_t cur_player, int32_t ta
 
     if (enable_fleet_redirection_ && view.n_fleets > 0) {
         std::vector<FleetSnapshot> fr, en;
-        collectSortedFleets(cur_player, fr, en);
+        collectSortedFleets(cur_player, fr, en, /*need_enemy=*/false);
         const int32_t n_slots = std::min(static_cast<int32_t>(fr.size()), std::min(static_cast<int32_t>(max_fleets_per_side_), 64));
         for (int32_t s = 0; s < n_slots; ++s) {
             const auto& fl = fr[static_cast<size_t>(s)];
@@ -3015,7 +3493,7 @@ void GalconEnv::getBaseLegalMultiselectState(uint64_t& out_base_planet_mask, uin
     }
     if (enable_fleet_redirection_ && view.n_fleets > 0) {
         std::vector<FleetSnapshot> fr, en;
-        collectSortedFleets(cur_player, fr, en);
+        collectSortedFleets(cur_player, fr, en, /*need_enemy=*/false);
         const int32_t n_slots = std::min(static_cast<int32_t>(fr.size()), std::min(static_cast<int32_t>(max_fleets_per_side_), 64));
         for (int32_t s = 0; s < n_slots; ++s) {
             const auto& fl = fr[static_cast<size_t>(s)];
@@ -3039,6 +3517,7 @@ void GalconEnv::getBaseLegalMultiselectState(uint64_t& out_base_planet_mask, uin
 int GalconEnv::getMinLegalPctIdxForPlanetMask(uint64_t planet_mask) const
 {
     if (planet_mask == 0ULL || num_send_pcts_ <= 1) { return 0; }
+    ensureLegalMask();
     int min_pct = num_send_pcts_;
     const int limit = std::min(grid_cells_, 64);
     for (int i = 0; i < limit; ++i) {
@@ -3073,7 +3552,7 @@ void GalconEnv::getMultiselectGeometry(int32_t target_idx, std::vector<float>& o
     const int32_t cur_player = (turn_ == Player::kPlayer1 ? 1 : 2);
     if (view.n_fleets > 0) {
         std::vector<FleetSnapshot> fr, en;
-        collectSortedFleets(cur_player, fr, en);
+        collectSortedFleets(cur_player, fr, en, /*need_enemy=*/false);
         const int32_t n_slots = std::min(static_cast<int32_t>(fr.size()), static_cast<int32_t>(max_fleets_per_side_));
         for (int32_t s = 0; s < n_slots; ++s) {
             const double dx = fr[static_cast<size_t>(s)].cx - tx;
@@ -3088,6 +3567,7 @@ std::vector<GalconAction> GalconEnv::getLegalActions() const
 {
     std::vector<GalconAction> legal;
     if (done_) { return legal; }
+    ensureLegalMask();
     if (enable_multiselect_) {
         legal.push_back(GalconAction::makeMultiselect(turn_, -1, 0, 0ULL, 0ULL));
         const int np = getNumActivePlanets();
@@ -3146,6 +3626,7 @@ bool GalconEnv::isLegalAction(const GalconAction& action) const
 {
     if (done_) { return false; }
     if (action.getPlayer() != turn_) { return false; }
+    ensureLegalMask();
     if (enable_multiselect_ || action.isMultiselect()) {
         if (action.getActionID() == 0 && (!action.isMultiselect() || action.getMsTargetIdx() < 0)) {
             return pair_legal_mask_[0] != 0;
@@ -3527,9 +4008,9 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
         std::memset(en_2s_threat, 0, static_cast<size_t>(np) * sizeof(double));
         std::memset(fr_2s_threat, 0, static_cast<size_t>(np) * sizeof(double));
 
-        const bool has_cache = (cached_dist_np_ == np && cached_raw_dist_.size() == static_cast<size_t>(np) * static_cast<size_t>(np));
+        const bool has_cache = (cached_calib_geom_ && cached_calib_geom_->np == np && cached_calib_geom_->raw_dist_v2.size() == static_cast<size_t>(np) * static_cast<size_t>(np));
         auto get_raw_d = [&](int32_t i, int32_t j) -> float {
-            if (has_cache) { return cached_raw_dist_[static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(j)]; }
+            if (has_cache) { return cached_calib_geom_->raw_dist_v2[static_cast<size_t>(i) * static_cast<size_t>(np) + static_cast<size_t>(j)]; }
             const double dx = view.p_x[j] - view.p_x[i];
             const double dy = view.p_y[j] - view.p_y[i];
             const double d = std::sqrt(dx * dx + dy * dy);
@@ -3588,8 +4069,11 @@ std::vector<float> GalconEnv::getEntityFeatures(utils::Rotation rotation) const
                     const double raw_eta_mid = std::max(0.0, d - view.p_radius[j] - kShipRadius) * inv_speed;
                     const double eff_mid_eta = raw_eta_mid + turn_dt * std::min(1.0, raw_eta_mid * 2.0);
                     if (eff_mid_eta < 2.0 && (!is_v6_or_7 || f.tgt_idx != j)) {
-                        if (is_fr) { fr_2s_threat[static_cast<size_t>(j)] += f.ships; }
-                        else { en_2s_threat[static_cast<size_t>(j)] += f.ships; }
+                        if (is_fr) {
+                            fr_2s_threat[static_cast<size_t>(j)] += f.ships;
+                        } else {
+                            en_2s_threat[static_cast<size_t>(j)] += f.ships;
+                        }
                     }
                     if (multi) {
                         for (int s = 0; s < 4; ++s) {

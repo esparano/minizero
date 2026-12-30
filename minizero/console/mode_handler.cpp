@@ -21,6 +21,7 @@ ModeHandler::ModeHandler()
 {
     RegisterFunction("console", this, &ModeHandler::runConsole);
     RegisterFunction("sp", this, &ModeHandler::runSelfPlay);
+    RegisterFunction("relabel", this, &ModeHandler::runRelabel);
     RegisterFunction("zero_server", this, &ModeHandler::runZeroServer);
     RegisterFunction("zero_training_name", this, &ModeHandler::runZeroTrainingName);
     RegisterFunction("env_test", this, &ModeHandler::runEnvTest);
@@ -148,6 +149,12 @@ void ModeHandler::runSelfPlay()
 {
     actor::ActorGroup ag;
     ag.run();
+}
+
+void ModeHandler::runRelabel()
+{
+    actor::RelabelGroup rg;
+    rg.run();
 }
 
 void ModeHandler::runZeroServer()

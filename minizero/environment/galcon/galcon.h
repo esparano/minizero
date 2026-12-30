@@ -75,6 +75,21 @@ public:
 
     bool act(const GalconAction& action) override;
     bool actFastReplay(const GalconAction& action);
+    bool actFastReplaySearch(const GalconAction& action);
+    // Search-only lightweight clones omit map-gen config (game_mode_pool_/map_generator_) and history
+    // (actions_/observations_); do not call reset() on a search clone.
+    static GalconEnv cloneForSearch(const GalconEnv& other, bool copy_legal_mask = false);
+    void copyForSearchFrom(const GalconEnv& other, bool copy_legal_mask = false);
+    // Compact active-slice dynamic-state snapshot for MCTS internal-node caching.
+    // Target GalconEnv must already share static episode/map state (via cloneForSearch / copyForSearchFrom).
+    // Valid only on full-ply states (!hasPendingAction()).
+    size_t compactSearchStateSize() const;
+    size_t saveCompactSearchState(uint8_t* dst, size_t cap) const;
+    bool restoreCompactSearchState(const uint8_t* src, size_t len);
+    static bool isSimStateCacheProfileEnabled();
+    static void recordSimStateCacheLookup(bool hit, uint64_t restore_ns, uint64_t replay_plies, uint64_t skipped_plies);
+    static void recordSimStateCacheSave(uint64_t save_ns, uint64_t bytes, uint64_t arena_bytes);
+    static void dumpSimStateCacheProfile();
     bool act(const std::vector<std::string>& action_string_args) override;
     bool actWithExactSendRatio(Player player, int32_t src_cell, int32_t dst_cell, double ratio);
     bool actEntitySendWithExactRatio(Player player, int32_t src_idx, int32_t dst_idx, double ratio);
@@ -82,6 +97,11 @@ public:
     bool stepSimultaneous(const std::vector<std::string>& p1_tokens, const std::vector<std::string>& p2_tokens);
     bool stepSimultaneousWithDt(const std::vector<std::string>& p1_tokens, const std::vector<std::string>& p2_tokens, double step_dt, int step_substeps, bool advance_step_count = true);
     void setTurn(Player p) override;
+    void setTurnNoMask(Player p);
+    inline void ensureLegalMask() const
+    {
+        if (legal_mask_dirty_) { updateLegalMask(); }
+    }
     inline void setIgnoreTimeout(bool ignore) { ignore_timeout_ = ignore; }
     inline bool getIgnoreTimeout() const { return ignore_timeout_; }
     std::vector<GalconAction> getLegalActions() const override;
@@ -147,6 +167,8 @@ public:
     inline bool isMultiselect() const { return enable_multiselect_; }
     inline bool isMultiselectAllowJoint() const { return multiselect_allow_joint_; }
     inline bool isG3Rules() const { return is_g3_rules_; }
+    inline bool isMctsFastSpawn() const { return mcts_fast_spawn_; }
+    inline bool usesG3FleetSpawn() const { return sim_state_ && sim_get_use_g3_fleet_spawn(sim_state_) != 0; }
     inline int32_t getActiveGameMode() const { return active_game_mode_; }
     inline const SimState* getSimState() const { return sim_state_; }
     std::vector<int32_t> getSortedFriendlyFleetIds(int32_t player) const;
@@ -196,13 +218,13 @@ private:
     void applyMultiselectAction(const GalconAction& action, int32_t cur_player);
     void applySendWithRatio(int32_t src_cell, int32_t dst_cell, int32_t cur_player, double ratio);
     void applyEntitySendWithRatio(int32_t src_idx, int32_t dst_idx, int32_t cur_player, double ratio);
-    void collectSortedFleets(int32_t cur_player, std::vector<FleetSnapshot>& out_friendly, std::vector<FleetSnapshot>& out_enemy) const;
+    void collectSortedFleets(int32_t cur_player, std::vector<FleetSnapshot>& out_friendly, std::vector<FleetSnapshot>& out_enemy, bool need_enemy = true) const;
     std::vector<float> getEntityFeatures(utils::Rotation rotation) const;
     void applyOrderToken(const std::string& tok, int32_t cur_player);
-    void commitPendingPair(Player cur_player_enum, const GalconAction& cur_action, bool cur_exact, int32_t cur_src_cell, int32_t cur_dst_cell, double cur_ratio);
+    void commitPendingPair(Player cur_player_enum, const GalconAction& cur_action, bool cur_exact, int32_t cur_src_cell, int32_t cur_dst_cell, double cur_ratio, bool profile_step = false);
     void clearPendingAction();
     void updateTerminalState();
-    void updateLegalMask();
+    void updateLegalMask() const;
     int32_t worldToCell(double x, double y) const;
     int32_t findPlanetIdxAtCell(int32_t cell, int32_t owner_filter = -1) const;
     utils::Rotation effectiveRotation(utils::Rotation rotation) const;
@@ -231,6 +253,7 @@ private:
     float timeout_reward_ = 1.0f;
     bool timeout_is_draw_ = false;
     bool is_g3_rules_ = false;
+    bool mcts_fast_spawn_ = false;
     std::vector<int32_t> game_mode_pool_;
     int32_t active_game_mode_ = SIM_MODE_CLASSIC;
     std::string map_generator_ = "auto";
@@ -274,19 +297,20 @@ private:
     };
     struct MapCalibGeom {
         int np = 0;
-        std::vector<float> raw_d;   // surface-to-surface minus 2*kShipRadius
-        std::vector<float> d_nom;   // nominal 20-ship directed distance for tunnel routing
-        std::vector<float> d_small; // 1-ship trickle directed distance (with v5 det/lag scale)
+        std::vector<float> raw_dist_v2; // surface-to-surface distance (for v2/v6/v7 nearby planet buckets)
+        std::vector<float> raw_d;       // surface-to-surface minus 2*kShipRadius
+        std::vector<float> d_nom;       // nominal 20-ship directed distance for tunnel routing
+        std::vector<float> d_small;     // 1-ship trickle directed distance (with v5 det/lag scale)
         std::vector<float> p_rad;
         std::vector<std::vector<CalibObsEntry>> obs_lists;
     };
 
+    GalconEnv(const GalconEnv& other, bool for_search, bool copy_legal_mask);
+
     std::vector<double> bucket_lowers_;
     std::vector<double> bucket_uppers_;
-    std::vector<float> cached_raw_dist_;
-    std::vector<float> cached_obs_dist_;
-    int cached_dist_np_ = 0;
     std::shared_ptr<const MapCalibGeom> cached_calib_geom_;
+    uint64_t config_generation_ = 0;
 
     SimState* sim_state_;
     uint32_t map_seed_;
@@ -308,8 +332,9 @@ private:
     int32_t pending_src_cell_;
     int32_t pending_dst_cell_;
     double pending_exact_ratio_;
-    std::vector<int8_t> pair_legal_mask_;
-    std::vector<int8_t> cell_min_legal_pct_;
+    mutable std::vector<int8_t> pair_legal_mask_;
+    mutable std::vector<int8_t> cell_min_legal_pct_;
+    mutable bool legal_mask_dirty_ = false;
 };
 
 class GalconEnvLoader : public BaseEnvLoader<GalconAction, GalconEnv> {

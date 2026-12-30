@@ -1296,17 +1296,17 @@ def resolve_scheduled_lr(base_lr, spec, training_step, current_iter):
     return lr
 
 
-def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
-    if start_iter == -1:
-        model.save_model(training_dir)
-        return
+def _release_idle_cuda_cache(model):
+    """Release idle parameter grads and cached CUDA allocator blocks between OP iterations."""
+    if model.optimizer is not None:
+        model.optimizer.zero_grad(set_to_none=True)
+    if torch.cuda.is_available() and model.device.type == "cuda":
+        with _GpuProcessLock.hold(model.device):
+            torch.cuda.synchronize(model.device)
+            torch.cuda.empty_cache()
 
-    # mark the current iteration in op.log, matching the "[Iteration] =====N=====" format in Training.log
-    eprint("[{}] [Iteration] ====={}=====".format(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()), end_iter))
 
-    # load data
-    data_loader.load_data(training_dir, start_iter, end_iter)
-
+def _run_training_steps(model, data_loader, tb_writer, end_iter):
     training_info = {}
     window_finite_steps = 0
     use_prefetch = (not py.use_per()) and os.environ.get("MINIZERO_PREFETCH", "1") != "0"
@@ -1649,6 +1649,23 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
             training_info = {}
             window_finite_steps = 0
 
+
+def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
+    if start_iter == -1:
+        model.save_model(training_dir)
+        _release_idle_cuda_cache(model)
+        return
+
+    # mark the current iteration in op.log, matching the "[Iteration] =====N=====" format in Training.log
+    eprint("[{}] [Iteration] ====={}=====".format(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()), end_iter))
+
+    # load data
+    data_loader.load_data(training_dir, start_iter, end_iter)
+
+    # Execute per-step training in a helper frame so batch/activation/loss GPU tensors are
+    # released before save_model() and _release_idle_cuda_cache().
+    _run_training_steps(model, data_loader, tb_writer, end_iter)
+
     model.save_model(training_dir)
     tb_writer.log_selfplay_metrics(end_iter)
     sgf_path = Path(training_dir) / "sgf" / f"{end_iter}.sgf"
@@ -1665,6 +1682,7 @@ def train(model, training_dir, data_loader, tb_writer, start_iter, end_iter):
     except Exception:
         pass
     tb_writer.flush()
+    _release_idle_cuda_cache(model)
     print("Optimization_Done", model.training_step, flush=True)
     eprint("Optimization_Done", model.training_step)
     if os.environ.get("MINIZERO_RUN_ANALYSIS", "0").lower() in ("1", "true", "yes", "on"):

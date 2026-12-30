@@ -58,13 +58,15 @@ Validates the end-to-end recipe for taking a Galcon Entity Transformer (`entity_
 > - **Never** generate brand-new 0-noise self-play games from scratch (deterministic self-play collapses onto repetitive lines). Always **relabel** diverse noisy-SP states!
 
 ### Step 4a — Generate Clean Relabeled Dataset *(Data Only — No Training Yet)*
-- **Source states:** Sample **`500–2,000+` diverse games** from your Stage 2/3 `<run_dir>/sgf/` replay buffer (every 2nd tick, `tick >= 4` → **`50k–200k+` unique board states**).
-- **Teacher search (`master.pt`):** Run **noise-free MCTS200** using the validated high-sim search config:
-  - `actor_num_simulation = 200`
+- **Source states:** Sample **`500–2,000+` diverse games** from your Stage 2/3 `<run_dir>/sgf/` replay buffer (`--tick-stride 8`, `--min-tick 4` → **`50k–200k+` unique board states**).
+- **Teacher search (`master.pt`):** Run **noise-free MCTS200 / MCTS400 / MCTS1000** via C++ GPU-batched `-mode relabel` (`tools/distill_mcts200.py`, exact `think_batch_size=1`, Sequential Halving):
+  - `actor_num_simulation = 200` (or `400`/`1000` on GPU via `-mode relabel`)
   - `actor_sampled_action_size = 16`, `actor_sampled_root_action_size = 16`, `actor_gumbel_sample_size = 32` (`K_root=16, K_int=16, m=32`)
   - `actor_use_gumbel_noise = false`, `actor_use_dirichlet_noise = false`, `actor_select_action_by_count = true`
-  - *(Note: `MCTS200` with `K=16, m=32` is `+60–90 Elo` stronger than `m=16` and `+100+ Elo` stronger than `MCTS64`.)*
-- **Output:** Saved `(board state -> clean MCTS200 move + V_mcts)` dataset on disk; no network weights are modified in Step 4a.
+  - **Colab L4 (3 persistent workers overlap CPU & GPU across 12 vCPUs):** `python3 tools/distill_mcts200.py --stage relabel --gpu 0 --workers 3 --parallel-slots 64 --sp-threads 4 ...`
+  - **Local WSL2 RTX 5080 (with Hub active — single CUDA context + `op_gate`):** `python3 tools/distill_mcts200.py --stage relabel --gpu 0 --hub-url http://127.0.0.1:8788 --parallel-slots 128 --sp-threads 8 ...`
+  - *(Note: `MCTS200` with `K=16, m=32` is `+60–90 Elo` stronger than `m=16` and `+100+ Elo` stronger than `MCTS64`; `S=400`/`S=1000` further improved `0-sim` and `50-sim` in Exp 6D.)*
+- **Output:** Saved `(board state -> hard top-1 + soft top-8 MCTS policy + P1-perspective V_mcts)` dataset on disk; no network weights are modified in Step 4a.
 
 ### Step 4b — Supervised Distillation Fine-Tune *(Train on the Step 4a Dataset)*
 - **Starting weights:** Forked copy of `master.pkl`.

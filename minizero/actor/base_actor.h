@@ -27,8 +27,11 @@ public:
 
     inline bool isEnvTerminal() const { return env_.isTerminal(); }
     inline const float getEvalScore() const { return env_.getEvalScore(); }
+    virtual void setEnvironment(const Environment& env) { env_ = env; }
     inline Environment& getEnvironment() { return env_; }
     inline const Environment& getEnvironment() const { return env_; }
+    virtual std::string getMCTSPolicy() const = 0;
+    virtual std::string getMCTSValue() const = 0;
     inline const int getNNEvaluationBatchIndex() const { return nn_evaluation_batch_id_; }
     inline std::vector<std::vector<std::pair<std::string, std::string>>>& getActionInfoHistory() { return action_info_history_; }
     inline const std::vector<std::vector<std::pair<std::string, std::string>>>& getActionInfoHistory() const { return action_info_history_; }
@@ -46,8 +49,6 @@ public:
 
 protected:
     virtual std::vector<std::pair<std::string, std::string>> getActionInfo() const;
-    virtual std::string getMCTSPolicy() const = 0;
-    virtual std::string getMCTSValue() const = 0;
     virtual std::string getEnvReward() const = 0;
 
     int nn_evaluation_batch_id_;

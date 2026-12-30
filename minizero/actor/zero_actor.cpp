@@ -2,7 +2,9 @@
 #include "random.h"
 #include "time_system.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -16,6 +18,21 @@ namespace minizero::actor {
 using namespace minizero;
 using namespace network;
 
+#if GALCON
+namespace {
+
+inline bool isSimStateCacheEnabled()
+{
+    static const bool env_disabled = []() {
+        const char* v = std::getenv("MINIZERO_DISABLE_SIMSTATE_CACHE");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return !env_disabled && config::actor_use_simstate_cache;
+}
+
+} // namespace
+#endif
+
 void MCTSSearchData::clear()
 {
     search_info_ = "";
@@ -23,16 +40,46 @@ void MCTSSearchData::clear()
     node_path_.clear();
 }
 
+void ZeroActor::clearNodeStateCache(bool release_excess /*= false*/)
+{
+#if GALCON
+    for (uint32_t idx : cached_node_indices_) {
+        node_state_slices_[idx].size = 0;
+    }
+    cached_node_indices_.clear();
+    node_state_arena_.clear();
+    const size_t cap_limit = release_excess ? (8u << 20) : (16u << 20);
+    if (node_state_arena_.capacity() > cap_limit) {
+        node_state_arena_.shrink_to_fit();
+    }
+    std::fill(leaf_env_synced_.begin(), leaf_env_synced_.end(), static_cast<uint8_t>(0));
+#else
+    (void)release_excess;
+#endif
+}
+
+void ZeroActor::setEnvironment(const Environment& env)
+{
+    BaseActor::setEnvironment(env);
+    std::fill(leaf_env_valid_.begin(), leaf_env_valid_.end(), static_cast<uint8_t>(0));
+    clearNodeStateCache(/*release_excess=*/false);
+}
+
 void ZeroActor::reset()
 {
     BaseActor::reset();
     has_staged_sim_action_ = false;
     staged_sim_action_info_.clear();
+    active_leaf_env_slot_ = 0;
+    std::fill(leaf_env_valid_.begin(), leaf_env_valid_.end(), static_cast<uint8_t>(0));
+    clearNodeStateCache(/*release_excess=*/true);
     enable_resign_ = (utils::Random::randReal() < config::zero_disable_resign_ratio ? false : true);
 }
 
 bool ZeroActor::commitSearchAction()
 {
+    std::fill(leaf_env_valid_.begin(), leaf_env_valid_.end(), static_cast<uint8_t>(0));
+    clearNodeStateCache(/*release_excess=*/false);
 #if GALCON
     if (env_.isSimultaneousMoves()) {
         if (!has_staged_sim_action_) {
@@ -78,6 +125,9 @@ void ZeroActor::resetSearch()
 {
     BaseActor::resetSearch();
     mcts_search_data_.clear();
+    active_leaf_env_slot_ = 0;
+    std::fill(leaf_env_valid_.begin(), leaf_env_valid_.end(), static_cast<uint8_t>(0));
+    clearNodeStateCache(/*release_excess=*/false);
     const bool pcr_active = config::actor_use_playout_cap_randomization &&
                             (config::actor_use_gumbel_noise || config::actor_use_dirichlet_noise);
     if (pcr_active) {
@@ -124,10 +174,34 @@ void ZeroActor::beforeNNEvaluation()
 {
     mcts_search_data_.node_path_ = selection();
     if (alphazero_network_) {
-        Environment env_transition = getEnvironmentTransition(mcts_search_data_.node_path_);
-        if (getMCTS()->needsOppPolicy(mcts_search_data_.node_path_.back())) {
-            env_transition.setTurn(env::getNextPlayer(env_transition.getTurn(), env_transition.getNumPlayer()));
+        const size_t slot = static_cast<size_t>(active_leaf_env_slot_);
+        if (slot >= leaf_env_cache_.size()) {
+            leaf_env_cache_.resize(slot + 1);
+            leaf_env_valid_.resize(slot + 1, static_cast<uint8_t>(0));
+            leaf_env_is_opp_turn_.resize(slot + 1, static_cast<uint8_t>(0));
+            leaf_env_node_.resize(slot + 1, nullptr);
+#if GALCON
+            leaf_env_synced_.resize(slot + 1, static_cast<uint8_t>(0));
+#endif
         }
+        const MCTSNode* leaf_node = mcts_search_data_.node_path_.back();
+        const bool opp_policy = getMCTS()->needsOppPolicy(leaf_node);
+#if GALCON
+        getEnvironmentTransitionInto(mcts_search_data_.node_path_, leaf_env_cache_[slot], /*copy_root_legal_mask=*/!opp_policy, &leaf_env_synced_[slot]);
+#else
+        getEnvironmentTransitionInto(mcts_search_data_.node_path_, leaf_env_cache_[slot], /*copy_root_legal_mask=*/!opp_policy);
+#endif
+        if (opp_policy) {
+#if GALCON
+            leaf_env_cache_[slot]->setTurnNoMask(env::getNextPlayer(leaf_env_cache_[slot]->getTurn(), leaf_env_cache_[slot]->getNumPlayer()));
+#else
+            leaf_env_cache_[slot]->setTurn(env::getNextPlayer(leaf_env_cache_[slot]->getTurn(), leaf_env_cache_[slot]->getNumPlayer()));
+#endif
+        }
+        leaf_env_valid_[slot] = static_cast<uint8_t>(1);
+        leaf_env_is_opp_turn_[slot] = static_cast<uint8_t>(opp_policy ? 1 : 0);
+        leaf_env_node_[slot] = leaf_node;
+        const Environment& env_transition = *leaf_env_cache_[slot];
         feature_rotation_ = config::actor_use_random_rotation_features ? static_cast<utils::Rotation>(utils::Random::randInt() % static_cast<int>(utils::Rotation::kRotateSize)) : utils::Rotation::kRotationNone;
         nn_evaluation_batch_id_ = alphazero_network_->pushBack(env_transition.getFeatures(feature_rotation_));
     } else if (muzero_network_) {
@@ -151,18 +225,53 @@ void ZeroActor::afterNNEvaluation(const std::shared_ptr<NetworkOutput>& network_
     const std::vector<MCTSNode*>& node_path = mcts_search_data_.node_path_;
     MCTSNode* leaf_node = node_path.back();
     if (alphazero_network_) {
-        Environment env_transition = getEnvironmentTransition(node_path);
-        if (getMCTS()->needsOppPolicy(leaf_node)) {
-            env_transition.setTurn(env::getNextPlayer(env_transition.getTurn(), env_transition.getNumPlayer()));
+        const size_t slot = static_cast<size_t>(active_leaf_env_slot_);
+        const bool opp_policy = getMCTS()->needsOppPolicy(leaf_node);
+        Environment* env_ptr = nullptr;
+        std::unique_ptr<Environment> fallback_env;
+        if (slot < leaf_env_cache_.size() && leaf_env_valid_[slot] && leaf_env_cache_[slot] &&
+            leaf_env_node_[slot] == leaf_node &&
+            static_cast<bool>(leaf_env_is_opp_turn_[slot]) == opp_policy) {
+            env_ptr = leaf_env_cache_[slot].get();
+            leaf_env_valid_[slot] = static_cast<uint8_t>(0);
+        } else {
+            if (slot < leaf_env_cache_.size()) {
+#if GALCON
+                getEnvironmentTransitionInto(node_path, leaf_env_cache_[slot], /*copy_root_legal_mask=*/!opp_policy, &leaf_env_synced_[slot]);
+#else
+                getEnvironmentTransitionInto(node_path, leaf_env_cache_[slot], /*copy_root_legal_mask=*/!opp_policy);
+#endif
+                env_ptr = leaf_env_cache_[slot].get();
+                leaf_env_valid_[slot] = static_cast<uint8_t>(0);
+            } else {
+                getEnvironmentTransitionInto(node_path, fallback_env, /*copy_root_legal_mask=*/!opp_policy, nullptr);
+                env_ptr = fallback_env.get();
+            }
+            if (opp_policy) {
+#if GALCON
+                env_ptr->setTurnNoMask(env::getNextPlayer(env_ptr->getTurn(), env_ptr->getNumPlayer()));
+#else
+                env_ptr->setTurn(env::getNextPlayer(env_ptr->getTurn(), env_ptr->getNumPlayer()));
+#endif
+            }
+        }
+        Environment& env_transition = *env_ptr;
+        if (opp_policy) {
+#if GALCON
+            env_transition.ensureLegalMask();
+#endif
             std::shared_ptr<AlphaZeroNetworkOutput> alphazero_output = std::static_pointer_cast<AlphaZeroNetworkOutput>(network_output);
             getMCTS()->storeOppCandidates(leaf_node, calculateAlphaZeroActionPolicy(env_transition, alphazero_output, feature_rotation_, /*is_root=*/false));
             return;
         }
         if (!env_transition.isTerminal()) {
+#if GALCON
+            env_transition.ensureLegalMask();
+#endif
             std::shared_ptr<AlphaZeroNetworkOutput> alphazero_output = std::static_pointer_cast<AlphaZeroNetworkOutput>(network_output);
             bool children_half_ply = false;
 #if GALCON
-            children_half_ply = env_transition.isSimultaneousMoves();
+            children_half_ply = env_transition.isSimultaneousMoves() && !env_transition.hasPendingAction();
 #endif
             getMCTS()->expand(leaf_node, calculateAlphaZeroActionPolicy(env_transition, alphazero_output, feature_rotation_, leaf_node == getMCTS()->getRootNode()), children_half_ply);
             getMCTS()->backup(node_path, alphazero_output->value_, env_transition.getReward());
@@ -231,6 +340,7 @@ void ZeroActor::step()
 
     std::vector<std::tuple<int, utils::Rotation, decltype(mcts_search_data_.node_path_)>> batch_queries; // batch id, rotation, search path
     for (int batch_id = 0; batch_id < batch_size; batch_id++) {
+        active_leaf_env_slot_ = batch_id;
         beforeNNEvaluation();
         assert(nn_evaluation_batch_id_ == batch_id);
         const bool is_opp_fetch = getMCTS()->needsOppPolicy(mcts_search_data_.node_path_.back());
@@ -252,6 +362,7 @@ void ZeroActor::step()
     }
     for (auto& query : batch_queries) {
         nn_evaluation_batch_id_ = std::get<0>(query);
+        active_leaf_env_slot_ = nn_evaluation_batch_id_;
         feature_rotation_ = std::get<1>(query);
         mcts_search_data_.node_path_ = std::get<2>(query);
         afterNNEvaluation(network_output[nn_evaluation_batch_id_], true);
@@ -260,6 +371,8 @@ void ZeroActor::step()
             for (auto node : mcts_search_data_.node_path_) { node->removeVirtualLoss(virtual_loss); }
         }
     }
+    active_leaf_env_slot_ = 0;
+    std::fill(leaf_env_valid_.begin(), leaf_env_valid_.end(), static_cast<uint8_t>(0));
 }
 
 void ZeroActor::handleSearchDone()
@@ -1350,6 +1463,147 @@ Environment ZeroActor::getEnvironmentTransition(const std::vector<MCTSNode*>& no
 #endif
     for (size_t i = 1; i < node_path.size(); ++i) { env.act(node_path[i]->getAction()); }
     return env;
+}
+
+void ZeroActor::getEnvironmentTransitionInto(const std::vector<MCTSNode*>& node_path, std::unique_ptr<Environment>& slot_env, bool copy_root_legal_mask /*= false*/, uint8_t* slot_synced /*= nullptr*/)
+{
+#if GALCON
+    const bool has_pending = env_.hasPendingAction();
+    const bool use_cache = isSimStateCacheEnabled() && !has_pending && node_path.size() > 1;
+    const bool profile_cache = __builtin_expect(Environment::isSimStateCacheProfileEnabled(), 0);
+    const MCTSNode* root = getMCTS()->getRootNode();
+
+    auto node_index_of = [&](const MCTSNode* node) -> uint32_t {
+        assert(root != nullptr && node != nullptr);
+        const ptrdiff_t diff = node - root;
+        assert(diff >= 0 && static_cast<uint64_t>(diff) <= tree_node_size_);
+        return static_cast<uint32_t>(diff);
+    };
+
+    auto try_cache_node = [&](const MCTSNode* node, const Environment& env_state) {
+        if (!use_cache || !node || node == root || node->isHalfPly() || env_state.hasPendingAction()) { return; }
+        const uint32_t idx = node_index_of(node);
+        if (idx < node_state_slices_.size() && node_state_slices_[idx].size > 0) { return; }
+        const size_t needed = env_state.compactSearchStateSize();
+        if (needed == 0) { return; }
+        const size_t offset = node_state_arena_.size();
+        if (offset + needed > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) { return; }
+        if (node_state_arena_.capacity() == 0) { node_state_arena_.reserve(65536); }
+        node_state_arena_.resize(offset + needed);
+        size_t written = 0;
+        if (profile_cache) {
+            const auto t0 = std::chrono::steady_clock::now();
+            written = env_state.saveCompactSearchState(node_state_arena_.data() + offset, needed);
+            const uint64_t dt_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+            Environment::recordSimStateCacheSave(dt_ns, written, node_state_arena_.size());
+        } else {
+            written = env_state.saveCompactSearchState(node_state_arena_.data() + offset, needed);
+        }
+        assert(written == needed);
+        if (written != needed) {
+            node_state_arena_.resize(offset);
+            return;
+        }
+        if (idx >= node_state_slices_.size()) {
+            node_state_slices_.resize(static_cast<size_t>(idx) + 1);
+        }
+        node_state_slices_[idx] = NodeStateSlice{static_cast<uint32_t>(offset), static_cast<uint32_t>(written)};
+        cached_node_indices_.push_back(idx);
+    };
+
+    size_t cached_pos = 0;
+    NodeStateSlice hit_slice{0, 0};
+    if (use_cache && !node_state_slices_.empty()) {
+        for (size_t i = node_path.size() - 1; i >= 1; --i) {
+            const MCTSNode* n = node_path[i];
+            if (n->isHalfPly()) { continue; }
+            const uint32_t idx = node_index_of(n);
+            if (idx < node_state_slices_.size() && node_state_slices_[idx].size > 0) {
+                cached_pos = i;
+                hit_slice = node_state_slices_[idx];
+                break;
+            }
+        }
+    }
+
+    size_t replay_start = 1;
+    uint64_t restore_ns = 0;
+    bool cache_hit = false;
+    const bool effective_ignore_timeout = config::actor_mcts_ignore_timeout || env_.getIgnoreTimeout();
+    if (cached_pos > 0) {
+        const bool is_synced = (slot_env != nullptr) && (slot_synced != nullptr) && (*slot_synced != 0);
+        if (!is_synced) {
+            if (!slot_env) {
+                slot_env = std::make_unique<Environment>(Environment::cloneForSearch(env_, /*copy_legal_mask=*/false));
+            } else {
+                slot_env->copyForSearchFrom(env_, /*copy_legal_mask=*/false);
+            }
+            if (slot_synced) { *slot_synced = static_cast<uint8_t>(1); }
+        }
+        bool ok_restore = false;
+        if (profile_cache) {
+            const auto t0 = std::chrono::steady_clock::now();
+            ok_restore = slot_env->restoreCompactSearchState(
+                node_state_arena_.data() + hit_slice.offset,
+                static_cast<size_t>(hit_slice.size));
+            restore_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+        } else {
+            ok_restore = slot_env->restoreCompactSearchState(
+                node_state_arena_.data() + hit_slice.offset,
+                static_cast<size_t>(hit_slice.size));
+        }
+        assert(ok_restore);
+        if (ok_restore) {
+            slot_env->setIgnoreTimeout(effective_ignore_timeout);
+            replay_start = cached_pos + 1;
+            cache_hit = true;
+        } else {
+            slot_env->copyForSearchFrom(env_, /*copy_legal_mask=*/false);
+            slot_env->setIgnoreTimeout(effective_ignore_timeout);
+            replay_start = 1;
+        }
+    } else {
+        const bool need_mask = has_pending || (copy_root_legal_mask && (node_path.size() == 1));
+        if (!slot_env) {
+            slot_env = std::make_unique<Environment>(Environment::cloneForSearch(env_, need_mask));
+        } else {
+            slot_env->copyForSearchFrom(env_, need_mask);
+        }
+        slot_env->setIgnoreTimeout(effective_ignore_timeout);
+        if (slot_synced) { *slot_synced = static_cast<uint8_t>(1); }
+        replay_start = 1;
+    }
+
+    if (profile_cache && node_path.size() > 1) {
+        const uint64_t total_plies = static_cast<uint64_t>(node_path.size() - 1);
+        const uint64_t replayed = static_cast<uint64_t>(node_path.size() - replay_start);
+        Environment::recordSimStateCacheLookup(cache_hit, restore_ns, replayed, total_plies - replayed);
+    }
+
+    if (has_pending) {
+        for (size_t i = replay_start; i < node_path.size(); ++i) { slot_env->act(node_path[i]->getAction()); }
+    } else {
+        for (size_t i = replay_start; i < node_path.size(); ++i) {
+            const bool ok = slot_env->actFastReplaySearch(node_path[i]->getAction());
+            assert(ok);
+            (void)ok;
+            if (use_cache && !node_path[i]->isHalfPly()) {
+                try_cache_node(node_path[i], *slot_env);
+            }
+        }
+    }
+#else
+    (void)copy_root_legal_mask;
+    (void)slot_synced;
+    if (!slot_env) {
+        slot_env = std::make_unique<Environment>(env_);
+    } else {
+        *slot_env = env_;
+    }
+    for (size_t i = 1; i < node_path.size(); ++i) { slot_env->act(node_path[i]->getAction()); }
+#endif
 }
 
 } // namespace minizero::actor

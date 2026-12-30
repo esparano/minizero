@@ -28,6 +28,8 @@ void ensureEnvSetUp()
     env_set_up = true;
 }
 
+void bindDataLoader(py::module_& m);
+
 minizero::env::Player playerFromInt(int player)
 {
     assert(player == static_cast<int>(minizero::env::Player::kPlayer1) ||
@@ -176,6 +178,7 @@ PYBIND11_MODULE(minizero_py, m)
     m.def("is_simultaneous_moves", []() { return config::env_galcon_simultaneous_moves; });
     m.def("get_env_galcon_timeout_is_draw", []() { return config::env_galcon_timeout_is_draw; });
     m.def("get_env_galcon_timeout_reward", []() { return config::env_galcon_timeout_reward; });
+    m.def("get_env_galcon_mcts_fast_spawn", []() { return config::env_galcon_mcts_fast_spawn; });
 #else
     m.def("get_nn_num_send_pcts", []() { return 1; });
     m.def("get_nn_pair_action_size", []() { return getEnvInstance().getPolicySize(); });
@@ -187,6 +190,7 @@ PYBIND11_MODULE(minizero_py, m)
     m.def("is_simultaneous_moves", []() { return false; });
     m.def("get_env_galcon_timeout_is_draw", []() { return false; });
     m.def("get_env_galcon_timeout_reward", []() { return 1.0f; });
+    m.def("get_env_galcon_mcts_fast_spawn", []() { return false; });
 #endif
     m.def("get_grad_clip_value", []() { return config::learner_grad_clip_value; });
 
@@ -300,6 +304,12 @@ PYBIND11_MODULE(minizero_py, m)
             return env.getSortedFriendlyFleetIds(static_cast<int32_t>(player));
         }, py::arg("player"))
         .def("is_simultaneous_moves", &Environment::isSimultaneousMoves)
+        .def("is_g3_rules", &Environment::isG3Rules)
+        .def("is_mcts_fast_spawn", &Environment::isMctsFastSpawn)
+        .def("uses_g3_fleet_spawn", &Environment::usesG3FleetSpawn)
+        .def("copy", [](const Environment& env) { return Environment(env); })
+        .def("assign_from", [](Environment& env, const Environment& other) { env = other; }, py::arg("other"))
+        .def("copy_for_search_from", &Environment::copyForSearchFrom, py::arg("other"), py::arg("copy_legal_mask") = false)
         .def("has_pending_action", &Environment::hasPendingAction)
         .def("set_turn", [](Environment& env, int player) { env.setTurn(playerFromInt(player)); }, py::arg("player"))
         .def("set_ignore_timeout", &Environment::setIgnoreTimeout, py::arg("ignore"))
@@ -384,9 +394,34 @@ PYBIND11_MODULE(minizero_py, m)
             }
             return out;
         }, py::arg("include_units") = true)
+        .def(
+            "clone_for_search", [](const Environment& env, bool copy_legal_mask) {
+                return Environment::cloneForSearch(env, copy_legal_mask);
+            },
+            py::arg("copy_legal_mask") = false,
+            "Lightweight search-only clone omitting map-gen config and action/obs history; do not call reset() on a search clone.")
+        .def("save_compact_search_state", [](const Environment& env) {
+            const size_t sz = env.compactSearchStateSize();
+            if (sz == 0) { return py::bytes(""); }
+            std::string buf(sz, '\0');
+            const size_t written = env.saveCompactSearchState(reinterpret_cast<uint8_t*>(&buf[0]), sz);
+            buf.resize(written);
+            return py::bytes(buf);
+        })
+        .def("restore_compact_search_state", [](Environment& env, py::bytes data) {
+            std::string buf = data;
+            return env.restoreCompactSearchState(reinterpret_cast<const uint8_t*>(buf.data()), buf.size());
+        }, py::arg("data"))
 #endif
         ; // NOLINT(whitespace/semicolon)
 
+    bindDataLoader(m);
+}
+
+namespace {
+
+void bindDataLoader(py::module_& m)
+{
     py::class_<learner::DataLoader>(m, "DataLoader")
         .def(py::init<std::string>())
         .def("initialize", &learner::DataLoader::initialize)
@@ -701,3 +736,5 @@ PYBIND11_MODULE(minizero_py, m)
                 data_loader.sampleData();
             });
 }
+
+} // namespace

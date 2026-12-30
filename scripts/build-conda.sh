@@ -40,6 +40,17 @@ RPATH_PARTS=(
     "${SITE}/nvidia/nccl/lib"
     "${SITE}/nvidia/nvshmem/lib"
 )
+
+# Optional ONNX Runtime C++ SDK auto-detection (CMakeLists.txt adds ONNXRUNTIME_LIB_DIR to RPATH once when enabled)
+DETECTED_ORT=""
+if [[ -n "${ONNXRUNTIME_DIR:-}" ]]; then
+    if [[ -f "${ONNXRUNTIME_DIR}/include/onnxruntime_cxx_api.h" && -f "${ONNXRUNTIME_DIR}/lib/libonnxruntime.so" ]]; then
+        DETECTED_ORT="${ONNXRUNTIME_DIR}"
+    fi
+elif [[ -f "${HOME}/.local/onnxruntime/include/onnxruntime_cxx_api.h" && -f "${HOME}/.local/onnxruntime/lib/libonnxruntime.so" ]]; then
+    DETECTED_ORT="${HOME}/.local/onnxruntime"
+fi
+
 RPATHS="$(IFS=:; echo "${RPATH_PARTS[*]}")"
 
 EXTRA_ARGS=(
@@ -53,6 +64,9 @@ EXTRA_ARGS=(
     "-DCMAKE_CUDA_HOST_COMPILER=${DEPS}/bin/x86_64-conda-linux-gnu-g++"
     "-DCMAKE_BUILD_RPATH=${RPATHS}"
 )
+if [[ -n "${DETECTED_ORT}" ]]; then
+    EXTRA_ARGS+=("-DONNXRUNTIME_DIR=${DETECTED_ORT}")
+fi
 
 if [[ -n "${GALCON_BOT_ARENA_DIR:-}" ]]; then
     EXTRA_ARGS+=("-DGALCON_BOT_ARENA_DIR=${GALCON_BOT_ARENA_DIR}")
