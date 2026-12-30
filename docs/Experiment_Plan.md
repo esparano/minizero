@@ -60,6 +60,9 @@
      - **Arm 1 — `exp_20p_p2_mlh_win` (port `9942`):** `γ_target=0.998` + `MLH win-only` (`w=0.04, scale=12s`).
      - **Arm 2 — `exp_20p_p2_step27_asym` (port `9943`):** Decoupled `learner_value_target_discount=1.0` + asymmetric MCTS discount (`γ_win=0.998, γ_lose=1.0`).
      - **Arm 3 — `exp_20p_p2_step27_mlh` (port `9944`):** `γ_mcts=γ_target=1.0` + `MLH win-only` (`w=0.04, scale=12s`).
+   - **Post-Phase-2 Eval-Time Combination Checks (at `iter 950`, zero retraining):**
+     - **Asym MCTS + MLH win-only combo on `step27_mlh`:** Because `step27_mlh` trains an undiscounted value head (`γ_target=1.0`) *and* a calibrated `moves_left` head, test toggling `actor_mcts_asymmetric_discount=true:actor_mcts_reward_discount=0.998` on top of `MLH win-only` (including testing half-weight `actor_mlh_weight=0.02` vs `0.04` to guard against double-counting winning-side urgency) in paired H2H + stalling/conversion audits against `step27_mlh`, `step27_asym`, `mlh_win`, and `ctrl` on **both G2 60s and G3 180s `c50`**.
+     - **Optional `γ_target=1.0` value-head follow-up:** If `step27_asym` or `step27_mlh` wins Phase 2, consider a quick `3-class WDL` (`nn_use_wdl_value_head=true`) vs. `cat21` HL-Gauss check before Step 3a (undiscounted `{-1, 0, +1}` RL targets leave 12/21 HL-Gauss bins unused and introduce `0.963×` boundary truncation; note Stage 4b continuous-`V` distillation would need true W/D/L or `p_W=(1+V)/2, p_L=(1-V)/2` targets instead of `y_draw=1-|V|`).
 
 ---
 

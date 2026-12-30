@@ -468,6 +468,7 @@ def sh(cmd):
 
 t0 = time.time()
 sh('mkdir -p /content/MiniZero/build/galcon /content/sp_worker')
+sh('rm -f /content/MiniZero/build/galcon/minizero_galcon')
 sh('apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libboost-system-dev libboost-thread-dev libboost-iostreams-dev')
 sh('tar -xzf /content/minizero_prebuilt.tar.gz -C /content/MiniZero/build/galcon')
 sh('chmod +x /content/MiniZero/build/galcon/minizero_galcon')
@@ -508,6 +509,7 @@ def sh(cmd, cwd=None):
 
 t0 = time.time()
 sh('mkdir -p /content/galcon-bot-arena /content/MiniZero /content/sp_worker')
+sh('rm -f /content/MiniZero/build/galcon/minizero_galcon')
 sh('tar -xzf /content/galcon_src.tar.gz -C /content/galcon-bot-arena')
 sh('tar -xzf /content/repo_src.tar.gz -C /content/MiniZero')
 sh('apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libboost-system-dev libboost-thread-dev libboost-iostreams-dev')
@@ -1096,42 +1098,59 @@ class ColabFleetManager:
 
                 if has_binary and binary_fp == src_fp:
                     vm.bootstrap_mode = 'existing'
-                elif cached_tar.is_file() and cached_tar.stat().st_size > 100_000:
-                    vm.bootstrap_mode = 'prebuilt'
-                    self.cli.upload(session_name, cached_tar, '/content/minizero_prebuilt.tar.gz')
-                    res = self.cli.exec_python(session_name, _REMOTE_FAST_INSTALL_CODE, timeout_s=180.0)
-                    ld_path = str(res.get('ld_path') or ld_path)
-                    self.cli.exec_python(
-                        session_name,
-                        f"import json; open('/content/MiniZero/build/galcon/.src_fingerprint', 'w').write({src_fp!r}); print('COLAB_JSON_RESULT:' + json.dumps({{'ok': True}}))",
-                        timeout_s=30.0,
-                    )
                 else:
-                    vm.bootstrap_mode = 'compiled'
-                    with tempfile.TemporaryDirectory(prefix='mz_colab_src_') as td:
-                        td_p = Path(td)
-                        mz_tar = td_p / 'repo_src.tar.gz'
-                        gb_tar = td_p / 'galcon_src.tar.gz'
-                        _pack_tar_gz(self.minizero_dir, ['CMakeLists.txt', 'minizero', 'scripts', 'tools', 'cfg'], mz_tar)
-                        _pack_tar_gz(self.galcon_dir, ['galcon_bot_arena', 'pyproject.toml', 'setup.py'], gb_tar)
-                        self.cli.upload(session_name, mz_tar, '/content/repo_src.tar.gz')
-                        self.cli.upload(session_name, gb_tar, '/content/galcon_src.tar.gz')
-                    res = self.cli.exec_python(session_name, _REMOTE_SOURCE_BUILD_CODE, timeout_s=900.0)
-                    ld_path = str(res.get('ld_path') or ld_path)
-                    self.cli.exec_python(
-                        session_name,
-                        f"import json; open('/content/MiniZero/build/galcon/.src_fingerprint', 'w').write({src_fp!r}); print('COLAB_JSON_RESULT:' + json.dumps({{'ok': True}}))",
-                        timeout_s=30.0,
-                    )
-                    # Cache prebuilt binary locally for instant future VM launches
-                    tmp_dl = cached_tar.with_suffix('.tmp')
-                    try:
-                        self.cli.download(session_name, '/content/minizero_prebuilt.tar.gz', tmp_dl)
-                        if tmp_dl.is_file() and tmp_dl.stat().st_size > 100_000:
-                            os.replace(tmp_dl, cached_tar)
-                    except Exception:
-                        if tmp_dl.exists():
-                            tmp_dl.unlink()
+                    if probe.get('agent_alive'):
+                        # Stop stale worker_agent & minizero_galcon BEFORE replacing/rebuilding the binary
+                        # so old SP workers don't compete with `make -j` or trigger ETXTBSY on the executable.
+                        stop_old_code = (
+                            "import json, os, signal, subprocess, time\n"
+                            "try:\n"
+                            "    old_pid = int(open('/content/sp_worker/agent.pid').read().strip())\n"
+                            "    os.kill(old_pid, signal.SIGTERM)\n"
+                            "    time.sleep(1.5)\n"
+                            "except Exception:\n"
+                            "    pass\n"
+                            "subprocess.run(['pkill', '-9', '-f', 'minizero_galcon'], check=False)\n"
+                            "time.sleep(0.3)\n"
+                            "print('COLAB_JSON_RESULT:' + json.dumps({'ok': True}), flush=True)\n"
+                        )
+                        self.cli.exec_python(session_name, stop_old_code, timeout_s=30.0)
+                    if cached_tar.is_file() and cached_tar.stat().st_size > 100_000:
+                        vm.bootstrap_mode = 'prebuilt'
+                        self.cli.upload(session_name, cached_tar, '/content/minizero_prebuilt.tar.gz')
+                        res = self.cli.exec_python(session_name, _REMOTE_FAST_INSTALL_CODE, timeout_s=180.0)
+                        ld_path = str(res.get('ld_path') or ld_path)
+                        self.cli.exec_python(
+                            session_name,
+                            f"import json; open('/content/MiniZero/build/galcon/.src_fingerprint', 'w').write({src_fp!r}); print('COLAB_JSON_RESULT:' + json.dumps({{'ok': True}}))",
+                            timeout_s=30.0,
+                        )
+                    else:
+                        vm.bootstrap_mode = 'compiled'
+                        with tempfile.TemporaryDirectory(prefix='mz_colab_src_') as td:
+                            td_p = Path(td)
+                            mz_tar = td_p / 'repo_src.tar.gz'
+                            gb_tar = td_p / 'galcon_src.tar.gz'
+                            _pack_tar_gz(self.minizero_dir, ['CMakeLists.txt', 'minizero', 'scripts', 'tools', 'cfg'], mz_tar)
+                            _pack_tar_gz(self.galcon_dir, ['galcon_bot_arena', 'pyproject.toml', 'setup.py'], gb_tar)
+                            self.cli.upload(session_name, mz_tar, '/content/repo_src.tar.gz')
+                            self.cli.upload(session_name, gb_tar, '/content/galcon_src.tar.gz')
+                        res = self.cli.exec_python(session_name, _REMOTE_SOURCE_BUILD_CODE, timeout_s=900.0)
+                        ld_path = str(res.get('ld_path') or ld_path)
+                        self.cli.exec_python(
+                            session_name,
+                            f"import json; open('/content/MiniZero/build/galcon/.src_fingerprint', 'w').write({src_fp!r}); print('COLAB_JSON_RESULT:' + json.dumps({{'ok': True}}))",
+                            timeout_s=30.0,
+                        )
+                        # Cache prebuilt binary locally for instant future VM launches
+                        tmp_dl = cached_tar.with_suffix('.tmp')
+                        try:
+                            self.cli.download(session_name, '/content/minizero_prebuilt.tar.gz', tmp_dl)
+                            if tmp_dl.is_file() and tmp_dl.stat().st_size > 100_000:
+                                os.replace(tmp_dl, cached_tar)
+                        except Exception:
+                            if tmp_dl.exists():
+                                tmp_dl.unlink()
 
                 # Step 3-4: Hot-reattach if the VM already has a matching live worker_agent.py
                 # running with the same slot config (preserves all in-progress SP games across Hub restarts!).
